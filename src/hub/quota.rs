@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::config::{QuotaPolicy, QuotaSource};
 use super::ledger::Worker;
-use super::store::{NewEvent, Store, append, meta, set_meta};
+use super::store::{NewEvent, Store, append, set_meta};
 use super::{HubError, HubResult, iso, now_ms};
 
 /// The window name of an entry that only explains why nothing is known.

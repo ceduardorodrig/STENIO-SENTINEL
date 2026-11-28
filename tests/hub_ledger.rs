@@ -252,9 +252,11 @@ fn a3_twenty_processes_claiming_one_row_give_exactly_one_winner() -> Fallible {
                 "1",
             ])?;
         }
+        // A row of its own each round: a released claim counts against a row's churn budget.
+        let row = format!("row:GB-{:03}", 100 + round);
         let running = workers
             .iter()
-            .map(|w| f.spawn(&["claim", "--worker", w, "row:GB-002"]))
+            .map(|w| f.spawn(&["claim", "--worker", w, row.as_str()]))
             .collect::<Result<Vec<_>, _>>()?;
         let mut won = Vec::new();
         for (worker, child) in workers.iter().zip(running) {

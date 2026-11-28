@@ -33,11 +33,22 @@ pub struct Config {
 pub struct Attempts {
     /// Expired or failed attempts after which a row needs the owner.
     pub limit: u32,
+    /// Claims given up without a result, plus blocked hand-backs, after which a row needs the
+    /// owner.
+    #[serde(default = "churn_limit")]
+    pub churn: u32,
+}
+
+fn churn_limit() -> u32 {
+    6
 }
 
 impl Default for Attempts {
     fn default() -> Self {
-        Attempts { limit: 3 }
+        Attempts {
+            limit: 3,
+            churn: churn_limit(),
+        }
     }
 }
 
@@ -241,6 +252,7 @@ impl Config {
                 .map(|v| v.min(shipped.quota.stop_percent));
         }
         self.fleet.ceiling = self.fleet.ceiling.min(shipped.fleet.ceiling);
+        self.attempts.churn = self.attempts.churn.min(shipped.attempts.churn);
         for name in &shipped.session.env {
             if !self.session.env.contains(name) {
                 self.session.env.push(name.clone());

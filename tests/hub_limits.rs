@@ -381,7 +381,7 @@ fn an_audit_sees_edited_results_questions_and_sessions() -> Fallible {
 fn claims_given_up_or_blocked_spend_the_attempt_budget() -> Fallible {
     let f = Fixture::new("churn", &shipped())?;
     let w = f.join()?;
-    for _ in 0..2 {
+    for _ in 0..5 {
         let fence = f.fenced(&w)?;
         f.ok(&["release", "--worker", &w, "--fence", &fence])?;
     }

@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-use super::config::Config;
+use super::config::{Attempts, Config};
 use super::resource::{self, Resource};
 use super::store::{NewEvent, Store, append, next_counter};
 use super::{HubError, HubResult, iso, now_ms, quota};
@@ -786,7 +786,7 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
             if wanted.kind == "row" {
                 refuse_final_row(tx, wanted.value(), run.as_deref())?;
                 if !skip_budget {
-                    refuse_spent_row(tx, wanted.value(), cfg.attempts.limit)?;
+                    refuse_spent_row(tx, wanted.value(), &cfg.attempts)?;
                 }
             }
             if wanted.kind == "tree" {
@@ -894,10 +894,15 @@ fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResul
     }
 }
 
-/// Attempts of a row since the owner last reset it: distinct fences whose lease expired, that
-/// were handed back as failed or blocked, or that were released without a result. Derived from
-/// the events, so it spans runs and needs no counter.
+/// Attempts of a row since the owner last reset it: distinct fences whose lease expired or that
+/// were handed back as failed. Derived from the events, so it spans runs and needs no counter.
 pub fn row_attempts(conn: &Connection, row: &str) -> HubResult<u32> {
+    Ok(row_budget(conn, row)?.0)
+}
+
+/// Attempts, and churn: distinct fences handed back as blocked, or released with nothing handed
+/// back.
+fn row_budget(conn: &Connection, row: &str) -> HubResult<(u32, u32)> {
     let mut stmt = conn.prepare(
         "SELECT type, payload FROM events WHERE resource = ?1 \
          AND type IN ('lease_expired', 'handback', 'release', 'attempts_reset') ORDER BY seq",
@@ -906,41 +911,57 @@ pub fn row_attempts(conn: &Connection, row: &str) -> HubResult<u32> {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     let mut spent = std::collections::BTreeSet::new();
+    let mut churn = std::collections::BTreeSet::new();
     for event in found {
         let (kind, payload) = event?;
         let body: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        let fence = body["fence"].as_i64().unwrap_or_default();
         match kind.as_str() {
-            "attempts_reset" => spent.clear(),
-            "handback" if body["verdict"] != "failed" && body["verdict"] != "blocked" => {}
-            // A claim given up with nothing handed back is churn; a hand-back ends its claim
-            // with another reason.
-            "release" if body["reason"] != RELEASED => {}
+            "attempts_reset" => {
+                spent.clear();
+                churn.clear();
+            }
+            "handback" if body["verdict"] == "blocked" => {
+                churn.insert(fence);
+            }
+            "handback" if body["verdict"] != "failed" => {}
+            // A hand-back ends its claim with another reason than a plain release.
+            "release" if body["reason"] == RELEASED => {
+                churn.insert(fence);
+            }
+            "release" => {}
             _ => {
-                spent.insert(body["fence"].as_i64().unwrap_or_default());
+                spent.insert(fence);
             }
         }
     }
-    Ok(u32::try_from(spent.len()).unwrap_or(u32::MAX))
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok((count(spent.len()), count(churn.len())))
 }
 
-fn refuse_spent_row(conn: &Connection, row: &str, limit: u32) -> HubResult<()> {
-    let spent = row_attempts(conn, row)?;
-    if spent < limit {
+fn refuse_spent_row(conn: &Connection, row: &str, limits: &Attempts) -> HubResult<()> {
+    let (spent, churn) = row_budget(conn, row)?;
+    let (used, limit, what) = if spent >= limits.limit {
+        (spent, limits.limit, "attempts (expired or failed)")
+    } else if churn >= limits.churn {
+        (
+            churn,
+            limits.churn,
+            "claims given up (released without a result, or blocked)",
+        )
+    } else {
         return Ok(());
-    }
+    };
     Err(HubError::refused(
         "attempts",
-        format!(
-            "{row} used {spent} of {limit} attempts (expired, failed, blocked or released \
-             without a result); it needs the owner"
-        ),
+        format!("{row} used {used} of {limit} {what}; it needs the owner"),
         format!(
             "ask the owner (stenio hub ask --row {row}); only the owner runs `stenio hub \
              reset-attempts --row {row} --reason <why>`"
         ),
     )
     .with("resource", format!("row:{row}"))
-    .with("attempts", spent))
+    .with("attempts", used))
 }
 
 /// The owner gives a row a new budget. Like a quota override: terminal or owner client only.
