@@ -18,12 +18,12 @@ description: "Runs the StenioSentinel governance engine against this repository 
 # ⚠️ O repositório do motor é PÚBLICO, então o download não exige token.
 #
 # USO (mínimo):
-#   - uses: ceduardorodrig/STENIO-SENTINEL/.github/actions/stenio-check@v1
+#   - uses: ceduardorodrig/STENIO-SENTINEL/.github/actions/stenio-check@v2
 #     with:
 #       scope: cv
 #
 # USO (com path e modo estrito):
-#   - uses: ceduardorodrig/STENIO-SENTINEL/.github/actions/stenio-check@v1
+#   - uses: ceduardorodrig/STENIO-SENTINEL/.github/actions/stenio-check@v2
 #     with:
 #       scope: vault
 #       path: .
@@ -50,7 +50,7 @@ inputs:
     required: false
     default: "true"
   version:
-    description: "Engine release tag to pin (ex.: v3.2.0). Defaults to the latest published release."
+    description: "Engine release tag to pin (ex.: v4.60.0). Defaults to the release this action track serves."
     required: false
     default: ""
 
@@ -75,7 +75,9 @@ runs:
       env:
         INPUT_VERSION: ${{ inputs.version }}
       run: |
-        VERSION="${INPUT_VERSION:-latest}"
+        # A track (`@v1`: engine 4.x, `@v2`: 5.x) never floats to a later major: the default is the
+        # release of this very commit, and `cargo test` keeps it equal to Cargo.toml.
+        VERSION="${INPUT_VERSION:-v5.0.0}"
         echo "version=$VERSION" >> "$GITHUB_OUTPUT"
         echo "🛡️ StenioSentinel: usando a release '$VERSION'"
 
