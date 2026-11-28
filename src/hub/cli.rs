@@ -968,7 +968,20 @@ pub fn run_cli(args: &[String]) -> i32 {
     let argv = std::iter::once("stenio hub".to_string()).chain(args.iter().cloned());
     let parsed = match HubArgs::try_parse_from(argv) {
         Ok(p) => p,
-        Err(e) => return crate::util::usage_exit(&e),
+        Err(e) => {
+            let code = crate::util::usage_exit(&e);
+            // A hook wired with a wrong argument must not look like a refusal: exit 2 blocks
+            // the harness call. The heartbeat always exits 0.
+            return match args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+            {
+                Some("guard") if code != 0 => 1,
+                Some("beat") if args.iter().any(|a| a == "--from-hook") => 0,
+                _ => code,
+            };
+        }
     };
     // Hooks have their own exit contract and never fail the tool call by accident.
     match &parsed.command {

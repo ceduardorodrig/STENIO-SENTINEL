@@ -165,6 +165,10 @@ fn gb421_every_audit_entry_names_the_harness() {
     let mut text = String::new();
     for entry in std::fs::read_dir(&dir).expect("audit dir") {
         let path = entry.expect("entry").path();
+        // Beside each record lies its anchor.
+        if path.extension().is_none_or(|x| x != "jsonl") {
+            continue;
+        }
         text.push_str(&std::fs::read_to_string(path).expect("audit file"));
     }
     let lines: Vec<&str> = text.lines().collect();
