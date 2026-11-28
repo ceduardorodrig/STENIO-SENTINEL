@@ -40,6 +40,9 @@ pub struct Policy {
     #[serde(rename = "rule")]
     pub rules: Vec<Rule>,
     pub paths: Paths,
+    /// The host file was not fully read: a protected place may be missing.
+    #[serde(skip)]
+    pub incomplete: bool,
 }
 
 /// What a host may declare. Nothing here can remove an entry of the embedded list.
@@ -55,6 +58,9 @@ pub struct Host {
     pub guard_files: Vec<String>,
     #[serde(default)]
     pub secret_files: Vec<String>,
+    /// What of the file could not be used.
+    #[serde(skip)]
+    pub problems: Vec<String>,
 }
 
 impl Policy {
@@ -68,6 +74,7 @@ impl Policy {
         p.protected_roots.extend(host.protected_roots.clone());
         p.guard_files.extend(host.guard_files.clone());
         p.secret_files.extend(host.secret_files.clone());
+        self.incomplete = !host.problems.is_empty();
         self
     }
 
@@ -86,16 +93,69 @@ fn config_dir() -> Option<PathBuf> {
         .map(|d| d.join("stenio"))
 }
 
-/// The host file. A broken one is reported and ignored: the embedded list still applies.
+/// Reads the host file text. A file with a mistake keeps every entry that can be used, since
+/// the file can only add protections, and names what was lost.
+pub fn parse_host(name: &str, text: &str) -> Host {
+    let error = match toml::from_str::<Host>(text) {
+        Ok(host) => return host,
+        Err(e) => e,
+    };
+    let mut host = Host::default();
+    let mut lost = Vec::new();
+    match toml::from_str::<toml::Table>(text) {
+        Err(_) => lost.push(format!(
+            "{name} is not valid TOML, none of it applies: {}",
+            error.message()
+        )),
+        Ok(table) => {
+            for (key, value) in table {
+                let list = value.as_array().and_then(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                });
+                let slot = match key.as_str() {
+                    "protected_trees" => Some(&mut host.protected_trees),
+                    "protected_roots" => Some(&mut host.protected_roots),
+                    "guard_files" => Some(&mut host.guard_files),
+                    "secret_files" => Some(&mut host.secret_files),
+                    _ => None,
+                };
+                match (slot, list, value.as_str()) {
+                    (Some(slot), Some(list), _) => *slot = list,
+                    (None, _, Some(dir)) if key == "audit_dir" => {
+                        host.audit_dir = Some(dir.to_string());
+                    }
+                    _ => lost.push(format!(
+                        "{name}: the key `{key}` is unknown or of the wrong type and was not applied"
+                    )),
+                }
+            }
+        }
+    }
+    if lost.is_empty() {
+        lost.push(format!("{name}: {}", error.message()));
+    }
+    host.problems = lost;
+    host
+}
+
+/// The host file. What cannot be used is reported; the embedded list always applies.
 pub fn host() -> Host {
     let Some(file) = config_dir().map(|d| d.join("gate.toml")) else {
         return Host::default();
     };
-    let Ok(text) = std::fs::read_to_string(&file) else {
-        return Host::default();
+    let name = file.display().to_string();
+    let host = match std::fs::read_to_string(&file) {
+        Ok(text) => parse_host(&name, &text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Host::default(),
+        Err(e) => Host {
+            problems: vec![format!("{name} cannot be read: {e}")],
+            ..Host::default()
+        },
     };
-    toml::from_str(&text).unwrap_or_else(|e| {
-        eprintln!("stenio gate: {} ignored: {e}", file.display());
-        Host::default()
-    })
+    for problem in &host.problems {
+        eprintln!("stenio gate: {problem}");
+    }
+    host
 }

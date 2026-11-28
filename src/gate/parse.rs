@@ -18,6 +18,10 @@ pub struct Simple {
     pub substitutions: Vec<String>,
     /// Its output goes to the next command.
     pub piped: bool,
+    /// The parentheses between the previous command and this one: `true` opens a subshell.
+    pub parens: Vec<bool>,
+    /// Local files fed to its standard input from outside this text.
+    pub stdin: Vec<String>,
 }
 
 struct Reader {
@@ -91,6 +95,8 @@ struct State {
     redirect: Option<String>,
     /// Here-document delimiters waiting for the next line: `(command index, word, strip tabs)`.
     pending: Vec<(usize, String, bool)>,
+    /// Parentheses waiting for the command that follows them.
+    parens: Vec<bool>,
 }
 
 impl State {
@@ -124,6 +130,7 @@ impl State {
             && done.substitutions.is_empty()
             && !self.pending.iter().any(|p| p.0 == self.done.len());
         if !empty {
+            done.parens = std::mem::take(&mut self.parens);
             self.done.push(done);
         }
     }
@@ -290,7 +297,10 @@ pub fn parse(text: &str) -> Vec<Simple> {
                 }
                 state.end_command(!or);
             }
-            '(' | ')' => state.end_command(false),
+            '(' | ')' => {
+                state.end_command(false);
+                state.parens.push(c == '(');
+            }
             '<' | '>' => redirect(&mut reader, &mut state, c),
             c => state.push(c),
         }

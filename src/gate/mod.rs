@@ -17,14 +17,17 @@ mod selftest;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Map, Value, json};
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use crate::hub::{config, hooks};
-use judge::{Finding, Judge, PUBLISH};
+use judge::{Finding, Judge, PUBLISH, UNREAD};
 pub use selftest::self_test_cases;
 
 /// A write tool carries the file content, so the gate reads more than the ledger hooks do.
 const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
+/// How much of the file list and of the findings one audit entry keeps.
+const LIST_LIMIT: usize = 32 * 1024;
 
 const COMMAND_TOOLS: [&str; 8] = [
     "bash",
@@ -109,24 +112,6 @@ fn action_of(payload: &Value) -> Action {
     action
 }
 
-/// The text an override and the audit entry speak about.
-fn subject(action: &Action) -> String {
-    action
-        .command
-        .clone()
-        .or_else(|| action.code.clone())
-        .unwrap_or_else(|| {
-            let files: Vec<&str> = action
-                .writes
-                .iter()
-                .chain(&action.deletes)
-                .chain(&action.reads)
-                .map(String::as_str)
-                .collect();
-            files.join(" ")
-        })
-}
-
 fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Finding> {
     let mut judge = Judge::new(policy, home, &action.cwd);
     if let Some(command) = &action.command {
@@ -142,7 +127,7 @@ fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Fin
         judge.file_delete(file);
     }
     for file in &action.reads {
-        judge.file_read(file);
+        judge.tool_read(file);
     }
     judge.found
 }
@@ -160,7 +145,6 @@ struct Decision {
 fn decide(
     policy: &policy::Policy,
     found: Vec<Finding>,
-    subject: &str,
     state: &Path,
     lease: impl FnOnce() -> Result<bool, String>,
 ) -> Decision {
@@ -191,7 +175,7 @@ fn decide(
     let denied: Vec<Finding> = found
         .into_iter()
         .filter(|f| !(leased && needs_lease(f.rule)))
-        .filter(|f| match grant::covering(state, f.rule, subject, now) {
+        .filter(|f| match grant::covering(state, f.rule, &f.segment, now) {
             Some(g) => {
                 overridden = true;
                 notes.push(format!("owner override of {}: {}", f.rule, g.reason));
@@ -223,6 +207,8 @@ fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
         .iter()
         .map(|f| format!("{} ({}): {}", f.rule, policy.why(f.rule), f.detail))
         .collect();
+    // One command text may be judged several times with the same finding.
+    lines.dedup();
     lines.extend(decision.notes.iter().cloned());
     let first = decision.denied.first().map_or(PUBLISH, |f| f.rule);
     let way = if first == PUBLISH {
@@ -302,6 +288,23 @@ fn harness_of(payload: &Value) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// The first items up to the size limit, then how many were left out.
+fn capped(items: impl Iterator<Item = String>) -> Vec<String> {
+    let (mut kept, mut size, mut more) = (Vec::new(), 0, 0);
+    for item in items {
+        size += item.len();
+        if more == 0 && size <= LIST_LIMIT {
+            kept.push(item);
+        } else {
+            more += 1;
+        }
+    }
+    if more > 0 {
+        kept.push(format!("… and {more} more"));
+    }
+    kept
+}
+
 /// Writes the entry; a record that cannot be written never changes the decision.
 fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
     let cfg = config::Config::load().ok();
@@ -320,23 +323,25 @@ fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
     if let Some(text) = action.command.as_ref().or(action.code.as_ref()) {
         put("command", json!(audit::redact(text)));
     }
-    let files: Vec<String> = action
-        .writes
-        .iter()
-        .chain(&action.deletes)
-        .chain(&action.reads)
-        .map(|f| audit::redact(f))
-        .collect();
+    let files = capped(
+        action
+            .writes
+            .iter()
+            .chain(&action.deletes)
+            .chain(&action.reads)
+            .map(|f| audit::redact(f)),
+    );
     if !files.is_empty() {
         put("files", json!(files));
     }
     if !decision.notes.is_empty() || !decision.denied.is_empty() {
-        let said: Vec<String> = decision
-            .denied
-            .iter()
-            .map(|f| audit::redact(&f.detail))
-            .chain(decision.notes.iter().map(|n| audit::redact(n)))
-            .collect();
+        let said = capped(
+            decision
+                .notes
+                .iter()
+                .map(|n| audit::redact(n))
+                .chain(decision.denied.iter().map(|f| audit::redact(&f.detail))),
+        );
         put("detail", json!(said));
     }
     if let Err(e) = audit::append(dir, entry) {
@@ -358,10 +363,55 @@ fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
     }
 }
 
+/// What the harness sent.
+enum Input {
+    Payload(Value),
+    /// More than the gate reads; whether it has the Antigravity shape.
+    TooLarge(bool),
+    Unreadable,
+}
+
+/// Reads the whole input, so that the writer never meets a closed pipe. Bytes that are not
+/// UTF-8 are replaced, not a reason to judge nothing.
+fn read_input() -> Input {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Input::Unreadable;
+    }
+    let mut handle = stdin.lock();
+    let mut bytes = Vec::new();
+    if (&mut handle)
+        .take(INPUT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Input::Unreadable;
+    }
+    if bytes.len() as u64 > INPUT_LIMIT {
+        if let Err(e) = std::io::copy(&mut handle, &mut std::io::sink()) {
+            eprintln!("stenio gate: the rest of the input was not drained: {e}");
+        }
+        let shape = b"\"toolCall\"";
+        return Input::TooLarge(bytes.windows(shape.len()).any(|w| w == shape));
+    }
+    serde_json::from_str(&String::from_utf8_lossy(&bytes)).map_or(Input::Unreadable, Input::Payload)
+}
+
 /// `stenio gate hook`: exit 2 with the reason on stderr blocks the call (Claude Code, Hermes,
 /// the OpenCode plugin); an Antigravity payload gets its JSON decision, `deny` or `ask`.
 fn hook() -> i32 {
-    let payload = hooks::read_payload_up_to(INPUT_LIMIT);
+    let (payload, oversized) = match read_input() {
+        Input::Payload(payload) => (payload, false),
+        Input::TooLarge(antigravity) => {
+            let payload = if antigravity {
+                json!({"toolCall": {}})
+            } else {
+                json!({})
+            };
+            (payload, true)
+        }
+        Input::Unreadable => (Value::Null, false),
+    };
     let antigravity = payload.get("toolCall").is_some();
     let allow = || {
         if antigravity {
@@ -384,15 +434,26 @@ fn hook() -> i32 {
     let policy = policy.with_host(&host);
     let home = std::env::var("HOME").unwrap_or_default();
     let action = action_of(&payload);
-    let found = judge_action(&policy, &home, &action);
-    let decision = decide(&policy, found, &subject(&action), &state_dir(), || {
+    let mut found = judge_action(&policy, &home, &action);
+    if oversized {
+        found.push(Finding {
+            rule: UNREAD,
+            detail: format!(
+                "the tool call is larger than {} MiB and was not judged",
+                INPUT_LIMIT / (1024 * 1024)
+            ),
+            segment: String::new(),
+        });
+    }
+    let mut decision = decide(&policy, found, &state_dir(), || {
         hooks::holds_publish_lease(&payload)
     });
+    decision.notes.extend(host.problems.iter().cloned());
     let changes = action.command.is_some()
         || action.code.is_some()
         || !action.writes.is_empty()
         || !action.deletes.is_empty();
-    if changes || decision.verdict != "allow" {
+    if changes || decision.verdict != "allow" || !host.problems.is_empty() {
         record(&audit_dir(&host, &home), &payload, &action, &decision);
     }
     if decision.verdict != "deny" {
@@ -495,6 +556,13 @@ fn check(action: &Action) -> Result<i32, String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let found = judge_action(&policy, &home, action);
     if found.is_empty() {
+        // A broken host file is a failed check, never a clean answer.
+        if !host.problems.is_empty() {
+            for problem in &host.problems {
+                println!("error: {problem}");
+            }
+            return Ok(1);
+        }
         println!("allow");
         return Ok(0);
     }

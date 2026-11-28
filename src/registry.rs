@@ -207,6 +207,7 @@ pub const IDS: &[&str] = &[
     "GATE-SECRET",
     "GATE-SELF",
     "GATE-STORAGE",
+    "GATE-UNREAD",
     "GOV-AGENT-LAWS",
     "GOV-LEFTOVER-TEST-ARTIFACTS",
     "GOV-LOG-EN",

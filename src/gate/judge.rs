@@ -3,8 +3,11 @@
 
 use regex::Regex;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use super::parse::{self, LITERAL_DOLLAR, SUBST, Simple};
 use super::paths;
@@ -19,9 +22,24 @@ pub const POWER: &str = "GATE-POWER";
 pub const DB: &str = "GATE-DB";
 pub const PUBLISH: &str = "GATE-PUBLISH";
 pub const SELF: &str = "GATE-SELF";
+/// Something that would run, or the list that judges it, could not be read.
+pub const UNREAD: &str = "GATE-UNREAD";
 
-const MAX_DEPTH: u8 = 6;
+/// How deep one command may nest shells, substitutions, `eval` and scripts.
+const MAX_DEPTH: u8 = 12;
 const SCRIPT_LIMIT: u64 = 512 * 1024;
+const SQL_LIMIT: u64 = 16 * 1024 * 1024;
+/// The command text and the simple commands one judgement reads before it gives up, so that the
+/// hook answers before its harness times it out.
+const TEXT_BUDGET: usize = 16 * 1024 * 1024;
+const STAGE_BUDGET: usize = 200_000;
+const DEADLINE: Duration = Duration::from_secs(6);
+/// Names under which a program reads its standard input as a file.
+const STDIN_NAMES: [&str; 4] = ["-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
+const SSH_VALUED: [&str; 22] = [
+    "-i", "-p", "-o", "-l", "-J", "-F", "-L", "-R", "-D", "-b", "-c", "-m", "-S", "-W", "-E", "-e",
+    "-Q", "-w", "-B", "-I", "-O", "-P",
+];
 const SHELLS: [&str; 7] = ["bash", "sh", "zsh", "dash", "ksh", "fish", "ash"];
 const PRINTERS: [&str; 24] = [
     "bat", "cat", "rg", "grep", "head", "tail", "less", "more", "cut", "awk", "sed", "sd", "tee",
@@ -32,6 +50,9 @@ const PRINTERS: [&str; 24] = [
 pub struct Finding {
     pub rule: &'static str,
     pub detail: String,
+    /// The denied command itself, with the host or script that runs it: what an override's
+    /// `--match` is compared with.
+    pub segment: String,
 }
 
 /// Where the output of a command ends up.
@@ -49,14 +70,82 @@ pub struct Judge<'a> {
     policy: &'a Policy,
     home: String,
     cwd: PathBuf,
-    vars: HashMap<String, String>,
+    /// Shared with the subshells that have not written a variable, so entering one is cheap.
+    vars: Rc<HashMap<String, String>>,
     depth: u8,
     in_script: bool,
     /// Where the output of the command being judged goes.
     output: Output,
     /// The last `cd` went to a directory held in an unknown variable.
     cwd_unknown: bool,
+    /// The hosts, containers and scripts around the command being judged.
+    context: Vec<String>,
+    segment: String,
+    /// The script files being judged, so that one that calls itself is read once.
+    scripts: Vec<PathBuf>,
+    /// The command being judged runs on another host.
+    remote: bool,
+    text_read: usize,
+    stages: usize,
+    started: Instant,
     pub found: Vec<Finding>,
+}
+
+/// An open parenthesis: what a subshell must not change outside itself.
+struct Subshell {
+    cwd: PathBuf,
+    cwd_unknown: bool,
+    vars: Rc<HashMap<String, String>>,
+    cases: usize,
+}
+
+/// The first word that is not a reserved word leading into another command.
+fn keyword(command: &Simple) -> &str {
+    command
+        .words
+        .iter()
+        .map(String::as_str)
+        .find(|w| !matches!(*w, "if" | "then" | "else" | "elif" | "do" | "!" | "{" | "}"))
+        .unwrap_or_default()
+}
+
+fn mentions(command: &Simple, name: &str) -> bool {
+    let plain = format!("${name}");
+    let braced = format!("${{{name}");
+    command
+        .words
+        .iter()
+        .chain(command.redirects.iter().map(|(_, target)| target))
+        .chain(&command.substitutions)
+        .chain(std::iter::once(&command.input))
+        .any(|w| {
+            w.contains(&braced)
+                || w.match_indices(&plain).any(|(at, _)| {
+                    !w[at + plain.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+        })
+}
+
+/// The next word is the value of the flag `arg`, alone or last in a cluster of short flags.
+fn takes_next(arg: &str, valued: &[&str]) -> bool {
+    if valued.contains(&arg) {
+        return true;
+    }
+    if arg.starts_with("--") {
+        return false;
+    }
+    let letters = arg.strip_prefix('-').unwrap_or_default();
+    for (at, c) in letters.char_indices() {
+        let short = valued
+            .iter()
+            .any(|v| v.strip_prefix('-').is_some_and(|f| f.chars().eq([c])));
+        // The first flag that takes a value ends the cluster: what follows it is the value.
+        if short {
+            return at + c.len_utf8() == letters.len();
+        }
+    }
+    false
 }
 
 macro_rules! re {
@@ -128,7 +217,7 @@ fn after_options<'v>(args: &'v [String], valued: &[&str]) -> &'v [String] {
             break;
         }
         if is_flag(arg) {
-            at += if valued.contains(&arg.as_str()) { 2 } else { 1 };
+            at += if takes_next(arg, valued) { 2 } else { 1 };
         } else if assignment(arg).is_some() {
             at += 1;
         } else {
@@ -136,6 +225,46 @@ fn after_options<'v>(args: &'v [String], valued: &[&str]) -> &'v [String] {
         }
     }
     args.get(at..).unwrap_or_default()
+}
+
+fn shell_shebang(path: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(256).read_to_end(&mut head));
+    let text = String::from_utf8_lossy(&head);
+    let line = text.lines().next().unwrap_or_default();
+    read.is_ok()
+        && line.starts_with("#!")
+        && ["bash", "/sh", "zsh", "env sh", "fish", "dash"]
+            .iter()
+            .any(|s| line.contains(s))
+}
+
+/// An HTTP method flag naming DELETE: `-X DELETE`, `-XDELETE`, `-iX=DELETE`, `--method=DELETE`.
+fn deletes_by_method(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(at, arg)| {
+        let joined = match arg.strip_prefix("--method") {
+            Some(rest) => Some(rest),
+            None => arg
+                .strip_prefix('-')
+                .and_then(|a| a.trim_start_matches('i').strip_prefix('X')),
+        };
+        let value = match joined {
+            Some("") => args.get(at + 1).map(String::as_str),
+            Some(rest) => Some(rest.trim_start_matches('=')),
+            None => None,
+        };
+        value.is_some_and(|v| v.eq_ignore_ascii_case("delete"))
+    })
+}
+
+/// A push refspec whose destination is a tag, or looks like a release tag.
+fn names_tag(refspec: &str) -> bool {
+    let refspec = refspec.trim_start_matches('+');
+    let to = refspec.split_once(':').map_or(refspec, |(_, to)| to);
+    refspec == "tag"
+        || to.starts_with("refs/tags/")
+        || to.starts_with("tags/")
+        || hit(re!(r"^v?\d+\.\d+(\.\d+)?([-.][\w.]+)?$"), to)
 }
 
 /// A declared pattern against a program and its arguments.
@@ -209,11 +338,18 @@ impl<'a> Judge<'a> {
             policy,
             home: home.to_string(),
             cwd: cwd.to_path_buf(),
-            vars: HashMap::new(),
+            vars: Rc::default(),
             depth: 0,
             in_script: false,
             output: Output::Shown,
             cwd_unknown: false,
+            context: Vec::new(),
+            segment: String::new(),
+            scripts: Vec::new(),
+            remote: false,
+            text_read: 0,
+            stages: 0,
+            started: Instant::now(),
             found: Vec::new(),
         }
     }
@@ -222,9 +358,154 @@ impl<'a> Judge<'a> {
         let finding = Finding {
             rule,
             detail: detail.into(),
+            segment: self.segment.clone(),
         };
         if !self.found.contains(&finding) {
             self.found.push(finding);
+        }
+    }
+
+    fn unread(&mut self, why: impl Into<String>) {
+        self.deny(UNREAD, why);
+    }
+
+    /// The words of a command as an override matches them: the context first, known variables
+    /// replaced, leading assignments dropped.
+    fn say(&self, words: &[String]) -> String {
+        let mut env = false;
+        let said = words
+            .iter()
+            .skip_while(|w| assignment(w).is_some())
+            .filter(|w| {
+                let dropped = env && assignment(w).is_some();
+                env |= base(w) == "env";
+                !dropped
+            })
+            .map(|w| self.expand(w).replace(LITERAL_DOLLAR, "$"));
+        self.context
+            .iter()
+            .cloned()
+            .chain(said)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Runs `judge` as a subshell: its directory and variables end with it.
+    fn isolated(&mut self, judge: impl FnOnce(&mut Self)) {
+        let (cwd, unknown, vars) = (self.cwd.clone(), self.cwd_unknown, self.vars.clone());
+        judge(self);
+        (self.cwd, self.cwd_unknown, self.vars) = (cwd, unknown, vars);
+    }
+
+    /// What exists but may not be looked at is not judged either; what does not exist is not.
+    fn metadata(&mut self, path: &Path, local: bool) -> Option<std::fs::Metadata> {
+        match path.metadata() {
+            Ok(meta) => Some(meta),
+            Err(e) => {
+                if local && e.kind() == std::io::ErrorKind::PermissionDenied {
+                    self.unread(format!("{} cannot be read: {e}", path.display()));
+                }
+                None
+            }
+        }
+    }
+
+    /// The text of a file that will run, or be sent to a database. What cannot be read whole is
+    /// not judged, and says so.
+    fn read(&mut self, path: &Path, limit: u64) -> Option<String> {
+        let mut bytes = Vec::new();
+        let read =
+            std::fs::File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut bytes));
+        match read {
+            Ok(n) if n as u64 <= limit => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Ok(_) => {
+                self.unread(format!(
+                    "{} is larger than {} KiB and was not judged",
+                    path.display(),
+                    limit / 1024
+                ));
+                None
+            }
+            Err(e) => {
+                self.unread(format!("{} cannot be read: {e}", path.display()));
+                None
+            }
+        }
+    }
+
+    /// A local file fed to a shell on its standard input.
+    fn fed_file(&mut self, word: &str, output: Output) {
+        if word.contains(SUBST) {
+            return;
+        }
+        for path in self.resolve(word) {
+            let text = path.display().to_string();
+            if STDIN_NAMES.contains(&text.as_str()) || text == "/dev/null" || text == "/dev/tty" {
+                return;
+            }
+            let Some(meta) = self.metadata(&path, true) else {
+                continue;
+            };
+            if meta.is_dir() {
+                return;
+            }
+            if !meta.is_file() {
+                self.unread(format!("a shell reads {text}, which is not a regular file"));
+                return;
+            }
+            if let Some(script) = self.read(&path, SCRIPT_LIMIT) {
+                self.context.push(text);
+                self.isolated(|judge| judge.text(&script, output));
+                self.context.pop();
+            }
+            return;
+        }
+    }
+
+    /// A shell that reads its program from standard input: a here-document, a redirected file or
+    /// what the commands before it print.
+    fn stdin_script(&mut self, command: &Simple, upstream: &[Simple], output: Output) {
+        self.isolated(|judge| judge.text(&command.input, output));
+        let redirected: Vec<&String> = command
+            .redirects
+            .iter()
+            .filter(|(op, _)| op == "<")
+            .map(|(_, file)| file)
+            .chain(&command.stdin)
+            .collect();
+        for file in redirected {
+            self.fed_file(file, output);
+        }
+        for stage in upstream {
+            let said = stage.words.get(1..).unwrap_or_default().join(" ");
+            self.isolated(|judge| judge.text(&said, output));
+            self.isolated(|judge| judge.text(&stage.input, output));
+            if stage
+                .words
+                .first()
+                .is_some_and(|w| matches!(base(w), "cat" | "bat"))
+            {
+                for file in operands(&stage.words[1..], &[]) {
+                    self.fed_file(file, output);
+                }
+            }
+        }
+    }
+
+    /// A recursive delete while the host file is not fully read: a protected place may be
+    /// missing from the list, so only scratch areas are judged.
+    fn unlisted(&mut self, word: &str) {
+        if !self.policy.incomplete || word.contains(SUBST) {
+            return;
+        }
+        let scratch = self
+            .resolve(word)
+            .iter()
+            .all(|p| paths::any(&self.policy.paths.scratch, p, &self.home));
+        if !scratch {
+            self.unread(format!(
+                "recursive delete of {word} while gate.toml is not fully read"
+            ));
         }
     }
 
@@ -340,14 +621,22 @@ impl<'a> Judge<'a> {
     }
 
     pub fn file_write(&mut self, path: &str) {
+        self.segment = path.to_string();
         self.write_to(path, true);
     }
 
     pub fn file_delete(&mut self, path: &str) {
+        self.segment = path.to_string();
         self.remove(path, false);
     }
 
-    pub fn file_read(&mut self, path: &str) {
+    /// A file a read tool opens.
+    pub fn tool_read(&mut self, path: &str) {
+        self.segment = path.to_string();
+        self.file_read(path);
+    }
+
+    fn file_read(&mut self, path: &str) {
         if self.secret_file(path) {
             self.deny(SECRET, format!("read of the secret file {path}"));
         }
@@ -367,23 +656,143 @@ impl<'a> Judge<'a> {
     }
 
     fn text(&mut self, text: &str, out: Output) {
-        if self.depth >= MAX_DEPTH {
+        self.fed(text, out, None);
+    }
+
+    /// A command text. `feed` is the standard input it inherits, as the text sent to `ssh` does:
+    /// a here-document, local files and the commands that print into it.
+    fn fed(&mut self, text: &str, out: Output, feed: Option<(&Simple, &[Simple])>) {
+        if text.trim().is_empty() {
             return;
         }
+        self.text_read = self.text_read.saturating_add(text.len());
+        if self.depth >= MAX_DEPTH {
+            return self.unread("commands nested too deeply to judge");
+        }
+        if self.text_read > TEXT_BUDGET {
+            return self.unread("too much command text to judge");
+        }
         self.depth += 1;
-        let commands = parse::parse(text);
+        let held = self.segment.clone();
+        let mut commands = parse::parse(text);
+        let upstream = feed.map_or(&[][..], |(_, upstream)| upstream);
+        if let Some((source, _)) = feed {
+            for command in &mut commands {
+                if command.input.is_empty() {
+                    command.input.clone_from(&source.input);
+                }
+                command.stdin.extend(source.stdin.iter().cloned());
+            }
+        }
+        let mut subshells: Vec<Subshell> = Vec::new();
+        let mut cases = 0usize;
+        // One entry per open loop: the variable and values of a `for` over known words.
+        let mut loops: Vec<Option<(String, Vec<String>)>> = Vec::new();
         let mut first = 0;
         for at in 0..commands.len() {
             if commands[at].piped && at + 1 < commands.len() {
                 continue;
             }
-            let pipeline = &commands[first..=at];
-            for index in 0..pipeline.len() {
-                self.stage(pipeline, index, out);
+            let mut pipeline = upstream.to_vec();
+            pipeline.extend_from_slice(&commands[first..=at]);
+            for index in upstream.len()..pipeline.len() {
+                let command = &pipeline[index];
+                for open in &command.parens {
+                    if *open {
+                        subshells.push(Subshell {
+                            cwd: self.cwd.clone(),
+                            cwd_unknown: self.cwd_unknown,
+                            vars: self.vars.clone(),
+                            cases,
+                        });
+                    // The `)` of a `case` pattern closes nothing.
+                    } else if subshells.last().is_some_and(|s| s.cases >= cases)
+                        && let Some(was) = subshells.pop()
+                    {
+                        (self.cwd, self.cwd_unknown, self.vars) =
+                            (was.cwd, was.cwd_unknown, was.vars);
+                    }
+                }
+                match keyword(command) {
+                    "case" => cases += 1,
+                    "esac" => cases = cases.saturating_sub(1),
+                    "for" => loops.push(self.open_loop(command)),
+                    "while" | "until" | "select" => loops.push(None),
+                    "done" => {
+                        loops.pop();
+                    }
+                    _ => {}
+                }
+                let bound: Vec<(String, Vec<String>)> = loops
+                    .iter()
+                    .flatten()
+                    .filter(|(name, _)| mentions(command, name))
+                    .cloned()
+                    .collect();
+                self.each_value(&bound, &pipeline, index, out);
             }
             first = at + 1;
         }
+        self.segment = held;
         self.depth -= 1;
+    }
+
+    /// `for name in words`: the values, when every one is known. An unknown list unbinds the
+    /// name, so that an earlier value is not taken for it.
+    fn open_loop(&mut self, command: &Simple) -> Option<(String, Vec<String>)> {
+        let at = command.words.iter().position(|w| w == "for")?;
+        let name = command.words.get(at + 1)?.clone();
+        if command.words.get(at + 2).is_none_or(|w| w != "in") {
+            Rc::make_mut(&mut self.vars).remove(&name);
+            return None;
+        }
+        let values: Vec<String> = command
+            .words
+            .get(at + 3..)
+            .unwrap_or_default()
+            .iter()
+            .map(|w| self.expand(w))
+            .collect();
+        let known = !values.is_empty()
+            && values
+                .iter()
+                .all(|v| !v.contains('$') && !v.contains(SUBST));
+        let Some(last) = values.last().filter(|_| known) else {
+            Rc::make_mut(&mut self.vars).remove(&name);
+            return None;
+        };
+        Rc::make_mut(&mut self.vars).insert(name.clone(), last.clone());
+        Some((name, values))
+    }
+
+    fn spent(&self) -> bool {
+        self.stages > STAGE_BUDGET || self.started.elapsed() > DEADLINE
+    }
+
+    /// Judges one stage once per combination of the loop values it mentions.
+    fn each_value(
+        &mut self,
+        bound: &[(String, Vec<String>)],
+        pipeline: &[Simple],
+        index: usize,
+        out: Output,
+    ) {
+        let Some(((name, values), rest)) = bound.split_first() else {
+            self.stages += 1;
+            if !self.spent() {
+                self.stage(pipeline, index, out);
+            } else {
+                self.unread("too many commands to judge in time");
+            }
+            return;
+        };
+        for value in values {
+            if self.spent() {
+                return self.unread("too many commands to judge in time");
+            }
+            Rc::make_mut(&mut self.vars).insert(name.clone(), value.clone());
+            self.each_value(rest, pipeline, index, out);
+        }
     }
 
     fn stage(&mut self, pipeline: &[Simple], index: usize, out: Output) {
@@ -418,12 +827,14 @@ impl<'a> Judge<'a> {
             .is_some_and(|w| matches!(base(w), "echo" | "printf"));
         for inner in &command.substitutions {
             let kind = if shows { output } else { Output::Consumed };
-            self.text(inner, kind);
+            self.isolated(|judge| judge.text(inner, kind));
         }
         for (op, target) in &command.redirects {
             if op.starts_with('>') && !target.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                self.segment = self.say(std::slice::from_ref(target));
                 self.write_to(target, !op.starts_with(">>"));
             }
+            self.segment = self.say(&command.words);
             if op == "<" && output != Output::Consumed && self.secret_file(target) {
                 let reader = command.words.first().map(|w| base(w)).unwrap_or_default();
                 if PRINTERS.contains(&reader) {
@@ -431,6 +842,7 @@ impl<'a> Judge<'a> {
                 }
             }
         }
+        self.segment = self.say(&command.words);
         let (argv, env_dump) = self.unwrapped(&command.words);
         if env_dump && output != Output::Consumed {
             self.deny(SECRET, "dump of the environment");
@@ -453,7 +865,7 @@ impl<'a> Judge<'a> {
                 if argv.len() == 1 || argv[1..].iter().all(|w| assignment(w).is_some()) {
                     let value = self.expand(value);
                     if !value.contains(SUBST) {
-                        self.vars.insert(name.to_string(), value);
+                        Rc::make_mut(&mut self.vars).insert(name.to_string(), value);
                     }
                 }
                 argv = &argv[1..];
@@ -477,9 +889,100 @@ impl<'a> Judge<'a> {
                 "sudo" | "doas" | "run0" => after_options(
                     rest,
                     &[
-                        "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "--user",
+                        "-u",
+                        "-g",
+                        "-C",
+                        "-D",
+                        "-h",
+                        "-p",
+                        "-r",
+                        "-t",
+                        "-T",
+                        "-R",
+                        "-U",
+                        "--user",
+                        "--group",
+                        "--host",
+                        "--chdir",
+                        "--chroot",
+                        "--prompt",
+                        "--role",
+                        "--type",
+                        "--other-user",
+                        "--close-from",
+                        "--command-timeout",
                     ],
                 ),
+                // Without `-u` it takes a command text, like `su`.
+                "runuser" if has_flag(rest, "-u") || has_flag(rest, "--user") => after_options(
+                    rest,
+                    &[
+                        "-u",
+                        "--user",
+                        "-g",
+                        "--group",
+                        "-G",
+                        "--supp-group",
+                        "-s",
+                        "--shell",
+                        "-w",
+                        "--whitelist-environment",
+                    ],
+                ),
+                // With `-p` these act on a running process and start nothing.
+                "taskset" if !has_flag(rest, "-p") && !has_flag(rest, "--pid") => {
+                    after_options(rest, &[]).get(1..).unwrap_or_default()
+                }
+                "chrt" if !has_flag(rest, "-p") && !has_flag(rest, "--pid") => {
+                    let inner = after_options(
+                        rest,
+                        &[
+                            "-T",
+                            "-P",
+                            "-D",
+                            "--sched-runtime",
+                            "--sched-period",
+                            "--sched-deadline",
+                        ],
+                    );
+                    match inner.first() {
+                        Some(priority) if priority.parse::<u32>().is_ok() => {
+                            inner.get(1..).unwrap_or_default()
+                        }
+                        _ => inner,
+                    }
+                }
+                "unshare" => after_options(
+                    rest,
+                    &[
+                        "-S",
+                        "--setuid",
+                        "-G",
+                        "--setgid",
+                        "-R",
+                        "--root",
+                        "-w",
+                        "--wd",
+                        "--propagation",
+                        "--setgroups",
+                        "--map-user",
+                        "--map-group",
+                    ],
+                ),
+                "nsenter" => after_options(
+                    rest,
+                    &["-t", "--target", "-S", "--setuid", "-G", "--setgid"],
+                ),
+                "strace" | "ltrace" => after_options(
+                    rest,
+                    &[
+                        "-o", "-e", "-p", "-s", "-u", "-P", "-a", "-b", "-I", "-S", "-X", "-E",
+                        "-O", "--output", "--trace", "--attach", "--user",
+                    ],
+                ),
+                "chroot" => after_options(rest, &["--userspec", "--groups"])
+                    .get(1..)
+                    .unwrap_or_default(),
                 "pkexec" => after_options(rest, &["--user"]),
                 "env" => {
                     let inner = after_options(rest, &["-u", "--unset", "-C", "--chdir"]);
@@ -512,6 +1015,22 @@ impl<'a> Judge<'a> {
                     inner.get(1..).unwrap_or_default()
                 }
                 "watchexec" => after_options(rest, &["-w", "--watch", "-e", "--exts", "-f"]),
+                // A program held in a variable of known value, as in `R=rm; $R x`.
+                _ if first.contains('$') => {
+                    let value = self.expand(first);
+                    if value == *first || value.contains('$') || value.contains(SUBST) {
+                        return (argv.to_vec(), false);
+                    }
+                    // A variable alone is split into words, as an unquoted one would be.
+                    let bare = first.starts_with('$') && !first.contains('/');
+                    let mut words: Vec<String> = if bare {
+                        value.split_whitespace().map(str::to_string).collect()
+                    } else {
+                        vec![value]
+                    };
+                    words.extend_from_slice(rest);
+                    return self.unwrapped(&words);
+                }
                 _ => return (argv.to_vec(), false),
             };
         }
@@ -560,7 +1079,7 @@ impl<'a> Judge<'a> {
 
     fn inner(&mut self, argv: &[String], command: &Simple, output: Output) {
         if self.depth >= MAX_DEPTH {
-            return;
+            return self.unread("commands nested too deeply to judge");
         }
         self.depth += 1;
         let (argv, env_dump) = self.unwrapped(argv);
@@ -577,27 +1096,41 @@ impl<'a> Judge<'a> {
         // The script's own name is also judged, as in `release.sh`.
         self.declared(base(word), args);
         for path in self.resolve(word) {
-            let small = path
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() <= SCRIPT_LIMIT);
-            if !small {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            // A path that only exists on another host is not read here.
+            let named = !must_be_shell && !self.remote;
+            let Some(meta) = self.metadata(&path, named) else {
                 continue;
             };
-            let head = text.lines().next().unwrap_or_default();
-            let shell = head.starts_with("#!")
-                && ["bash", "/sh", "zsh", "env sh", "fish", "dash"]
-                    .iter()
-                    .any(|s| head.contains(s));
-            if must_be_shell && !shell {
+            if !meta.is_file() {
+                if named && !meta.is_dir() && path != Path::new("/dev/null") {
+                    self.unread(format!(
+                        "a shell reads {}, which is not a regular file",
+                        path.display()
+                    ));
+                }
                 continue;
             }
-            let (was, vars, cwd) = (self.in_script, self.vars.clone(), self.cwd.clone());
+            // A program run by its path is a script only when its first line says so.
+            if must_be_shell && !shell_shebang(&path) {
+                continue;
+            }
+            if self.remote && meta.len() > SCRIPT_LIMIT {
+                continue;
+            }
+            if self.scripts.contains(&path) {
+                return;
+            }
+            let Some(text) = self.read(&path, SCRIPT_LIMIT) else {
+                return;
+            };
+            let was = self.in_script;
             self.in_script = true;
-            self.text(&text, Output::Shown);
-            (self.in_script, self.vars, self.cwd) = (was, vars, cwd);
+            self.scripts.push(path);
+            self.context.push(self.expand(word));
+            self.isolated(|judge| judge.text(&text, Output::Shown));
+            self.context.pop();
+            self.scripts.pop();
+            self.in_script = was;
             return;
         }
     }
@@ -647,6 +1180,9 @@ impl<'a> Judge<'a> {
                     .iter()
                     .any(|f| has_flag(&args, f));
                 for target in operands(&args, &[]) {
+                    if recursive {
+                        self.unlisted(target);
+                    }
                     self.remove(target, recursive);
                 }
             }
@@ -675,6 +1211,7 @@ impl<'a> Judge<'a> {
                 if let Some(destination) = files.last().filter(|_| files.len() > 1) {
                     self.write_to(destination, true);
                     if program == "rsync" && args.iter().any(|a| a.starts_with("--delete")) {
+                        self.unlisted(destination);
                         self.remove(destination, true);
                     }
                 }
@@ -785,58 +1322,52 @@ impl<'a> Judge<'a> {
                     .position(|a| a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))
                 {
                     if let Some(code) = args.get(at + 1) {
-                        self.text(&code.replace(LITERAL_DOLLAR, "$"), output);
+                        let code = code.replace(LITERAL_DOLLAR, "$");
+                        self.isolated(|judge| judge.text(&code, output));
                     }
-                } else if let Some(script) = operands(&args, &["-o", "-O"]).first() {
+                    return;
+                }
+                let named = operands(&args, &["-o", "-O"]).first().copied();
+                // `-s` counts only before the script: after it, it is the script's argument.
+                let flags = named
+                    .and_then(|s| args.iter().position(|a| std::ptr::eq(a, s)))
+                    .unwrap_or(args.len());
+                let script = named.filter(|s| {
+                    !has_flag(&args[..flags], "-s") && !STDIN_NAMES.contains(&s.as_str())
+                });
+                if let Some(script) = script {
                     let rest = args
                         .iter()
-                        .skip_while(|a| a != script)
+                        .skip_while(|a| *a != script)
                         .skip(1)
                         .cloned()
                         .collect::<Vec<_>>();
                     self.script(script, &rest, false);
                 } else {
-                    self.text(&command.input, output);
-                    for stage in upstream {
-                        let said = stage.words.get(1..).unwrap_or_default().join(" ");
-                        self.text(&said, output);
-                        self.text(&stage.input, output);
-                    }
+                    self.stdin_script(command, upstream, output);
                 }
             }
             "source" | "." => {
                 if let Some(script) = args.first() {
-                    self.script(script, &args[1..], false);
+                    if STDIN_NAMES.contains(&script.as_str()) {
+                        self.stdin_script(command, upstream, output);
+                    } else {
+                        self.script(script, &args[1..], false);
+                    }
                 }
             }
             "eval" => self.text(&args.join(" ").replace(LITERAL_DOLLAR, "$"), output),
-            "su" | "script" | "flock" => {
+            "su" | "runuser" | "script" | "flock" => {
                 if let Some(at) = args.iter().position(|a| {
                     a == "--command"
                         || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))
                 }) && let Some(code) = args.get(at + 1)
                 {
-                    self.text(&code.replace(LITERAL_DOLLAR, "$"), output);
+                    let code = code.replace(LITERAL_DOLLAR, "$");
+                    self.isolated(|judge| judge.text(&code, output));
                 }
             }
-            "ssh" => {
-                let rest = after_options(
-                    &args,
-                    &[
-                        "-i", "-p", "-o", "-l", "-J", "-F", "-L", "-R", "-D", "-b", "-c", "-m",
-                        "-S", "-W", "-E", "-e", "-Q", "-w", "-B", "-I", "-O",
-                    ],
-                );
-                let remote = rest.get(1..).unwrap_or_default().join(" ");
-                let remote = if remote.is_empty() {
-                    command.input.clone()
-                } else {
-                    remote.replace(LITERAL_DOLLAR, "$")
-                };
-                let cwd = std::mem::replace(&mut self.cwd, PathBuf::from(&self.home));
-                self.text(&remote, output);
-                self.cwd = cwd;
-            }
+            "ssh" => self.ssh(&args, command, upstream, output),
             "docker" | "podman" | "kubectl" => {
                 let Some(at) = args.iter().position(|a| a == "exec") else {
                     return;
@@ -864,7 +1395,12 @@ impl<'a> Judge<'a> {
                 };
                 let run = run.to_vec();
                 if !run.is_empty() {
+                    let target = args.len() - run.len();
+                    let mut named = vec![program.clone()];
+                    named.extend(args[..target].iter().filter(|a| *a != "--").cloned());
+                    self.context.push(named.join(" "));
                     self.inner(&run, command, output);
+                    self.context.pop();
                 }
             }
             "psql" | "mysql" | "mariadb" | "sqlite3" | "mongosh" | "mongo" | "duckdb"
@@ -897,10 +1433,7 @@ impl<'a> Judge<'a> {
                 }
             }
             "gh" => {
-                let deletes = args.windows(2).any(|w| {
-                    (w[0] == "-X" || w[0] == "--method") && w[1].eq_ignore_ascii_case("delete")
-                }) || args.iter().any(|a| a.eq_ignore_ascii_case("-XDELETE"));
-                if args.first().is_some_and(|a| a == "api") && deletes {
+                if args.iter().any(|a| a == "api") && deletes_by_method(&args) {
                     self.deny(BACKUP, "`gh api` DELETE");
                 }
             }
@@ -1012,9 +1545,7 @@ impl<'a> Judge<'a> {
         }
         let tags = has_flag(push, "--tags")
             || has_flag(push, "--follow-tags")
-            || refs.iter().skip(1).any(|r| {
-                r.starts_with("refs/tags/") || hit(re!(r"^v?\d+\.\d+(\.\d+)?([-.][\w.]+)?$"), r)
-            });
+            || refs.iter().skip(1).any(|r| names_tag(r));
         if tags {
             self.deny(PUBLISH, "push of a release tag");
         }
@@ -1053,6 +1584,7 @@ impl<'a> Judge<'a> {
         }
         if deletes {
             for start in starts {
+                self.unlisted(start);
                 self.remove(start, !filtered);
             }
         }
@@ -1087,10 +1619,75 @@ impl<'a> Judge<'a> {
                 roots.push(&dot);
             }
             for root in roots {
+                self.unlisted(root);
                 self.remove(root, !filtered);
             }
         }
         self.inner(&run, command, output);
+    }
+
+    /// The text sent to another host: the remote command, with the standard input given here.
+    fn ssh(&mut self, args: &[String], command: &Simple, upstream: &[Simple], output: Output) {
+        let rest = after_options(args, &SSH_VALUED);
+        let Some((_, mut remote)) = rest.split_first() else {
+            return;
+        };
+        let named = &args[..args.len() - remote.len()];
+        // ssh reads options after the destination too.
+        while let Some(arg) = remote.first() {
+            if !is_flag(arg) {
+                break;
+            }
+            let skip = if takes_next(arg, &SSH_VALUED) { 2 } else { 1 };
+            let end = arg == "--";
+            remote = remote.get(if end { 1 } else { skip }..).unwrap_or_default();
+            if end {
+                break;
+            }
+        }
+        // Files named here are local: resolve them before the directory becomes the remote one.
+        let local = |word: &String| self.resolve(word).first().map(|p| p.display().to_string());
+        let mut feed = Simple {
+            input: command.input.clone(),
+            ..Simple::default()
+        };
+        feed.stdin = command
+            .redirects
+            .iter()
+            .filter(|(op, _)| op == "<")
+            .map(|(_, file)| file)
+            .chain(&command.stdin)
+            .filter_map(local)
+            .collect();
+        for stage in upstream {
+            if stage
+                .words
+                .first()
+                .is_some_and(|w| matches!(base(w), "cat" | "bat"))
+            {
+                feed.stdin.extend(
+                    operands(&stage.words[1..], &[])
+                        .into_iter()
+                        .filter_map(local),
+                );
+            }
+        }
+        let remote = remote.join(" ").replace(LITERAL_DOLLAR, "$");
+        let mut context = vec!["ssh".to_string()];
+        context.extend(named.iter().map(|w| self.expand(w)));
+        self.context.push(context.join(" "));
+        let was = std::mem::replace(&mut self.remote, true);
+        let home = PathBuf::from(&self.home);
+        self.isolated(|judge| {
+            judge.cwd = home;
+            if remote.is_empty() {
+                judge.stdin_script(&feed, upstream, output);
+            } else {
+                judge.fed(&remote, output, Some((&feed, upstream)));
+            }
+        });
+        self.remote = was;
+        self.context.pop();
     }
 
     fn database(&mut self, program: &str, args: &[String], command: &Simple, upstream: &[Simple]) {
@@ -1101,23 +1698,32 @@ impl<'a> Judge<'a> {
             text.push('\n');
             text.push_str(&stage.input);
         }
-        let mut files: Vec<&String> = command
+        // `true` marks a file of this host; a `-f` file may be on the one `ssh` reached.
+        let mut files: Vec<(&String, bool)> = command
             .redirects
             .iter()
             .filter(|(op, _)| op == "<")
-            .map(|(_, f)| f)
+            .map(|(_, f)| (f, !self.remote))
+            .chain(command.stdin.iter().map(|f| (f, true)))
             .collect();
         for pair in args.windows(2) {
             if pair[0] == "-f" || pair[0] == "--file" {
-                files.push(&pair[1]);
+                files.push((&pair[1], !self.remote));
             }
         }
-        for file in files {
+        for (file, local) in files {
             for path in self.resolve(file) {
-                let small = path.metadata().is_ok_and(|m| m.len() <= SCRIPT_LIMIT);
-                if small && let Ok(sql) = std::fs::read_to_string(&path) {
+                let Some(meta) = self.metadata(&path, local) else {
+                    continue;
+                };
+                if !meta.is_file() || (!local && meta.len() > SQL_LIMIT) {
+                    continue;
+                }
+                if let Some(sql) = self.read(&path, SQL_LIMIT) {
+                    text.push('\n');
                     text.push_str(&sql);
                 }
+                break;
             }
         }
         if destructive_sql(&text) {
@@ -1134,7 +1740,8 @@ impl<'a> Judge<'a> {
             let rest = operands(&args[at + 1..], &[]);
             if let Some(run) = rest.get(1..).filter(|r| !r.is_empty()) {
                 let run: Vec<&str> = run.iter().map(|s| s.as_str()).collect();
-                self.text(&run.join(" ").replace(LITERAL_DOLLAR, "$"), output);
+                let run = run.join(" ").replace(LITERAL_DOLLAR, "$");
+                self.isolated(|judge| judge.text(&run, output));
             }
             return;
         }
