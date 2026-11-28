@@ -198,6 +198,7 @@ pub const IDS: &[&str] = &[
     "GATE-DB",
     "GATE-DESTROY",
     "GATE-HISTORY",
+    "GATE-LOAD",
     "GATE-POWER",
     "GATE-PUBLISH",
     "GATE-SECRET",
