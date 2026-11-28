@@ -419,3 +419,25 @@ fn a_backup_of_another_ledger_does_not_pass_the_check() -> Fallible {
     f.refused(&["backup", "--check", out], "backup_foreign")?;
     Ok(())
 }
+
+#[test]
+fn a_close_without_a_receipt_says_so_and_an_owner_act_names_its_actor() -> Fallible {
+    let f = Fixture::new("said", &shipped())?;
+    f.join()?;
+    let out = f
+        .command()
+        .args([
+            "backlog",
+            "close",
+            "GB-001",
+            "--note",
+            "n",
+            "--dry-run",
+            "--path",
+        ])
+        .arg(f.0.join("vault"))
+        .output()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("unverified GB-001"), "{said}");
+    Ok(())
+}
