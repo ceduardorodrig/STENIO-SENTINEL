@@ -89,6 +89,10 @@ commands = [
     "hermes config set|edit|unset", "hermes hooks revoke|accept",
 ]
 
+[[rule]]
+id = "GATE-UNREAD"
+why = "runs something the gate could not read, so it was not judged"
+
 [paths]
 # Backup and version trees: nothing inside is deleted, moved away, truncated or overwritten.
 protected_trees = ["/mnt/BACKUP", "/mnt/storage", "**/.snapshots", "**/.stversions"]

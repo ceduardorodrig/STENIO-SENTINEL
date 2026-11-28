@@ -58,6 +58,55 @@ fn patterns() -> &'static [(Regex, &'static str)] {
     })
 }
 
+/// Password flags that mean something only to their program: where the program's words begin,
+/// and the flag with the value to remove. The kept groups come before the removed value.
+fn flags() -> &'static [(Regex, Regex)] {
+    static LIST: OnceLock<Vec<(Regex, Regex)>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        const VALUE: &str = r"(?:\x22[^\x22\n]*\x22|'[^'\n]*'|[^\s\x22';&|]+)";
+        // `user:password`: the user stays.
+        let pair = r"((?:^|\s)(?:-[A-Za-z]*[uUa]|--user|--proxy-user|--auth)(?:\s+|=)?[\x22']?[^\s\x22':]*:)(?:[^\s\x22';&|]+)([\x22']?)";
+        let spaced = r"((?:^|\s)(?:-[A-Za-z]*[uUa]|--user|--proxy-user|--auth)(?:\s+|=)?(?:\x22[^\x22\n:]*:|'[^'\n:]*:))[^\x22'\n]*([\x22'])";
+        let whole = |flag: &str| format!(r"((?:^|\s){flag}){VALUE}()");
+        [
+            (r"\b(?:curl|xh|xhs|https?|wget)\b[^|\n]*", spaced.to_string()),
+            (r"\b(?:curl|xh|xhs|https?|wget)\b[^|\n]*", pair.to_string()),
+            (
+                r"\b(?:redis-cli|valkey-cli)\b[^|\n]*",
+                whole(r"(?:-a\s*|--pass(?:\s+|=))"),
+            ),
+            (
+                r"\b(?:docker|podman)\s+login\b[^|\n]*",
+                whole(r"-p(?:\s+|=)?"),
+            ),
+            (
+                r"\bldap(?:search|modify|add|delete|passwd|whoami)\b[^|\n]*",
+                whole(r"-w\s*"),
+            ),
+            (
+                r"\bsmbclient\b[^|\n]*",
+                r"((?:^|\s)(?:-U|--user)(?:\s+|=)?[\x22']?[^\s%\x22']*%)[^\s\x22';&|]+()".to_string(),
+            ),
+            (r"\bopenssl\b[^|\n]*", r"(\bpass:)[^\s\x22';&|]+()".to_string()),
+        ]
+        .into_iter()
+        .filter_map(|(program, flag)| Some((Regex::new(program).ok()?, Regex::new(&flag).ok()?)))
+        .collect()
+    })
+}
+
+fn tool_passwords(text: &str) -> String {
+    let mut out = text.to_string();
+    for (program, flag) in flags() {
+        out = program
+            .replace_all(&out, |c: &regex::Captures<'_>| {
+                flag.replace_all(&c[0], "${1}[redacted]${2}").into_owned()
+            })
+            .into_owned();
+    }
+    out
+}
+
 /// A long run of mixed characters with no path separator is treated as a key.
 fn opaque(text: &str) -> String {
     static RUN: OnceLock<Option<Regex>> = OnceLock::new();
@@ -83,7 +132,7 @@ pub fn redact(text: &str) -> String {
     for (re, to) in patterns() {
         out = re.replace_all(&out, *to).into_owned();
     }
-    let out = opaque(&out);
+    let out = opaque(&tool_passwords(&out));
     match out.char_indices().nth(TEXT_LIMIT) {
         Some((at, _)) => format!("{}… [{} bytes]", &out[..at], out.len()),
         None => out,
@@ -107,20 +156,101 @@ fn digest(entry: &Map<String, Value>) -> String {
         .collect()
 }
 
+fn hash_of(line: &str) -> Option<String> {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v["hash"].as_str().map(str::to_string))
+}
+
+/// The hash of the last whole line, reading further back while a line is longer than the tail.
 fn last_hash(file: &mut File) -> std::io::Result<String> {
     let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail)?;
-    Ok(String::from_utf8_lossy(&tail)
-        .lines()
-        .rev()
-        .find_map(|l| {
-            serde_json::from_str::<Value>(l)
-                .ok()
-                .and_then(|v| v["hash"].as_str().map(str::to_string))
-        })
-        .unwrap_or_default())
+    let mut window = TAIL;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        let found = String::from_utf8_lossy(&tail)
+            .lines()
+            .rev()
+            .find_map(hash_of);
+        if found.is_some() || start == 0 {
+            return Ok(found.unwrap_or_default());
+        }
+        window = window.saturating_mul(2);
+    }
+}
+
+/// The anchor beside a record: how many lines it had and the hash of the last of them. A record
+/// that lost its end no longer holds that line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Head {
+    lines: usize,
+    hash: String,
+}
+
+fn head_file(record: &Path) -> PathBuf {
+    record.with_extension("head")
+}
+
+/// `None` without an anchor; an unreadable one holds no line.
+fn read_head(record: &Path) -> Option<Head> {
+    let text = match std::fs::read_to_string(head_file(record)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => String::new(),
+    };
+    let mut parts = text.split_whitespace();
+    Some(Head {
+        lines: parts
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default(),
+        hash: parts.next().unwrap_or_default().to_string(),
+    })
+}
+
+fn write_head(record: &Path, head: &Head) -> std::io::Result<()> {
+    let next = record.with_extension("head.tmp");
+    std::fs::write(&next, format!("{} {}\n", head.lines, head.hash))?;
+    std::fs::rename(next, head_file(record))
+}
+
+/// Whether line number `head.lines` of the record is the anchored one.
+fn holds(text: &str, head: &Head) -> bool {
+    head.lines
+        .checked_sub(1)
+        .and_then(|at| text.lines().nth(at))
+        .and_then(hash_of)
+        .is_some_and(|hash| hash == head.hash)
+}
+
+fn anchored(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|v| v["anchored"] == json!(true))
+}
+
+/// The number of lines already in the record and, when its anchor does not agree with it, what
+/// was expected.
+fn before(path: &Path, previous: &str) -> std::io::Result<(usize, Option<String>)> {
+    let head = read_head(path);
+    // The usual case reads no more than the tail.
+    if let Some(head) = &head
+        && head.hash == previous
+        && !previous.is_empty()
+    {
+        return Ok((head.lines, None));
+    }
+    let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
+    let gap = match &head {
+        Some(head) if !holds(&text, head) => Some(format!(
+            "{} entries ending {} were expected",
+            head.lines, head.hash
+        )),
+        None if text.lines().any(anchored) => Some("the anchor was missing".to_string()),
+        _ => None,
+    };
+    Ok((text.lines().count(), gap))
 }
 
 /// Appends one entry to today's file of this host under `dir`.
@@ -140,11 +270,25 @@ pub fn append(dir: &Path, mut entry: Map<String, Value>) -> std::io::Result<Path
     }
     entry.insert("at".into(), json!(now.to_rfc3339()));
     entry.insert("host".into(), json!(host));
-    entry.insert("prev".into(), json!(last_hash(&mut file)?));
+    let previous = last_hash(&mut file)?;
+    let (lines, gap) = before(&path, &previous)?;
+    entry.insert("prev".into(), json!(previous));
+    entry.insert("anchored".into(), json!(true));
+    // The next anchor must not erase what this one shows: the entry carries it.
+    if let Some(gap) = gap {
+        entry.insert("gap".into(), json!(gap));
+    }
     let hash = digest(&entry);
     entry.insert("hash".into(), json!(hash));
     let line = format!("{}\n", Value::Object(entry));
     file.write_all(line.as_bytes())?;
+    write_head(
+        &path,
+        &Head {
+            lines: lines + 1,
+            hash,
+        },
+    )?;
     Ok(path)
 }
 
@@ -162,16 +306,44 @@ pub struct Report {
 
 /// Reads every file under `dir` and keeps the entries at or after `since` (RFC 3339).
 pub fn report(dir: &Path, since: &str) -> std::io::Result<Report> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+    let listed: Vec<PathBuf> = std::fs::read_dir(dir)?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
         .collect();
+    let of_kind = |kind: &'static str| {
+        listed
+            .iter()
+            .filter(move |p| p.extension().is_some_and(|x| x == kind))
+    };
+    let mut files: Vec<PathBuf> = of_kind("jsonl").cloned().collect();
     files.sort();
     let mut out = Report::default();
+    for head in of_kind("head") {
+        if !head.with_extension("jsonl").exists() {
+            out.broken.push(format!(
+                "{}: the record of this anchor is missing",
+                head.display()
+            ));
+        }
+    }
+    if files.is_empty() {
+        out.broken
+            .push(format!("{}: no audit record to verify", dir.display()));
+    }
     for path in files {
         out.files += 1;
         let text = std::fs::read_to_string(&path)?;
+        match read_head(&path) {
+            Some(head) if !holds(&text, &head) => out.broken.push(format!(
+                "{}: cut, the anchor expects {} entries",
+                path.display(),
+                head.lines
+            )),
+            None if text.lines().any(anchored) => out
+                .broken
+                .push(format!("{}: the anchor is missing", path.display())),
+            _ => {}
+        }
         let mut previous = String::new();
         for (index, line) in text.lines().enumerate() {
             let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(line) else {
@@ -183,6 +355,13 @@ pub fn report(dir: &Path, since: &str) -> std::io::Result<Report> {
             if said("hash") != digest(&entry) || said("prev") != previous {
                 out.broken
                     .push(format!("{}:{} chain", path.display(), index + 1));
+            }
+            if entry.contains_key("gap") {
+                out.broken.push(format!(
+                    "{}:{} entries before this one were removed",
+                    path.display(),
+                    index + 1
+                ));
             }
             previous = said("hash").to_string();
             if said("at") < since {
