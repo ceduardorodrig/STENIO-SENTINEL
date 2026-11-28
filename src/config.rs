@@ -205,6 +205,10 @@ pub struct ParityConfig {
     pub files: Vec<ParityFile>,
     /// Container on the host that runs the engine (`docker exec <name> stenio --version`).
     pub stenio_container: Option<String>,
+    /// Failed units a host may have; more is a FAIL grouped by unit pattern.
+    pub failed_units_max: Option<usize>,
+    /// Restarts a service may count before it is reported as a restart loop.
+    pub unit_restarts_max: Option<u64>,
 }
 
 /// One `[[language.allow]]` entry: a gitignore glob where Portuguese is allowed, and why.

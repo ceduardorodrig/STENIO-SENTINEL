@@ -118,6 +118,9 @@ pub enum Cmd {
     GitRev(String),
     Sha256(String),
     ContainerPolicies,
+    /// Restart count and last exit of every loaded service unit.
+    ServiceHealth,
+    FailedUnits,
     SiteConfig,
     ComposeFile(String),
     /// Size and sha256 of a file packaged in the running image, relative to `apps/`.
@@ -181,6 +184,10 @@ impl Cmd {
             Cmd::GitRev(r) => format!("rev-parse {r}"),
             Cmd::Sha256(p) => format!("sha256sum {p}"),
             Cmd::ContainerPolicies => "docker ps -aq | xargs -r docker inspect -f '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Status}}|{{.State.ExitCode}}|{{index .Config.Labels \"homelab.restart-exempt\"}}'".to_string(),
+            Cmd::ServiceHealth => "systemctl show --no-pager -p Id -p NRestarts -p ExecMainStatus -p ActiveState '*.service'".to_string(),
+            Cmd::FailedUnits => {
+                "systemctl list-units --state=failed --all --plain --no-legend --no-pager".to_string()
+            }
             // The site config lives in the `sites` volume, not on the host filesystem: read it through
             // the backend container, the same way the other checks read the live stack.
             Cmd::SiteConfig => format!(
