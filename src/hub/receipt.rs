@@ -42,6 +42,7 @@ fn git(dir: &Path, args: &[&str]) -> HubResult<Vec<u8>> {
 /// HEAD plus a hash of every difference from it: status, staged and unstaged changes and the
 /// content of untracked files. Ignored files (build output) are left out.
 pub fn snapshot(dir: &Path) -> HubResult<Snapshot> {
+    refuse_hidden(dir)?;
     let commit = String::from_utf8_lossy(&git(dir, &["rev-parse", "HEAD"])?)
         .trim()
         .to_string();
@@ -243,8 +244,46 @@ fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
         .transpose()
 }
 
+/// A receipt names its command, the tree it ran on and what came out.
+pub fn check_shape(receipt: &Value) -> HubResult<()> {
+    let text = |key: &str| receipt[key].as_str().is_some_and(|v| !v.is_empty());
+    let complete = ["clone", "commit", "tree_hash", "output_sha256"]
+        .iter()
+        .all(|k| text(k))
+        && receipt["command"].as_array().is_some_and(|c| !c.is_empty())
+        && receipt["exit"].is_i64()
+        && receipt["authoritative"].is_boolean();
+    if complete {
+        return Ok(());
+    }
+    Err(HubError::refused(
+        "incomplete_receipt",
+        "the receipt lacks its command, tree, exit or output hash",
+        "run `stenio hub receipt` again",
+    ))
+}
+
+/// Files Git was told not to compare would hide a change from the fingerprint.
+fn refuse_hidden(dir: &Path) -> HubResult<()> {
+    let listed = git(dir, &["ls-files", "-v", "-z"])?;
+    // `ls-files -v`: a lower case tag is assume-unchanged, `S` is skip-worktree.
+    let hidden = listed.split(|b| *b == 0).any(|l| {
+        l.first()
+            .is_some_and(|t| t.is_ascii_lowercase() || *t == b'S')
+    });
+    if !hidden {
+        return Ok(());
+    }
+    Err(HubError::refused(
+        "hidden_changes",
+        "the checkout holds assume-unchanged or skip-worktree files, so it cannot be fingerprinted",
+        "clear the flags (git update-index --no-assume-unchanged --no-skip-worktree)",
+    ))
+}
+
 /// Whether the newest receipt still proves its tree.
 fn judge(receipt: &Value) -> HubResult<()> {
+    check_shape(receipt)?;
     let text = |key: &str| receipt[key].as_str().unwrap_or_default().to_string();
     let again = "run `stenio hub receipt` again on the final tree";
     if receipt["authoritative"] != json!(true) {
@@ -294,7 +333,8 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
 
 /// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
 /// Rows without one, and machines without a ledger, are not judged here.
-pub fn refuse_invalid(ids: &[String]) -> HubResult<()> {
+/// Returns the ids that have no receipt: closing them rests on the note alone.
+pub fn refuse_invalid(ids: &[String]) -> HubResult<Vec<String>> {
     let server = remote::declared()?;
     let mut store = None;
     let mut book = match &server {
@@ -302,16 +342,18 @@ pub fn refuse_invalid(ids: &[String]) -> HubResult<()> {
         None => {
             let path = config::db_path()?;
             if !path.exists() {
-                return Ok(());
+                return Ok(ids.to_vec());
             }
             Ledger::Local(store.insert(Store::open(&path)?))
         }
     };
+    let mut unverified = Vec::new();
     for id in ids {
         let name = row_name(id)?;
-        if let Some(receipt) = book.latest(&name)? {
-            judge(&receipt).map_err(|e| e.with("row", name.clone()))?;
+        match book.latest(&name)? {
+            Some(receipt) => judge(&receipt).map_err(|e| e.with("row", name.clone()))?,
+            None => unverified.push(id.clone()),
         }
     }
-    Ok(())
+    Ok(unverified)
 }

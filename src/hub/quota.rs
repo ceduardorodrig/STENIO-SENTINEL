@@ -1,7 +1,7 @@
 //! Account quota: read from a real source or reported as unknown, never as zero. Stenio runs the
 //! declared read-only commands and accepts samples pushed by a harness; it reads no key files.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -331,10 +331,22 @@ pub fn put(store: &mut Store, account: &str, source: &str, windows: &[Window]) -
             params![account, NO_WINDOW],
         )?;
         for w in windows {
+            // Usage does not fall inside one window: a later push of the same window instance
+            // keeps the higher reading.
+            let held: Option<f64> = tx
+                .query_row(
+                    "SELECT used_pct FROM quota WHERE account = ?1 AND window = ?2 \
+                     AND resets_at = ?3 AND resets_at > ?4",
+                    params![account, w.window, w.resets_at, now],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let used = held.map_or(w.used_pct, |h| h.max(w.used_pct));
             tx.execute(
                 "INSERT OR REPLACE INTO quota(account, window, used_pct, resets_at, \
                  observed_at, source, reason) VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-                params![account, w.window, w.used_pct, w.resets_at, now, source],
+                params![account, w.window, used, w.resets_at, now, source],
             )?;
         }
         let listed: Vec<Value> = windows

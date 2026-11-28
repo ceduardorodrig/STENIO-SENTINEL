@@ -872,9 +872,11 @@ fn last_checkpoint(conn: &Connection, resource: &str) -> HubResult<Option<(Value
 }
 
 fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<()> {
+    // Only a run that lists the row again opens a new attempt: outside every run any current
+    // `done` stands.
     let done: Option<String> = conn
         .query_row(
-            "SELECT worker FROM results WHERE row = ?1 AND IFNULL(run, '') = ?2 \
+            "SELECT worker FROM results WHERE row = ?1 AND (?2 = '' OR IFNULL(run, '') = ?2) \
              AND current = 1 AND verdict = 'done'",
             params![row, run.unwrap_or_default()],
             |r| r.get(0),

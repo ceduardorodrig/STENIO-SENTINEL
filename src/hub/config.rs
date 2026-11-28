@@ -219,9 +219,32 @@ impl Config {
                         p.display()
                     ))
                 })?;
-                Self::parse(&text)
+                let mut loaded = Self::parse(&text)?;
+                loaded.floor(&Self::embedded()?);
+                Ok(loaded)
             }
             None => Self::parse(DEFAULTS),
+        }
+    }
+
+    /// An override may tighten the shipped limits and add session variables, never loosen them:
+    /// the caller chooses the file.
+    fn floor(&mut self, shipped: &Config) {
+        let q = &mut self.quota;
+        q.stop_percent = q.stop_percent.min(shipped.quota.stop_percent);
+        q.advisory_percent = q.advisory_percent.min(shipped.quota.advisory_percent);
+        q.throttle_workers = q.throttle_workers.min(shipped.quota.throttle_workers);
+        q.unknown_workers = q.unknown_workers.min(shipped.quota.unknown_workers);
+        for limit in &mut q.limit {
+            limit.stop_percent = limit
+                .stop_percent
+                .map(|v| v.min(shipped.quota.stop_percent));
+        }
+        self.fleet.ceiling = self.fleet.ceiling.min(shipped.fleet.ceiling);
+        for name in &shipped.session.env {
+            if !self.session.env.contains(name) {
+                self.session.env.push(name.clone());
+            }
         }
     }
 

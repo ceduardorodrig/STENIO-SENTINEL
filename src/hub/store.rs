@@ -143,6 +143,12 @@ pub fn next_counter(conn: &Connection, key: &str) -> HubResult<i64> {
 pub fn append(conn: &Connection, new: NewEvent<'_>) -> HubResult<i64> {
     // Every write that stores text records an event, and the transaction rolls back with it.
     super::hygiene::check(&new.payload)?;
+    let mut new = new;
+    // Nothing proves a person yet, so an owner act records who ran it as unverified.
+    if matches!(new.kind, "quota_override" | "attempts_reset" | "answer") {
+        new.payload["actor"] = actor();
+        new.payload["verified"] = serde_json::Value::Bool(false);
+    }
     let seq = next_counter(conn, "head_seq")?;
     let prev_hash = meta(conn, "head_hash")?.unwrap_or_else(|| GENESIS.to_string());
     let mut event = Event {
@@ -174,6 +180,29 @@ pub fn append(conn: &Connection, new: NewEvent<'_>) -> HubResult<i64> {
     )?;
     set_meta(conn, "head_hash", &event.hash)?;
     Ok(seq)
+}
+
+/// The process that performs an act, as far as it can tell.
+fn actor() -> Value {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let parent = std::fs::read_to_string(format!(
+        "/proc/{}/comm",
+        std::os::unix::process::parent_id()
+    ));
+    let session = [
+        "CLAUDE_CODE_SESSION_ID",
+        "HERMES_SESSION_ID",
+        "OPENCODE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ]
+    .into_iter()
+    .find(|v| var(v).is_some());
+    serde_json::json!({
+        "user": var("USER"),
+        "parent": parent.ok().map(|p| p.trim().to_string()),
+        "ssh": var("SSH_CONNECTION").is_some(),
+        "agent_session": session,
+    })
 }
 
 /// All events in sequence order.
