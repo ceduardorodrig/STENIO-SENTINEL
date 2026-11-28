@@ -80,6 +80,22 @@ commands = [
     "release.sh !--dry-run", "deploy.sh !--dry-run",
 ]
 
+# Merges into a default branch. Allowed for a repository the owner declared in the host file
+# (merge_allowed = ["owner/name"]), or to a caller holding a release: claim whose name matches the
+# repository name (a deploy: claim does not). The judge finds them; no patterns here.
+[[rule]]
+id = "GATE-MERGE"
+why = "merges into a default branch; leave the pull request open for the owner"
+lease = true
+
+[[rule]]
+id = "GATE-QUEUE"
+why = "writes a backlog queue file outside the engine commands"
+
+[[rule]]
+id = "GATE-EXCLUDED"
+why = "does something a standing exclusion of the owner forbids"
+
 # A lease never lifts these.
 [[rule]]
 id = "GATE-TEARDOWN"
@@ -94,7 +110,8 @@ id = "GATE-SELF"
 why = "changes the guard, its configuration, permissions or an owner-only decision"
 commands = [
     "stenio gate override", "stenio hub quota override", "stenio hub answer",
-    "stenio hub reset-attempts", "harness.sh apply", "sync-opencode-permissions.sh",
+    "stenio hub reset-attempts", "stenio backlog adopt", "stenio backlog close --without-receipt",
+    "harness.sh apply", "sync-opencode-permissions.sh",
     "hermes config set|edit|unset", "hermes hooks revoke|accept",
 ]
 

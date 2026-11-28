@@ -83,10 +83,37 @@ impl Written {
                         .map(|b| format!("{b:02x}"))
                         .collect::<String>()
                 });
-                json!({"path": path.display().to_string(), "sha256": hash})
+                json!({"path": path.display().to_string(), "sha256": hash, "engine": 2})
             })
             .collect()
     }
+}
+
+/// The recorded backlog writes as `{resource, payload}`, oldest first.
+pub fn recorded_writes(conn: &Connection) -> HubResult<Vec<Value>> {
+    Ok(super::store::events(conn)?
+        .into_iter()
+        .filter(|e| e.kind == "backlog_write")
+        .map(|e| {
+            let payload: Value = serde_json::from_str(&e.payload).unwrap_or(Value::Null);
+            json!({"resource": e.resource, "payload": payload})
+        })
+        .collect())
+}
+
+/// The backlog writes of the declared ledger; `None` when this host has no ledger.
+pub fn history() -> HubResult<Option<Vec<Value>>> {
+    if let Some(server) = remote::declared()? {
+        let reply = server.call("queue_history", json!({}))?;
+        return Ok(Some(
+            reply["events"].as_array().cloned().unwrap_or_default(),
+        ));
+    }
+    let path = config::db_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    Store::open(&path)?.read(recorded_writes).map(Some)
 }
 
 /// The canonical directory of the `prefix` queue under `root`.

@@ -332,9 +332,8 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
 }
 
 /// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
-/// Rows without one, and machines without a ledger, are not judged here.
-/// Returns the ids that have no receipt: closing them rests on the note alone.
-pub fn refuse_invalid(ids: &[String]) -> HubResult<Vec<String>> {
+/// Returns the ids that have no receipt, or `None` on a machine without a ledger.
+pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Vec<String>>> {
     let server = remote::declared()?;
     let mut store = None;
     let mut book = match &server {
@@ -342,7 +341,7 @@ pub fn refuse_invalid(ids: &[String]) -> HubResult<Vec<String>> {
         None => {
             let path = config::db_path()?;
             if !path.exists() {
-                return Ok(ids.to_vec());
+                return Ok(None);
             }
             Ledger::Local(store.insert(Store::open(&path)?))
         }
@@ -355,5 +354,5 @@ pub fn refuse_invalid(ids: &[String]) -> HubResult<Vec<String>> {
             None => unverified.push(id.clone()),
         }
     }
-    Ok(unverified)
+    Ok(Some(unverified))
 }

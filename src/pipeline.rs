@@ -455,6 +455,7 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         tag_lower.as_deref(),
     ) {
         queue_findings.extend(audit_backlog(&req.path).violations);
+        queue_findings.extend(backlog::outside::audit(&req.path));
     }
     if req.path.is_file() && tag_lower.as_deref().is_none_or(|t| t == "doc") {
         queue_findings.extend(backlog::integrity::audit_file(&req.path));

@@ -21,8 +21,17 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use crate::hub::{config, hooks};
-use judge::{Finding, Judge, PUBLISH, UNREAD};
+use judge::{Finding, Judge, MERGE, PUBLISH, UNREAD};
 pub use selftest::self_test_cases;
+
+/// A decision only a person at a terminal may take, outside any harness session.
+pub fn confirm_owner(word: &str) -> Result<(), String> {
+    let session = config::Config::load()
+        .map_err(|e| e.to_string())?
+        .session
+        .env;
+    grant::confirm_owner(word, &session)
+}
 
 /// A write tool carries the file content, so the gate reads more than the ledger hooks do.
 const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
@@ -112,6 +121,16 @@ fn action_of(payload: &Value) -> Action {
     action
 }
 
+/// Adds the standing exclusions to the list; an unusable source is reported like a host file.
+fn exclude(policy: &mut policy::Policy, host: &mut policy::Host) {
+    let loaded = crate::hub::exclusions::load();
+    if let Some(problem) = loaded.problem {
+        eprintln!("stenio gate: {problem}");
+        host.problems.push(problem);
+    }
+    policy.exclusions = loaded.list;
+}
+
 fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Finding> {
     let mut judge = Judge::new(policy, home, &action.cwd);
     if let Some(command) = &action.command {
@@ -128,6 +147,16 @@ fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Fin
     }
     for file in &action.reads {
         judge.tool_read(file);
+    }
+    // A forge tool a harness calls directly carries no command text.
+    if action.tool.contains("merge_pull_request") {
+        judge.found.push(Finding {
+            repo: None,
+            rule: MERGE,
+            detail: format!("the tool {}", action.tool),
+            segment: action.tool.clone(),
+            cwd: action.cwd.clone(),
+        });
     }
     judge.found
 }
@@ -167,9 +196,18 @@ fn decide(
     };
     let covers = |f: &Finding| {
         needs_lease(f.rule)
-            && held
-                .iter()
-                .any(|claim| names_target(claim, &format!("{} {}", f.segment, place_of(&f.cwd))))
+            && held.iter().any(|claim| {
+                if f.rule == MERGE {
+                    // Only a release claim, and only by the repository's own name.
+                    claim.starts_with("release:")
+                        && f.repo
+                            .as_deref()
+                            .and_then(|r| r.rsplit('/').next())
+                            .is_some_and(|name| names_target(claim, name))
+                } else {
+                    names_target(claim, &format!("{} {}", f.segment, place_of(&f.cwd)))
+                }
+            })
     };
     let leased = found.iter().any(&covers);
     if leased {
@@ -274,7 +312,11 @@ fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
     lines.dedup();
     lines.extend(decision.notes.iter().cloned());
     let first = decision.denied.first().map_or(PUBLISH, |f| f.rule);
-    let way = if first == PUBLISH {
+    let way = if first == MERGE {
+        "open the pull request, leave it open and report it (a declared release flow holds the \
+         release: claim of the repository), or "
+            .to_string()
+    } else if first == PUBLISH {
         "claim the lease of this target first (stenio hub claim --worker <id> release:<name>, \
          the name being a word of the command, the directory or its remote), or "
             .to_string()
@@ -495,13 +537,15 @@ fn hook() -> i32 {
             return allow();
         }
     };
-    let host = policy::host();
-    let policy = policy.with_host(&host);
+    let mut host = policy::host();
+    let mut policy = policy.with_host(&host);
+    exclude(&mut policy, &mut host);
     let home = std::env::var("HOME").unwrap_or_default();
     let action = action_of(&payload);
     let mut found = judge_action(&policy, &home, &action);
     if oversized {
         found.push(Finding {
+            repo: None,
             rule: UNREAD,
             detail: format!(
                 "the tool call is larger than {} MiB and was not judged",
@@ -617,8 +661,9 @@ fn seconds(text: &str) -> Result<i64, String> {
 }
 
 fn check(action: &Action) -> Result<i32, String> {
-    let host = policy::host();
-    let policy = policy::Policy::embedded()?.with_host(&host);
+    let mut host = policy::host();
+    let mut policy = policy::Policy::embedded()?.with_host(&host);
+    exclude(&mut policy, &mut host);
     let home = std::env::var("HOME").unwrap_or_default();
     let found = judge_action(&policy, &home, action);
     if found.is_empty() {

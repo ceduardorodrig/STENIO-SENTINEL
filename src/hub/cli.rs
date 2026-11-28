@@ -439,11 +439,26 @@ fn execute(command: Cmd) -> HubResult<Value> {
             Ok(json!({"ok": true}))
         }
         Cmd::Token { client, out } => server::mint(&client, &out),
-        Cmd::Guide => Ok(Value::String(GUIDE.to_string())),
-        other => match remote::declared()? {
-            Some(server) => execute_remote(&server, other),
-            None => execute_local(other),
-        },
+        Cmd::Guide => Ok(Value::String(format!(
+            "{GUIDE}{}",
+            super::exclusions::load().section()
+        ))),
+        other => {
+            let joining = matches!(other, Cmd::Join { .. });
+            match remote::declared()? {
+                Some(server) => execute_remote(&server, other).map(|mut value| {
+                    // The caller's own list is the one its gate enforces.
+                    if joining {
+                        let standing = super::exclusions::load();
+                        value["exclusions"] = json!(standing.lines());
+                        value["exclusions_source"] =
+                            json!(standing.problem.unwrap_or(standing.source));
+                    }
+                    value
+                }),
+                None => execute_local(other),
+            }
+        }
     }
 }
 

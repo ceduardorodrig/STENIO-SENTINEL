@@ -714,6 +714,8 @@ fn a15_the_backlog_claim_blocks_every_other_writer() -> Fallible {
             "GB-001",
             "--note",
             "done in test",
+            "--state",
+            "discarded",
             "--path",
         ])
         .arg(f.vault());
@@ -1160,8 +1162,8 @@ fn f5_a_claim_without_a_row_is_handed_back_by_its_fence() -> Fallible {
             "--fence",
             fence.as_str(),
             "--verdict",
-            "done",
-            "--proof",
+            "partial",
+            "--remaining",
             "filed",
         ]
         .map(str::to_string)
@@ -1172,6 +1174,19 @@ fn f5_a_claim_without_a_row_is_handed_back_by_its_fence() -> Fallible {
         f.hub(&list.iter().map(String::as_str).collect::<Vec<_>>())
     };
     assert_eq!(call(&w2)?.1["code"], "stale_fence");
+    // `done` needs an engine write of that queue (GB-475).
+    let (_, refused) = f.hub(&[
+        "handback",
+        "--worker",
+        &w1,
+        "--fence",
+        &fence,
+        "--verdict",
+        "done",
+        "--proof",
+        "x",
+    ])?;
+    assert_eq!(refused["code"], "no_queue_write", "{refused}");
     let (code, done) = call(&w1)?;
     assert_eq!(code, 0, "{done}");
     assert_eq!(done["resources"], json!(["backlog:GB:write"]));
