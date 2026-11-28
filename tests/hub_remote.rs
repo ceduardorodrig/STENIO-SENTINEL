@@ -142,6 +142,26 @@ impl Fixture {
         Ok(out["worker"].as_str().ok_or("no worker")?.to_string())
     }
 
+    /// The body of the answer to one operation sent by the client `name`, as it chose to
+    /// fill it.
+    fn op(&self, name: &str, body: &Value) -> Made<Value> {
+        let token = fs::read_to_string(self.root.join(format!("{name}.token")))?;
+        let body = body.to_string();
+        let mut stream = TcpStream::connect(&self.address)?;
+        write!(
+            stream,
+            "POST /v1/op HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: \
+             application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.address,
+            token.trim(),
+            body.len()
+        )?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        let sent = reply.split("\r\n\r\n").nth(1).ok_or("no body")?;
+        Ok(serde_json::from_str(sent.trim())?)
+    }
+
     /// The status line of a raw request.
     fn raw(&self, headers: &str) -> Made<String> {
         let mut stream = TcpStream::connect(&self.address)?;
@@ -265,6 +285,24 @@ fn queue_writes_honor_the_served_claim_and_stop_without_the_server() -> Fallible
     assert_eq!(add(&f, "beta", &b)?, 3);
     assert_eq!(fs::read_to_string(&queue)?, written);
     assert!(!f.root.join("home/.local/state/stenio/hub.db").exists());
+    Ok(())
+}
+
+#[test]
+fn a_client_speaks_only_for_its_own_workers_and_whole_receipts() -> Fallible {
+    let f = Fixture::new("believed")?;
+    let a = f.join("alpha")?;
+    f.ok("alpha", &["claim", "--worker", &a, "release:x"])?;
+    let held = |client: &str| -> Made<Value> {
+        let asked = json!({"op": "publish_lease", "args": {"mine": [a.clone()]}});
+        Ok(f.op(client, &asked)?["body"]["held"].clone())
+    };
+    assert_eq!(held("alpha")?, json!(true));
+    assert_eq!(held("beta")?, json!(false));
+    let thin = json!({"op": "receipt_put", "args": {"worker": a, "row": "GB-001",
+        "payload": {"authoritative": true, "exit": 0}}});
+    let said = f.op("alpha", &thin)?;
+    assert_eq!(said["body"]["code"], json!("incomplete_receipt"), "{said}");
     Ok(())
 }
 

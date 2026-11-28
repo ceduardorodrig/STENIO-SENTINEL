@@ -587,7 +587,10 @@ mod override_tests {
             set_override(&mut store, "t", 60, "owner says go", true)?;
             ledger::claim(&mut store, &cfg, &request)?;
             let recorded = store.read(crate::hub::store::events)?;
-            assert!(recorded.iter().any(|e| e.kind == "quota_override"));
+            // The record says who ran it, and that nothing proves a person did.
+            assert!(recorded.iter().any(|e| e.kind == "quota_override"
+                && e.payload.contains(r#""verified":false"#)
+                && e.payload.contains(r#""actor""#)));
             let report = crate::hub::audit::audit(&mut store, None, false)?;
             assert_eq!(report["ok"], json!(true), "{report}");
             set_override(&mut store, "t", 0, "revoked", true)?;
