@@ -16,8 +16,8 @@ ceiling = 5
 [quota]
 # A sample older than this is "stale" and no longer proves there is room.
 fresh_secs = 300
-# Owner policy, 2026-11-28: "eu quero usar 100%, e isso deve estar previsto". New work is
-# refused only when a window is exhausted, that is when its source reports `stop_percent`.
+# Owner policy, 2026-11-28: the whole window is meant to be used, and the engine has to provide
+# for that. New work is refused only when a window is exhausted (its source reports `stop_percent`).
 stop_percent = 100.0
 # From this percentage every claim answers with a warning: checkpoint, and do not start a
 # release or rollout that cannot be finished.
