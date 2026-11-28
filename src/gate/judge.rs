@@ -19,6 +19,7 @@ pub const SECRET: &str = "GATE-SECRET";
 pub const POWER: &str = "GATE-POWER";
 pub const DB: &str = "GATE-DB";
 pub const PUBLISH: &str = "GATE-PUBLISH";
+pub const TEARDOWN: &str = "GATE-TEARDOWN";
 pub const SELF: &str = "GATE-SELF";
 /// Something that would run, or the list that judges it, could not be read.
 pub const UNREAD: &str = "GATE-UNREAD";
@@ -1036,7 +1037,7 @@ impl<'a> Judge<'a> {
             {
                 // The identifiers of the embedded list are the constants above.
                 let id = [
-                    DESTROY, STORAGE, BACKUP, HISTORY, SECRET, POWER, DB, PUBLISH, SELF,
+                    DESTROY, STORAGE, BACKUP, HISTORY, SECRET, POWER, DB, PUBLISH, SELF, TEARDOWN,
                 ]
                 .into_iter()
                 .find(|id| *id == rule.id);

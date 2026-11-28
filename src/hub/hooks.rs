@@ -585,9 +585,9 @@ fn require_served_release(
     Ok(release_verdict(resource, reply["holder"].as_str(), &mine))
 }
 
-/// Whether the caller of this hook payload holds a live `release:` or `deploy:` claim. Without
-/// a ledger to ask, the answer is an error and the caller must not publish.
-pub fn holds_publish_lease(payload: &Value) -> Result<bool, String> {
+/// The live `release:` and `deploy:` claims of the caller of this hook payload. Without a ledger
+/// to ask, the answer is an error and the caller must not publish.
+pub fn publish_leases(payload: &Value) -> Result<Vec<String>, String> {
     let said = |e: HubError| e.to_string();
     let cfg = Config::load().map_err(said)?;
     let session = session_of(&cfg, payload);
@@ -602,7 +602,18 @@ pub fn holds_publish_lease(payload: &Value) -> Result<bool, String> {
                 json!({"mine": mine, "session": session, "agent": agent}),
             )
             .map_err(said)?;
-        return Ok(reply["held"].as_bool().unwrap_or(false));
+        let names: Vec<String> = reply["names"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if names.is_empty() && reply["held"].as_bool() == Some(true) {
+            return Err("the ledger server does not name the claims: upgrade it".to_string());
+        }
+        return Ok(names);
     }
     let Some(mut store) = existing_ledger().map_err(said)? else {
         return Err("this host has no ledger".to_string());
@@ -615,18 +626,25 @@ pub fn holds_publish_lease(payload: &Value) -> Result<bool, String> {
                 .map_err(said)?,
         );
     }
-    store.read(|c| publish_held(c, &mine)).map_err(said)
+    store.read(|c| publish_claims(c, &mine)).map_err(said)
 }
 
-/// Whether one of `mine` holds a live release or deploy claim.
-pub(super) fn publish_held(conn: &rusqlite::Connection, mine: &[String]) -> HubResult<bool> {
+/// The live release and deploy claims held by one of `mine`.
+pub(super) fn publish_claims(
+    conn: &rusqlite::Connection,
+    mine: &[String],
+) -> HubResult<Vec<String>> {
     let live = ledger::claims(
         conn,
         "WHERE released IS NULL AND (resource LIKE 'release:%' OR resource LIKE 'deploy:%')",
         [],
     )?;
     let now = now_ms();
-    Ok(live.iter().any(|c| c.live(now) && mine.contains(&c.holder)))
+    Ok(live
+        .into_iter()
+        .filter(|c| c.live(now) && mine.contains(&c.holder))
+        .map(|c| c.resource)
+        .collect())
 }
 
 /// A release needs a live `release:<name>` claim of the caller.

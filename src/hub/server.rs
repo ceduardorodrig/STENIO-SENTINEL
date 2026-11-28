@@ -388,7 +388,10 @@ pub fn dispatch(
                 mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
             }
             let mine = owned(&mut store, client, mine);
-            return store.read(|c| Ok(json!({"ok": true, "held": hooks::publish_held(c, &mine)?})));
+            return store.read(|c| {
+                let names = hooks::publish_claims(c, &mine)?;
+                Ok(json!({"ok": true, "held": !names.is_empty(), "names": names}))
+            });
         }
         "attempts_reset" => {
             if client.role != Role::Owner {

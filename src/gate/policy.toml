@@ -73,11 +73,20 @@ lease = true
 commands = [
     "cargo publish !--dry-run", "npm publish !--dry-run", "pnpm publish !--dry-run",
     "yarn publish", "bun publish !--dry-run", "twine upload", "gem push", "docker push",
-    "podman push", "docker buildx build --push", "docker stack deploy", "docker service update|rm",
-    "docker stack rm", "gh release create|edit|upload", "gh workflow run", "vercel --prod",
-    "vercel deploy", "wrangler deploy|publish", "netlify deploy", "terraform apply|destroy",
-    "tofu apply|destroy", "kubectl apply|delete|replace", "helm install|upgrade|uninstall",
+    "podman push", "docker buildx build --push", "docker stack deploy", "docker service update",
+    "gh release create|edit|upload", "gh workflow run", "vercel --prod",
+    "vercel deploy", "wrangler deploy|publish", "netlify deploy", "terraform apply !-destroy",
+    "tofu apply !-destroy", "kubectl apply|replace", "helm install|upgrade",
     "release.sh !--dry-run", "deploy.sh !--dry-run",
+]
+
+# A lease never lifts these.
+[[rule]]
+id = "GATE-TEARDOWN"
+why = "removes running services or infrastructure"
+commands = [
+    "docker stack rm", "docker service rm", "terraform destroy", "tofu destroy",
+    "terraform apply -destroy", "tofu apply -destroy", "kubectl delete", "helm uninstall",
 ]
 
 [[rule]]
