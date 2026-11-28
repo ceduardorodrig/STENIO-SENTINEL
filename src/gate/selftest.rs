@@ -488,13 +488,14 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
     let power = || judge_action(policy, HOME, &command("reboot"));
     let run = |found, lease: Result<bool, String>| {
         let held = lease.map(|held| held.then(|| "release:x".to_string()).into_iter().collect());
-        decide(policy, found, dir, "", || held).verdict
+        decide(policy, found, dir, || held).verdict
     };
-    let unrelated = decide(policy, publish(), dir, "/w/repo org/repo", || {
+    let moved = || judge_action(policy, HOME, &command("cd /w/product && docker push x"));
+    let unrelated = decide(policy, moved(), dir, || {
         Ok(vec!["release:other".to_string()])
     })
     .verdict;
-    let by_place = decide(policy, publish(), dir, "/w/repo org/product", || {
+    let by_place = decide(policy, moved(), dir, || {
         Ok(vec!["deploy:product".to_string()])
     })
     .verdict;
@@ -502,7 +503,6 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
         policy,
         judge_action(policy, HOME, &command("docker stack rm x")),
         dir,
-        "",
         || Ok(vec!["release:x".to_string()]),
     )
     .verdict;
@@ -531,7 +531,6 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
             policy,
             judge_action(policy, HOME, &command(text)),
             dir,
-            "",
             || Ok(Vec::new()),
         )
         .verdict

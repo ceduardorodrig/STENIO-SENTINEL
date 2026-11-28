@@ -141,14 +141,12 @@ struct Decision {
     notes: Vec<String>,
 }
 
-/// Applies the lease exemption and the owner's overrides to what the list matched. `place` is
-/// where the action runs (directory and remotes): with the denied command it is what a lease
-/// has to name.
+/// Applies the lease exemption and the owner's overrides to what the list matched. A lease has
+/// to name the denied command, or the directory it runs in and its remotes.
 fn decide(
     policy: &policy::Policy,
     found: Vec<Finding>,
     state: &Path,
-    place: &str,
     lease: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Decision {
     let rules: Vec<&'static str> = {
@@ -171,7 +169,7 @@ fn decide(
         needs_lease(f.rule)
             && held
                 .iter()
-                .any(|claim| names_target(claim, &format!("{} {place}", f.segment)))
+                .any(|claim| names_target(claim, &format!("{} {}", f.segment, place_of(&f.cwd))))
     };
     let leased = found.iter().any(&covers);
     if leased {
@@ -510,10 +508,10 @@ fn hook() -> i32 {
                 INPUT_LIMIT / (1024 * 1024)
             ),
             segment: String::new(),
+            cwd: PathBuf::from(&action.cwd),
         });
     }
-    let place = place_of(Path::new(&action.cwd));
-    let mut decision = decide(&policy, found, &state_dir(), &place, || {
+    let mut decision = decide(&policy, found, &state_dir(), || {
         hooks::publish_leases(&payload)
     });
     decision.notes.extend(host.problems.iter().cloned());

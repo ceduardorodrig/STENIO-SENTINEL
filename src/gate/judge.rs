@@ -51,6 +51,8 @@ pub struct Finding {
     /// The denied command itself, with the host or script that runs it: what an override's
     /// `--match` is compared with.
     pub segment: String,
+    /// The directory it runs in, after any `cd` before it.
+    pub cwd: PathBuf,
 }
 
 /// Where the output of a command ends up.
@@ -354,6 +356,7 @@ impl<'a> Judge<'a> {
             rule,
             detail: detail.into(),
             segment: self.segment.clone(),
+            cwd: self.cwd.clone(),
         };
         if !self.found.contains(&finding) {
             self.found.push(finding);

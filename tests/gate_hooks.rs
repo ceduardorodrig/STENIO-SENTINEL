@@ -133,6 +133,12 @@ fn a_held_lease_allows_publishing_only_to_its_holder() {
     let named = hub(&["hub", "claim", "--worker", worker, "release:product"]);
     assert_eq!(named.status.code(), Some(0));
     assert_eq!(home.hook(&push).status.code(), Some(0));
+    // A `cd` before the command moves the target with it.
+    let moved = DEPLOY.replace(
+        "docker stack deploy -c s.yml a",
+        &format!("cd {} && git push origin v1.2.3", repo.display()),
+    );
+    assert_eq!(home.hook(&moved).status.code(), Some(0));
     // No lease lifts a teardown.
     let teardown = DEPLOY.replace("stack deploy -c s.yml a", "stack rm a");
     let refused = home.hook(&teardown);
