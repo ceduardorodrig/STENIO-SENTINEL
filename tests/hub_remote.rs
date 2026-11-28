@@ -493,3 +493,40 @@ fn a_client_of_the_served_ledger_records_and_checks_receipts() -> Fallible {
     );
     Ok(())
 }
+
+#[test]
+fn a_beat_returns_within_its_timeout_while_stdin_stays_open() -> Fallible {
+    let f = Fixture::new("beat")?;
+    // A server that accepts the connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = silent.local_addr()?;
+    let token = f.root.join("alpha.token");
+    let remote = f.root.join("home/.config/stenio/hub-remote.toml");
+    fs::create_dir_all(remote.parent().ok_or("no parent")?)?;
+    fs::write(
+        &remote,
+        format!(
+            "url = \"http://{address}\"\ntoken_file = \"{}\"\ntimeout_secs = 1\n",
+            token.display()
+        ),
+    )?;
+    let started = std::time::Instant::now();
+    let mut child = bin(&f.root)
+        .args(["hub", "beat", "--worker", "w-1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed().as_secs() > 15 {
+            child.kill()?;
+            return Err("beat did not return".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(3));
+    Ok(())
+}
