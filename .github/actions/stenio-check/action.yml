@@ -38,7 +38,11 @@ inputs:
     required: false
     default: "."
   strict:
-    description: "Fail the job on warnings as well as errors ('true'/'false')."
+    description: "Kept for 4.x callers ('true'/'false'): since 5.0.0 an ERROR fails the job either way."
+    required: false
+    default: "false"
+  advisory:
+    description: "Report errors without failing the job ('true'/'false'). Engine 5.0.0 or later."
     required: false
     default: "false"
   github-format:
@@ -119,6 +123,7 @@ runs:
         SCOPE: ${{ inputs.scope }}
         TARGET: ${{ inputs.path }}
         STRICT: ${{ inputs.strict }}
+        ADVISORY: ${{ inputs.advisory }}
         GH_FORMAT: ${{ inputs.github-format }}
       run: |
         set -uo pipefail
@@ -130,8 +135,13 @@ runs:
         case "$GH_FORMAT" in
           true|True|1) ARGS+=(--github-format) ;;
         esac
-        case "$STRICT" in
-          true|True|1) ARGS+=(--strict) ;;
+        case "$ADVISORY" in
+          true|True|1) ARGS+=(--advisory) ;;
+          *)
+            case "$STRICT" in
+              true|True|1) ARGS+=(--strict) ;;
+            esac
+            ;;
         esac
 
         echo "🛡️ stenio ${ARGS[*]}"
