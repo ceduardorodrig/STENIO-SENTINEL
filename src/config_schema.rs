@@ -247,6 +247,14 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("language.baseline", "unset (no debt baseline)"),
     ("parity.files", "[]"),
     ("parity.stenio_container", "unset"),
+    (
+        "parity.failed_units_max",
+        "unset (failed units are not counted)",
+    ),
+    (
+        "parity.unit_restarts_max",
+        "unset (restart loops are not checked)",
+    ),
     ("dependabot.exclude", "[]"),
     ("ci.parity_exclude", "[]"),
     ("env_wiring.ignore", "[]"),

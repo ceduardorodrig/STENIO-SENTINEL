@@ -252,9 +252,11 @@ fn a3_twenty_processes_claiming_one_row_give_exactly_one_winner() -> Fallible {
                 "1",
             ])?;
         }
+        // A row of its own each round: a released claim counts against a row's churn budget.
+        let row = format!("row:GB-{:03}", 100 + round);
         let running = workers
             .iter()
-            .map(|w| f.spawn(&["claim", "--worker", w, "row:GB-002"]))
+            .map(|w| f.spawn(&["claim", "--worker", w, row.as_str()]))
             .collect::<Result<Vec<_>, _>>()?;
         let mut won = Vec::new();
         for (worker, child) in workers.iter().zip(running) {
@@ -434,7 +436,20 @@ fn a9_quota_gates_new_claims() -> Fallible {
     assert_eq!(resume.timestamp(), resets + 120);
     // A lock claim is finishing work, not new work.
     f.claim(&w1, "backlog:GB:write")?;
-    put("50")?;
+    // A lower reading is believed only for a new window.
+    let next_window = (resets + 600).to_string();
+    f.ok(&[
+        "quota",
+        "put",
+        "--account",
+        "claude",
+        "--window",
+        "five_hour",
+        "--used",
+        "50",
+        "--resets-at",
+        &next_window,
+    ])?;
     f.claim(&w1, "row:GB-001")?;
 
     // No sample: one working worker per account.
@@ -988,8 +1003,8 @@ fn a17_north_star_two_harnesses_one_dies_the_other_finishes() -> Fallible {
     assert!(position("lease_expired", "row:GB-001", &w1)? < position("claim", "row:GB-001", &w2)?);
     assert!(position("claim", "row:GB-001", &w2)? < position("handback", "row:GB-001", &w2)?);
 
-    f.ok(&["answer", "--id", "1", "--text", "a"])?;
-    f.refused(&["answer", "--id", "1", "--text", "b"], "answered")?;
+    // Only a person at a terminal answers.
+    f.refused(&["answer", "--id", "1", "--text", "a"], "owner_only")?;
     f.ok(&["run", "close", "--run", &run])?;
     f.ok(&["audit", "--run", &run, "--require-final"])?;
     Ok(())

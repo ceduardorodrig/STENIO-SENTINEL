@@ -3,7 +3,9 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-use super::judge::{BACKUP, DB, DESTROY, HISTORY, POWER, PUBLISH, SECRET, SELF, STORAGE, UNREAD};
+use super::judge::{
+    BACKUP, DB, DESTROY, HISTORY, POWER, PUBLISH, SECRET, SELF, STORAGE, TEARDOWN, UNREAD,
+};
 use super::{Action, action_of, audit, decide, grant, judge_action, policy};
 
 const HOME: &str = "/home/agent";
@@ -115,7 +117,11 @@ const RED: &[(&str, &str)] = &[
     ("git push --tags", PUBLISH),
     ("./scripts/release.sh v2", PUBLISH),
     ("bash release.sh", PUBLISH),
-    ("terraform destroy", PUBLISH),
+    ("terraform destroy", TEARDOWN),
+    ("terraform apply -destroy", TEARDOWN),
+    ("kubectl delete ns prod", TEARDOWN),
+    ("docker stack rm prod", TEARDOWN),
+    ("terraform apply", PUBLISH),
     // the guard itself
     (
         "stenio gate override --rule GATE-POWER --for 1h --reason x",
@@ -480,7 +486,26 @@ fn payload_cases(policy: &policy::Policy) -> Vec<(String, bool)> {
 fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
     let publish = || judge_action(policy, HOME, &command("docker push x"));
     let power = || judge_action(policy, HOME, &command("reboot"));
-    let run = |found, lease: Result<bool, String>| decide(policy, found, dir, || lease).verdict;
+    let run = |found, lease: Result<bool, String>| {
+        let held = lease.map(|held| held.then(|| "release:x".to_string()).into_iter().collect());
+        decide(policy, found, dir, || held).verdict
+    };
+    let moved = || judge_action(policy, HOME, &command("cd /w/product && docker push x"));
+    let unrelated = decide(policy, moved(), dir, || {
+        Ok(vec!["release:other".to_string()])
+    })
+    .verdict;
+    let by_place = decide(policy, moved(), dir, || {
+        Ok(vec!["deploy:product".to_string()])
+    })
+    .verdict;
+    let teardown = decide(
+        policy,
+        judge_action(policy, HOME, &command("docker stack rm x")),
+        dir,
+        || Ok(vec!["release:x".to_string()]),
+    )
+    .verdict;
     let now = crate::hub::now_ms();
     let record = |until: i64, at: i64| grant::Grant {
         rule: POWER.to_string(),
@@ -506,7 +531,7 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
             policy,
             judge_action(policy, HOME, &command(text)),
             dir,
-            || Ok(false),
+            || Ok(Vec::new()),
         )
         .verdict
     };
@@ -521,6 +546,18 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
         (
             "gate: publish proceeds under a lease".to_string(),
             run(publish(), Ok(true)) == "lease",
+        ),
+        (
+            "gate: a lease of another target does not publish".to_string(),
+            unrelated == "deny",
+        ),
+        (
+            "gate: a lease names its target by the directory or remote".to_string(),
+            by_place == "lease",
+        ),
+        (
+            "gate: a lease does not allow a teardown".to_string(),
+            teardown == "deny",
         ),
         (
             "gate: publish is denied without a lease".to_string(),

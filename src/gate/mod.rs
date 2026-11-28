@@ -141,12 +141,13 @@ struct Decision {
     notes: Vec<String>,
 }
 
-/// Applies the lease exemption and the owner's overrides to what the list matched.
+/// Applies the lease exemption and the owner's overrides to what the list matched. A lease has
+/// to name the denied command, or the directory it runs in and its remotes.
 fn decide(
     policy: &policy::Policy,
     found: Vec<Finding>,
     state: &Path,
-    lease: impl FnOnce() -> Result<bool, String>,
+    lease: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Decision {
     let rules: Vec<&'static str> = {
         let mut r: Vec<&'static str> = found.iter().map(|f| f.rule).collect();
@@ -156,25 +157,35 @@ fn decide(
     };
     let needs_lease = |rule: &str| policy.rules.iter().any(|r| r.id == rule && r.lease);
     let mut notes = Vec::new();
-    let leased = found.iter().any(|f| needs_lease(f.rule)) && {
-        match lease() {
-            Ok(held) => {
-                if held {
-                    notes.push("allowed under a held release or deploy lease".to_string());
-                }
-                held
-            }
-            Err(why) => {
-                notes.push(format!("the lease could not be checked: {why}"));
-                false
-            }
-        }
+    let held: Vec<String> = if found.iter().any(|f| needs_lease(f.rule)) {
+        lease().unwrap_or_else(|why| {
+            notes.push(format!("the lease could not be checked: {why}"));
+            Vec::new()
+        })
+    } else {
+        Vec::new()
     };
+    let covers = |f: &Finding| {
+        needs_lease(f.rule)
+            && held
+                .iter()
+                .any(|claim| names_target(claim, &format!("{} {}", f.segment, place_of(&f.cwd))))
+    };
+    let leased = found.iter().any(&covers);
+    if leased {
+        notes.push("allowed under a held release or deploy lease".to_string());
+    }
+    if !held.is_empty() && found.iter().any(|f| needs_lease(f.rule) && !covers(f)) {
+        notes.push(format!(
+            "held {} names neither the command, the directory nor its remote",
+            held.join(", ")
+        ));
+    }
     let now = crate::hub::now_ms();
     let mut overridden = false;
     let denied: Vec<Finding> = found
         .into_iter()
-        .filter(|f| !(leased && needs_lease(f.rule)))
+        .filter(|f| !covers(f))
         .filter(|f| match grant::covering(state, f.rule, &f.segment, now) {
             Some(g) => {
                 overridden = true;
@@ -201,6 +212,58 @@ fn decide(
     }
 }
 
+/// Whether the claim `release:<name>` or `deploy:<name>` names this target: every part of the
+/// name is a word of it. A part of five or more letters may also begin a word, as an
+/// organisation named after its product does.
+fn names_target(claim: &str, target: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let Some((_, name)) = claim.split_once(':') else {
+        return false;
+    };
+    let (named, there) = (words(name), words(target));
+    !named.is_empty()
+        && named.iter().all(|n| {
+            there
+                .iter()
+                .any(|w| w == n || (n.len() >= 5 && w.starts_with(n.as_str())))
+        })
+}
+
+/// The directory of the action and the repository paths of its Git remotes (never the server
+/// name, which would let a claim such as `release:github` name everything).
+fn place_of(cwd: &Path) -> String {
+    let mut place = cwd.display().to_string();
+    let Some(root) = cwd.ancestors().find(|d| d.join(".git").exists()) else {
+        return place;
+    };
+    let mut git = root.join(".git");
+    // A linked work tree names its Git directory in a file; the configuration is shared.
+    if let Ok(text) = std::fs::read_to_string(&git)
+        && let Some(dir) = text.trim().strip_prefix("gitdir:")
+    {
+        git = root.join(dir.trim());
+        if let Ok(common) = std::fs::read_to_string(git.join("commondir")) {
+            git = git.join(common.trim());
+        }
+    }
+    let config = std::fs::read_to_string(git.join("config")).unwrap_or_default();
+    for url in config
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("url = "))
+    {
+        let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let path = url.split_once(['/', ':']).map_or("", |(_, path)| path);
+        place.push(' ');
+        place.push_str(path);
+    }
+    place
+}
+
 fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
     let mut lines: Vec<String> = decision
         .denied
@@ -212,7 +275,9 @@ fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
     lines.extend(decision.notes.iter().cloned());
     let first = decision.denied.first().map_or(PUBLISH, |f| f.rule);
     let way = if first == PUBLISH {
-        "claim the lease first (stenio hub claim --worker <id> release:<name>), or ".to_string()
+        "claim the lease of this target first (stenio hub claim --worker <id> release:<name>, \
+         the name being a word of the command, the directory or its remote), or "
+            .to_string()
     } else {
         String::new()
     };
@@ -443,10 +508,11 @@ fn hook() -> i32 {
                 INPUT_LIMIT / (1024 * 1024)
             ),
             segment: String::new(),
+            cwd: PathBuf::from(&action.cwd),
         });
     }
     let mut decision = decide(&policy, found, &state_dir(), || {
-        hooks::holds_publish_lease(&payload)
+        hooks::publish_leases(&payload)
     });
     decision.notes.extend(host.problems.iter().cloned());
     let changes = action.command.is_some()

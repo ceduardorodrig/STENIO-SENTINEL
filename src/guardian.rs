@@ -873,6 +873,8 @@ pub fn audit_stenio_integrity(stenio_src_dir: &Path) -> GuardianReport {
                 "GATE-PUBLISH",
                 "GATE-SELF",
                 "GATE-UNREAD",
+                "GATE-TEARDOWN",
+                "GATE-LOAD",
                 "guard_files",
                 "protected_trees",
             ],
@@ -880,7 +882,7 @@ pub fn audit_stenio_integrity(stenio_src_dir: &Path) -> GuardianReport {
         (
             "gate/mod.rs",
             &[
-                "holds_publish_lease",
+                "publish_leases",
                 "judge_action",
                 "audit::append",
                 "confirm_owner",

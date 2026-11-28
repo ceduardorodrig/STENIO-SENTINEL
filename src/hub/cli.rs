@@ -824,7 +824,16 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             };
             ledger::ask(&mut open()?, &request)
         }
-        Cmd::Answer { id, text, via } => ledger::answer(&mut open()?, id, &text, &via),
+        Cmd::Answer { id, text, via } => {
+            if !std::io::stdin().is_terminal() {
+                return Err(HubError::refused(
+                    "owner_only",
+                    "an answer is the owner's and needs an interactive terminal",
+                    "ask the owner (stenio hub ask)",
+                ));
+            }
+            ledger::answer(&mut open()?, id, &text, &via)
+        }
         Cmd::Receipt {
             who,
             row,

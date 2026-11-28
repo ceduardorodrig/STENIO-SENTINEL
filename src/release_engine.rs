@@ -942,6 +942,41 @@ fn check_remote_version(r: &dyn Runner, a: &RelArgs, version: &str) -> Line {
     }
 }
 
+/// A version answer proves the image, not that the served engine can work: one vault scan inside
+/// the redeployed container must finish. Findings (exit 1) are the vault's, a kill (137) or a
+/// usage error is the release's (GB-459).
+fn check_remote_scan(r: &dyn Runner, a: &RelArgs) -> Line {
+    let script = scan_script(&a.container);
+    match remote(r, a, &script, Duration::from_secs(900)) {
+        Ok(o) if out_ok(&o) => match o.stdout.split("scan-rc=").nth(1).map(str::trim) {
+            Some(code @ ("0" | "1")) => pass(
+                "kuaray-scan",
+                format!("{} scanned {SCAN_PATH} and exited {code}", a.container),
+            ),
+            code => fail(
+                "kuaray-scan",
+                format!(
+                    "the scan of {SCAN_PATH} in {} did not finish: exit {}",
+                    a.container,
+                    code.unwrap_or("unknown")
+                ),
+            ),
+        },
+        Ok(o) => fail("kuaray-scan", format!("ssh exited {}", o.code)),
+        Err(e) => fail("kuaray-scan", e),
+    }
+}
+
+/// Where the served container mounts the vault.
+const SCAN_PATH: &str = "/vault";
+
+fn scan_script(container: &str) -> String {
+    format!(
+        "docker exec {container} stenio --scope vault --path {SCAN_PATH} --compact >/dev/null \
+         2>&1; echo scan-rc=$?"
+    )
+}
+
 fn check_self_test(r: &dyn Runner, a: &RelArgs) -> Line {
     let dir = match install_dir(a) {
         Ok(d) => d,
@@ -1062,6 +1097,7 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
     out.push(check_pull(r, a, &version));
     out.push(check_up(r, a));
     out.push(check_remote_version(r, a, &version));
+    out.push(check_remote_scan(r, a));
     let sound = out.iter().all(|l| l.status != Status::Fail);
     out.extend(rollout_lines(r, a, &version, sound));
     out.push(check_rollback(r, a, &version, &old, retag_ran));
@@ -1124,6 +1160,7 @@ fn plan(a: &RelArgs) -> Vec<(&'static str, String)> {
         ("kuaray-pull", format!("ssh {} docker pull {}:{version} && docker tag {}:{version} {}:{}", a.host, a.image_repo, a.image_repo, a.image_repo, tag_major(&version))),
         ("kuaray-up", format!("ssh {} cd {} && docker compose up -d {}", a.host, a.compose_dir, a.service)),
         ("kuaray-version", format!("ssh {} docker exec {} stenio --version", a.host, a.container)),
+        ("kuaray-scan", format!("ssh {} {}", a.host, scan_script(&a.container))),
         ("rollout", "for each target of the rollout declaration: scp, version check, rollback copy <path>.prev-<previous>, swap, restart and health; restore on failure and stop".to_string()),
         ("rollout-parity", "ssh <target> sha256sum <path> && <path> --version (every declared target runs the released binary)".to_string()),
         ("rollback-kept", format!("test -f <install-dir>/stenio.prev-<previous> && ssh {} docker image inspect stenio-sentinel:prev-<previous> (FAIL if either is missing)", a.host)),
@@ -1369,6 +1406,7 @@ fn scripted(
         ssh("docker exec miracena-stenio stenio --version"),
         ok(&format!("stenio {remote_version}")),
     );
+    m.insert(ssh(&scan_script("miracena-stenio")), ok("scan-rc=0"));
     m.insert(
         key(&[&bin, "--self-test"].map(String::from)),
         ok("self-test ok"),
@@ -1408,6 +1446,13 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     let (a3, tree3) = fixture_tree("4.17.0", "4.18.0");
     let missing = run_steps(&Fake(std::collections::BTreeMap::new()), &a3);
     let _ = std::fs::remove_dir_all(&tree3);
+    let (a5, tree5) = fixture_tree("4.17.0", "4.18.0");
+    let mut answers = scripted(&a5, "4.18.0");
+    let script = scan_script("miracena-stenio");
+    let argv = ["ssh", "-o", "BatchMode=yes", "kuaray", &script].map(String::from);
+    answers.insert(key(&argv), (0, "scan-rc=137".to_string()));
+    let killed = run_steps(&Fake(answers), &a5);
+    let _ = std::fs::remove_dir_all(&tree5);
     // A refused `cargo build --locked` leaves the previous binary in target/release: the tag says
     // 4.18.0 while the file still declares 4.19.0. That is a FAIL before anything is installed.
     let (a4, tree4) = fixture_tree("4.17.0", "4.19.0");
@@ -1571,6 +1616,18 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             drift
                 .iter()
                 .any(|l| l.name == "kuaray-version" && l.status == Status::Fail),
+        ),
+        (
+            "release-engine fails when a scan in the redeployed container is killed".to_string(),
+            killed
+                .iter()
+                .any(|l| l.name == "kuaray-scan" && l.status == Status::Fail),
+        ),
+        (
+            "release-engine fails when a scan in the redeployed container is killed".to_string(),
+            killed
+                .iter()
+                .any(|l| l.name == "kuaray-scan" && l.status == Status::Fail),
         ),
         (
             "release-engine good run passes every step".to_string(),

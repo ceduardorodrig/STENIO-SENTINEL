@@ -476,9 +476,16 @@ pub fn run_cli(argv: &[String]) -> i32 {
     prefixes.dedup();
     // GB-354: a recorded proof that the tree has left behind does not close a row.
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-    if let Err(e) = crate::hub::receipt::refuse_invalid(&ids) {
-        eprintln!("{e}");
-        return e.exit_code();
+    match crate::hub::receipt::refuse_invalid(&ids) {
+        Ok(unverified) => {
+            for id in unverified {
+                println!("unverified {id}: no replay receipt, the note is the only proof");
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return e.exit_code();
+        }
     }
     // Planned and applied under one lock, so no other writer changes a file in between.
     let written =

@@ -52,8 +52,9 @@ unavailable.
    A fence without a row (queue, release, deploy) is handed back the same way, without
    `--row`.
 8. `lease_lost` or `stale_fence`: stop writing; someone else may own the row now.
-9. `attempts`: the row was left to expire or handed back `failed` too often (default 3). Take
-   another row; only the owner runs `reset-attempts --row <ID> --reason <why>`.
+9. `attempts`: the row was left to expire or handed back `failed` too often (default 3), or was
+   released without a result or handed back `blocked` too often (default 6). Take another row;
+   only the owner runs `reset-attempts --row <ID> --reason <why>`.
 
 ## Coordinator duties
 

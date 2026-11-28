@@ -21,6 +21,9 @@ pub const SECRET: &str = "GATE-SECRET";
 pub const POWER: &str = "GATE-POWER";
 pub const DB: &str = "GATE-DB";
 pub const PUBLISH: &str = "GATE-PUBLISH";
+pub const TEARDOWN: &str = "GATE-TEARDOWN";
+/// A command that can starve a host declared small.
+pub const LOAD: &str = "GATE-LOAD";
 pub const SELF: &str = "GATE-SELF";
 /// Something that would run, or the list that judges it, could not be read.
 pub const UNREAD: &str = "GATE-UNREAD";
@@ -53,6 +56,8 @@ pub struct Finding {
     /// The denied command itself, with the host or script that runs it: what an override's
     /// `--match` is compared with.
     pub segment: String,
+    /// The directory it runs in, after any `cd` before it.
+    pub cwd: PathBuf,
 }
 
 /// Where the output of a command ends up.
@@ -85,6 +90,8 @@ pub struct Judge<'a> {
     scripts: Vec<PathBuf>,
     /// The command being judged runs on another host.
     remote: bool,
+    /// That host is declared small.
+    small: bool,
     text_read: usize,
     stages: usize,
     started: Instant,
@@ -347,6 +354,7 @@ impl<'a> Judge<'a> {
             segment: String::new(),
             scripts: Vec::new(),
             remote: false,
+            small: false,
             text_read: 0,
             stages: 0,
             started: Instant::now(),
@@ -359,6 +367,7 @@ impl<'a> Judge<'a> {
             rule,
             detail: detail.into(),
             segment: self.segment.clone(),
+            cwd: self.cwd.clone(),
         };
         if !self.found.contains(&finding) {
             self.found.push(finding);
@@ -1036,7 +1045,31 @@ impl<'a> Judge<'a> {
         }
     }
 
+    /// A journal read on a small host needs a start and a line limit.
+    fn unbounded(&mut self, program: &str, args: &[String]) {
+        if !self.small || program != "journalctl" {
+            return;
+        }
+        let flag = |short: &str, long: &str| {
+            args.iter().any(|a| {
+                a.strip_prefix(long)
+                    .is_some_and(|r| r.is_empty() || r.starts_with('='))
+                    || (!a.starts_with("--") && a.starts_with(short))
+            })
+        };
+        let reads = !["--disk-usage", "--list-boots", "--version", "--help"]
+            .iter()
+            .any(|f| has_flag(args, f));
+        if reads && !(flag("-S", "--since") && flag("-n", "--lines")) {
+            self.deny(
+                LOAD,
+                "`journalctl` on a small host without --since and --lines",
+            );
+        }
+    }
+
     fn declared(&mut self, program: &str, args: &[String]) {
+        self.unbounded(program, args);
         let policy = self.policy;
         for rule in &policy.rules {
             if let Some(pattern) = rule
@@ -1046,7 +1079,8 @@ impl<'a> Judge<'a> {
             {
                 // The identifiers of the embedded list are the constants above.
                 let id = [
-                    DESTROY, STORAGE, BACKUP, HISTORY, SECRET, POWER, DB, PUBLISH, SELF,
+                    DESTROY, STORAGE, BACKUP, HISTORY, SECRET, POWER, DB, PUBLISH, SELF, TEARDOWN,
+                    LOAD,
                 ]
                 .into_iter()
                 .find(|id| *id == rule.id);
@@ -1677,6 +1711,14 @@ impl<'a> Judge<'a> {
         context.extend(named.iter().map(|w| self.expand(w)));
         self.context.push(context.join(" "));
         let was = std::mem::replace(&mut self.remote, true);
+        let host = rest.first().map(|d| {
+            let d = self.expand(d);
+            let d = d.strip_prefix("ssh://").unwrap_or(&d);
+            let d = d.rsplit('@').next().unwrap_or(d);
+            d.split([':', '/']).next().unwrap_or(d).to_string()
+        });
+        let was_small = self.small;
+        self.small = host.is_some_and(|h| self.policy.paths.small_hosts.contains(&h));
         let home = PathBuf::from(&self.home);
         self.isolated(|judge| {
             judge.cwd = home;
@@ -1686,6 +1728,7 @@ impl<'a> Judge<'a> {
                 judge.fed(&remote, output, Some((&feed, upstream)));
             }
         });
+        self.small = was_small;
         self.remote = was;
         self.context.pop();
     }

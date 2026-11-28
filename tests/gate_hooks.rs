@@ -110,9 +110,40 @@ fn a_held_lease_allows_publishing_only_to_its_holder() {
     let reply: serde_json::Value = serde_json::from_str(&text).expect("join answers JSON");
     let worker = reply["worker"].as_str().expect("worker id");
     assert_eq!(home.hook(DEPLOY).status.code(), Some(2));
-    let claimed = hub(&["hub", "claim", "--worker", worker, "deploy:app"]);
+    // A claim of another target lifts nothing.
+    let unrelated = hub(&["hub", "claim", "--worker", worker, "release:nothing-at-all"]);
+    assert_eq!(unrelated.status.code(), Some(0));
+    assert_eq!(home.hook(DEPLOY).status.code(), Some(2));
+    let claimed = hub(&["hub", "claim", "--worker", worker, "deploy:a"]);
     assert_eq!(claimed.status.code(), Some(0));
     assert_eq!(home.hook(DEPLOY).status.code(), Some(0));
+    // The directory and the repository path of its remote name a target too.
+    let repo = home.0.join("work");
+    std::fs::create_dir_all(repo.join(".git")).expect("work tree");
+    std::fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@example.com:org/Productive.git\n",
+    )
+    .expect("config");
+    let push = format!(
+        r#"{{"tool_name":"shell","tool_input":{{"command":"git push origin v1.2.3"}},"cwd":"{}","session_id":"s1"}}"#,
+        repo.display()
+    );
+    assert_eq!(home.hook(&push).status.code(), Some(2));
+    let named = hub(&["hub", "claim", "--worker", worker, "release:product"]);
+    assert_eq!(named.status.code(), Some(0));
+    assert_eq!(home.hook(&push).status.code(), Some(0));
+    // A `cd` before the command moves the target with it.
+    let moved = DEPLOY.replace(
+        "docker stack deploy -c s.yml a",
+        &format!("cd {} && git push origin v1.2.3", repo.display()),
+    );
+    assert_eq!(home.hook(&moved).status.code(), Some(0));
+    // No lease lifts a teardown.
+    let teardown = DEPLOY.replace("stack deploy -c s.yml a", "stack rm a");
+    let refused = home.hook(&teardown);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("GATE-TEARDOWN"));
     let other = DEPLOY.replace("s1", "s2");
     assert_eq!(home.hook(&other).status.code(), Some(2));
     assert_eq!(home.hook(FORCE).status.code(), Some(2));
@@ -179,4 +210,36 @@ fn gb421_every_audit_entry_names_the_harness() {
         lines[1].contains(r#""harness":""#) && !lines[1].contains(r#""harness":null"#),
         "{text}"
     );
+}
+
+#[test]
+fn a_small_host_gets_no_unbounded_journal_read() {
+    let home = Home::new("small");
+    let config = home.0.join(".config/stenio");
+    std::fs::create_dir_all(&config).expect("config folder");
+    std::fs::write(config.join("gate.toml"), "small_hosts = [\"tiny\"]\n").expect("config");
+    let run = |command: &str| {
+        let payload = format!(
+            r#"{{"tool_name":"Bash","tool_input":{{"command":"{command}"}},"session_id":"s1"}}"#
+        );
+        home.hook(&payload)
+    };
+    let denied = run("ssh me@tiny journalctl -u x");
+    assert_eq!(denied.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("GATE-LOAD"));
+    assert_eq!(
+        run("ssh tiny 'journalctl --since today | tail'")
+            .status
+            .code(),
+        Some(2)
+    );
+    for bounded in [
+        "ssh tiny journalctl --since today -n 200 -u x",
+        "ssh tiny 'journalctl -S -1h --lines=50'",
+        "ssh tiny journalctl --disk-usage",
+        "ssh big journalctl -u x",
+        "journalctl -u x",
+    ] {
+        assert_eq!(run(bounded).status.code(), Some(0), "{bounded}");
+    }
 }

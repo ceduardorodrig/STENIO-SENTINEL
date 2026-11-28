@@ -16,8 +16,8 @@ ceiling = 5
 [quota]
 # A sample older than this is "stale" and no longer proves there is room.
 fresh_secs = 300
-# Owner policy, 2026-11-28: "eu quero usar 100%, e isso deve estar previsto". New work is
-# refused only when a window is exhausted, that is when its source reports `stop_percent`.
+# Owner policy, 2026-11-28: the whole window is meant to be used, and the engine has to provide
+# for that. New work is refused only when a window is exhausted (its source reports `stop_percent`).
 stop_percent = 100.0
 # From this percentage every claim answers with a warning: checkpoint, and do not start a
 # release or rollout that cannot be finished.
@@ -39,10 +39,12 @@ command_timeout_secs = 30
 claude-code = "anthropic"
 opencode = "opencode-go"
 
-# How many attempts a row gets (a lease left to expire or a `failed` hand-back). Over the limit a
-# claim is refused until the owner resets the row.
+# How many attempts a row gets (a lease left to expire or a `failed` hand-back), and how often it
+# may be given up (released without a result, or `blocked`). Over either limit a claim is refused
+# until the owner resets the row.
 [attempts]
 limit = 3
+churn = 6
 
 # The harness session id: variables its shell commands see, and fields of its hook payloads.
 # `join` binds the worker to it, so `beat --from-hook` and `guard` need no exported worker id.

@@ -35,6 +35,9 @@ pub struct Client {
     sha256: String,
     #[serde(default)]
     role: Role,
+    /// Quota accounts whose readings this client may push; absent: any.
+    #[serde(default)]
+    accounts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -111,6 +114,15 @@ pub fn mint(name: &str, out: &Path) -> HubResult<Value> {
 
 fn client_key(worker: &str) -> String {
     format!("client:{worker}")
+}
+
+/// The ids among `named` that belong to `client`: what a request says about other workers is
+/// not believed.
+fn owned(store: &mut Store, client: &Client, named: Vec<String>) -> Vec<String> {
+    named
+        .into_iter()
+        .filter(|w| own_worker(store, client, w).is_ok())
+        .collect()
 }
 
 /// A worker belongs to the client that joined it. One registered before the server existed
@@ -324,10 +336,11 @@ pub fn dispatch(
             ledger::sweep_now(&mut store)?;
             let session = text(&args, "session");
             let mut mine = strings(&args, "mine");
+            if let Some(session) = &session {
+                mine.extend(store.read(|c| ledger::session_workers(c, session))?);
+            }
+            let mine = owned(&mut store, client, mine);
             return store.read(|c| {
-                if let Some(session) = &session {
-                    mine.extend(ledger::session_workers(c, session)?);
-                }
                 queue_free(c, &strings(&args, "prefixes"), &mine)?;
                 Ok(json!({"ok": true}))
             });
@@ -352,10 +365,11 @@ pub fn dispatch(
             let session = text(&args, "session");
             let agent = text(&args, "agent").unwrap_or_default();
             let mut mine = strings(&args, "mine");
+            if let Some(session) = &session {
+                mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
+            }
+            let mine = owned(&mut store, client, mine);
             return store.read(|c| {
-                if let Some(session) = &session {
-                    mine.extend(hooks::tree_speakers(c, session, &agent)?);
-                }
                 for path in strings(&args, "paths") {
                     let own = format!("/@{}{path}", client.name);
                     if let Some(refused) = guard::tree_refusal(c, &own, &mine)? {
@@ -370,11 +384,13 @@ pub fn dispatch(
             let session = text(&args, "session");
             let agent = text(&args, "agent").unwrap_or_default();
             let mut mine = strings(&args, "mine");
+            if let Some(session) = &session {
+                mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
+            }
+            let mine = owned(&mut store, client, mine);
             return store.read(|c| {
-                if let Some(session) = &session {
-                    mine.extend(hooks::tree_speakers(c, session, &agent)?);
-                }
-                Ok(json!({"ok": true, "held": hooks::publish_held(c, &mine)?}))
+                let names = hooks::publish_claims(c, &mine)?;
+                Ok(json!({"ok": true, "held": !names.is_empty(), "names": names}))
             });
         }
         "attempts_reset" => {
@@ -400,7 +416,10 @@ pub fn dispatch(
                 .get("payload")
                 .filter(|p| p.is_object())
                 .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
-            receipt::record(&mut store, &worker, &required(&args, "row")?, payload)?;
+            let mut payload = payload.clone();
+            receipt::check_shape(&payload)?;
+            payload["attested_by"] = json!(client.name);
+            receipt::record(&mut store, &worker, &required(&args, "row")?, &payload)?;
             return Ok(json!({"ok": true}));
         }
         "receipt_latest" => return receipt::latest_of(&mut store, &required(&args, "row")?),
@@ -430,6 +449,18 @@ pub fn dispatch(
         }
         "quota_put" => {
             let account = required(&args, "account")?;
+            if let Some(bound) = &client.accounts
+                && !bound.contains(&account)
+            {
+                return Err(HubError::refused(
+                    "wrong_client",
+                    format!(
+                        "client {} does not report the quota of account {account}",
+                        client.name
+                    ),
+                    "the server's client list names the accounts of each client",
+                ));
+            }
             let source = format!("{}: {}", client.name, required(&args, "source")?);
             if let Some(reason) = text(&args, "unknown") {
                 quota::put_unknown(&mut store, &account, &source, &reason)?;
