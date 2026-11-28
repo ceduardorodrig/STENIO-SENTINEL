@@ -5,7 +5,9 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use super::parse::{self, LITERAL_DOLLAR, SUBST, Simple};
 use super::paths;
@@ -31,6 +33,7 @@ const SQL_LIMIT: u64 = 16 * 1024 * 1024;
 /// hook answers before its harness times it out.
 const TEXT_BUDGET: usize = 16 * 1024 * 1024;
 const STAGE_BUDGET: usize = 200_000;
+const DEADLINE: Duration = Duration::from_secs(6);
 /// Names under which a program reads its standard input as a file.
 const STDIN_NAMES: [&str; 4] = ["-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
 const SSH_VALUED: [&str; 22] = [
@@ -67,7 +70,8 @@ pub struct Judge<'a> {
     policy: &'a Policy,
     home: String,
     cwd: PathBuf,
-    vars: HashMap<String, String>,
+    /// Shared with the subshells that have not written a variable, so entering one is cheap.
+    vars: Rc<HashMap<String, String>>,
     depth: u8,
     in_script: bool,
     /// Where the output of the command being judged goes.
@@ -83,6 +87,7 @@ pub struct Judge<'a> {
     remote: bool,
     text_read: usize,
     stages: usize,
+    started: Instant,
     pub found: Vec<Finding>,
 }
 
@@ -90,7 +95,7 @@ pub struct Judge<'a> {
 struct Subshell {
     cwd: PathBuf,
     cwd_unknown: bool,
-    vars: HashMap<String, String>,
+    vars: Rc<HashMap<String, String>>,
     cases: usize,
 }
 
@@ -333,7 +338,7 @@ impl<'a> Judge<'a> {
             policy,
             home: home.to_string(),
             cwd: cwd.to_path_buf(),
-            vars: HashMap::new(),
+            vars: Rc::default(),
             depth: 0,
             in_script: false,
             output: Output::Shown,
@@ -344,6 +349,7 @@ impl<'a> Judge<'a> {
             remote: false,
             text_read: 0,
             stages: 0,
+            started: Instant::now(),
             found: Vec::new(),
         }
     }
@@ -737,7 +743,7 @@ impl<'a> Judge<'a> {
         let at = command.words.iter().position(|w| w == "for")?;
         let name = command.words.get(at + 1)?.clone();
         if command.words.get(at + 2).is_none_or(|w| w != "in") {
-            self.vars.remove(&name);
+            Rc::make_mut(&mut self.vars).remove(&name);
             return None;
         }
         let values: Vec<String> = command
@@ -752,11 +758,15 @@ impl<'a> Judge<'a> {
                 .iter()
                 .all(|v| !v.contains('$') && !v.contains(SUBST));
         let Some(last) = values.last().filter(|_| known) else {
-            self.vars.remove(&name);
+            Rc::make_mut(&mut self.vars).remove(&name);
             return None;
         };
-        self.vars.insert(name.clone(), last.clone());
+        Rc::make_mut(&mut self.vars).insert(name.clone(), last.clone());
         Some((name, values))
+    }
+
+    fn spent(&self) -> bool {
+        self.stages > STAGE_BUDGET || self.started.elapsed() > DEADLINE
     }
 
     /// Judges one stage once per combination of the loop values it mentions.
@@ -769,18 +779,18 @@ impl<'a> Judge<'a> {
     ) {
         let Some(((name, values), rest)) = bound.split_first() else {
             self.stages += 1;
-            if self.stages <= STAGE_BUDGET {
+            if !self.spent() {
                 self.stage(pipeline, index, out);
             } else {
-                self.unread("too many commands to judge");
+                self.unread("too many commands to judge in time");
             }
             return;
         };
         for value in values {
-            if self.stages > STAGE_BUDGET {
-                return;
+            if self.spent() {
+                return self.unread("too many commands to judge in time");
             }
-            self.vars.insert(name.clone(), value.clone());
+            Rc::make_mut(&mut self.vars).insert(name.clone(), value.clone());
             self.each_value(rest, pipeline, index, out);
         }
     }
@@ -855,7 +865,7 @@ impl<'a> Judge<'a> {
                 if argv.len() == 1 || argv[1..].iter().all(|w| assignment(w).is_some()) {
                     let value = self.expand(value);
                     if !value.contains(SUBST) {
-                        self.vars.insert(name.to_string(), value);
+                        Rc::make_mut(&mut self.vars).insert(name.to_string(), value);
                     }
                 }
                 argv = &argv[1..];
