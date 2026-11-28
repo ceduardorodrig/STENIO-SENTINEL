@@ -38,6 +38,10 @@ pub fn dispatch_mcp_request(
 ) -> Option<McpResponse> {
     let req_id = req.id.clone().unwrap_or(Value::Null);
 
+    if let Some(answer) = crate::sentinel::mcp::intercept(req, repo_root) {
+        return Some(answer);
+    }
+
     match req.method.as_str() {
         "initialize" => Some(McpResponse {
             jsonrpc: "2.0".to_string(),
@@ -62,7 +66,7 @@ pub fn dispatch_mcp_request(
             error: None,
         }),
         "tools/list" => {
-            let tools = json!({
+            let mut tools = json!({
                 "tools": [
                     {
                         "name": "stenio_scan",
@@ -195,6 +199,7 @@ pub fn dispatch_mcp_request(
                     }
                 ]
             });
+            crate::sentinel::mcp::extend(&mut tools);
 
             Some(McpResponse {
                 jsonrpc: "2.0".to_string(),

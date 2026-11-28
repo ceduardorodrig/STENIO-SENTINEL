@@ -18,6 +18,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     "preflight",
     "release-engine",
     "secrets-guard",
+    "sentinel",
     "sweep",
     "verify-host",
     "verify-release",

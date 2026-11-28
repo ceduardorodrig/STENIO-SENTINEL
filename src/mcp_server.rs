@@ -20,6 +20,8 @@ use crate::mcp::{McpRequest, dispatch_mcp_request};
 pub struct ServerState {
     pub repo_root: PathBuf,
     pub whitelist: Whitelist,
+    /// Bound to loopback, or every request authenticated.
+    pub infrastructure_facts: bool,
 }
 
 /// Starts the native HTTP Server-Sent Events (SSE) MCP server for StenioSentinel.
@@ -39,6 +41,7 @@ pub async fn start_mcp_sse_server(
     let state = Arc::new(ServerState {
         repo_root,
         whitelist,
+        infrastructure_facts: addr.ip().is_loopback() || policy.has_token(),
     });
 
     let app = Router::new()
@@ -110,14 +113,18 @@ async fn message_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<McpRequest>,
 ) -> impl IntoResponse {
-    let response =
-        dispatch_mcp_request(&req, &state.repo_root, &state.whitelist).unwrap_or_else(|| {
-            crate::mcp::McpResponse {
-                jsonrpc: "2.0".to_string(),
-                id: req.id.unwrap_or(serde_json::Value::Null),
-                result: Some(json!({})),
-                error: None,
-            }
+    let refused = if state.infrastructure_facts {
+        None
+    } else {
+        crate::sentinel::mcp::refuse_unauthenticated(&req)
+    };
+    let response = refused
+        .or_else(|| dispatch_mcp_request(&req, &state.repo_root, &state.whitelist))
+        .unwrap_or_else(|| crate::mcp::McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: req.id.unwrap_or(serde_json::Value::Null),
+            result: Some(json!({})),
+            error: None,
         });
 
     Json(response)
@@ -125,8 +132,33 @@ async fn message_handler(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn test_mcp_server_module() {
         assert_eq!(1 + 1, 2);
+    }
+
+    /// A server that authenticates nobody and is reachable from the network serves no
+    /// infrastructure fact.
+    #[tokio::test]
+    async fn infrastructure_facts_need_loopback_or_a_token() -> Result<()> {
+        let state = Arc::new(ServerState {
+            repo_root: PathBuf::from("."),
+            whitelist: Whitelist::default(),
+            infrastructure_facts: false,
+        });
+        let request: McpRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "stenio_hosts", "arguments": {}}
+        }))?;
+        let response = message_handler(State(state), Json(request))
+            .await
+            .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 65_536).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["result"]["structuredContent"]["verdict"], "REFUSED");
+        assert!(body["result"]["structuredContent"]["items"].is_null());
+        Ok(())
     }
 }

@@ -238,6 +238,38 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 - `stenio hub <command> [--json]`: the shared work ledger (v4.46.0), a local SQLite file written only by the engine (`$STENIO_HUB_DB`, else `$XDG_STATE_HOME/stenio/hub.db`; refused on network filesystems and synchronised folders). Commands: `join`, `run start|show|close`, `claim` (all or nothing, one fence per call, leases with expiry and takeover), `beat` (`--from-hook` for harness hooks), `release`, `status`, `event` (checkpoint handed to the successor), `handback` (refused for a stale fence; recorded, not replayed), `ask`/`answer`/`questions`, `backlog`, `quota refresh|put|show` (a source that cannot be read is `unknown`, never 0%), `audit` (hash chain plus state tables), `export` (JSON lines), `guide`. Exit codes: 0 done, 1 refused, 2 usage, 3 ledger unavailable. `backlog close` and `opportunity add` lock the queue directories and refuse to write while another worker holds `backlog:<prefix>:write` (`claim --path <root>` binds the claim to one queue directory). `handback` without `--row` returns a fence that holds no row. A claim of a row or slot reads the account's declared quota source when no fresh sample exists. Policy and quota sources are declared in `src/hub/defaults.toml` (override: `$STENIO_HUB_CONFIG` or `~/.config/stenio/hub.toml`). Since v4.51.0 the harness hook `guard` also refuses a file edit (every path argument and every file of a patch) inside the live `tree:` claim of another worker; `join` binds the declared session variable of its harness (`[session.harness]`) and warns when the worker is not bound; a row left to expire or handed back `failed` three times (`[attempts]`) is refused until the owner runs `reset-attempts`. Limits: one ledger per server or host and one Unix user, so edits are detected, not prevented.
 - MCP over **stdio** also offers `hub_join`, `hub_status`, `hub_claim`, `hub_beat`, `hub_release`, `hub_event`, `hub_handback`, `hub_ask`, `stenio_quota` and `stenio_backlog` (`structuredContent`, `isError`, paged); the HTTP server does not. Every tool result now carries `isError`: a rejected gate, a scan with errors, a missing path, invalid arguments, an unknown tool or a failed subcommand.
 
+## Sentinel: discovery and read-only infrastructure facts (`stenio sentinel`)
+
+Discover, compare with intent, report coverage. Exit 0 clean, 1 findings, 3 incomplete (the blind list names every object that was not observed; findings take precedence). Unknown, stale or unreachable is never reported as healthy.
+
+- `stenio sentinel collect [--registry F] [--root DIR] [--state-dir DIR]`: this host writes its own snapshot (`<host>.json`, mode 0600, in `$STENIO_SENTINEL_DIR`, else `$XDG_STATE_HOME/stenio/sentinel`). Sources are local and read-only, each bounded by `--timeout-ms`: `tailscale status --json`, `docker ps` (named fields only), `systemctl list-units --failed` and `list-timers`, success receipts (`*-last-ok`, names and times), `df`, `/proc/meminfo`, `ss`, and `.git/config` and `HEAD` below the declared roots. No connection to another host is opened; a host whose snapshot is not in the directory is blind.
+- `stenio sentinel check`: coverage of every host of the listing, the snapshots and the registry; `LOC-DUPLICATE-CHECKOUT` and `LOC-NO-REMOTE`.
+- `stenio sentinel literals [--path DIR] [--against REV] [--write-baseline]`: `ARCH-NO-HARDCODED-TOPOLOGY`. Host names (from the listing, snapshots and registry), tailnet addresses and `/mnt`, `/home`, `/srv` paths are counted per file against `.stenio-topology-baseline.json`, which holds counts only and may only shrink (`ARCH-TOPOLOGY-BASELINE-GREW`). A tree that holds the baseline is also judged on every ordinary scan. In CI pass `--against origin/<base>` and a registry or host listing; without host names the rule is `ARCH-TOPOLOGY-UNJUDGED` and the command exits 3.
+- `stenio sentinel facts <question>` and the MCP tools `stenio_hosts`, `stenio_services`, `stenio_units`, `stenio_health`, `stenio_backups`, `stenio_ports`, `stenio_versions`, `stenio_map`, `stenio_where`, `stenio_drift`: answered from the snapshots. The tools run no command and write nothing. Secret shapes and credential names are replaced by `[withheld]` when a snapshot is written and again when it is read; environments, command lines, labels (except the compose project) and logs are never collected. Over HTTP the tools answer only on a server bound to loopback or requiring `STENIO_MCP_TOKEN`; the transport rules are unchanged.
+
+The registry (`governance/locations.toml` at or above the working or served directory, `$STENIO_LOCATIONS`, or `~/.config/stenio/locations.toml`) holds every private fact; the engine holds none:
+
+An answer is `OK` only when everything expected was observed and judged: a container without a passing health check, a receipt without a declared age limit and a disk or memory figure without `max_used_percent` keep it `INCOMPLETE`.
+
+```toml
+max_age_minutes = 30
+max_used_percent = 90
+receipt_dirs = ["<dir>"]
+[[receipt]]
+name = "nightly-backup"
+max_age_hours = 26
+[[host]]
+name = "node-b"
+offline_ok = "powered on demand"   # waived until the date, listed, never counted as observed
+until = "2027-01-31"
+[roots."node-a"]
+repos = ["<dir>"]
+workdirs = ["<dir>/work"]
+[[duplicate_ok]]
+remote = "forge.example/owner/repo"
+reason = "deployment source"
+```
+
 ## 🔍 Built-in Rule Catalog & Scopes
 
 | Rule ID | Category | Severity | Description |

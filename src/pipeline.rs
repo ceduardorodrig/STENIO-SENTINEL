@@ -659,6 +659,11 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         report.violations.extend(found);
     }
 
+    // A tree that holds a topology baseline is judged against it.
+    let mut topology = crate::sentinel::scan_findings(&req.path)?;
+    selectors::retain_tag(&mut topology, tag_lower.as_deref(), &all_rules);
+    report.violations.extend(topology);
+
     report
         .violations
         .retain(|v| selectors::wanted(v, only_rule));
