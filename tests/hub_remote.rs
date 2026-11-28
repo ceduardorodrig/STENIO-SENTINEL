@@ -70,6 +70,9 @@ impl Fixture {
             assert_eq!(code, 0, "{out}");
             clients.push_str(out["entry"].as_str().ok_or("no entry")?);
             clients.push_str(&format!("role = \"{role}\"\n"));
+            if name == "beta" {
+                clients.push_str("accounts = [\"beta\"]\n");
+            }
         }
         fs::write(root.join("clients.toml"), clients)?;
         let mut serve = bin(&root);
@@ -265,6 +268,44 @@ fn queue_writes_honor_the_served_claim_and_stop_without_the_server() -> Fallible
     assert_eq!(add(&f, "beta", &b)?, 3);
     assert_eq!(fs::read_to_string(&queue)?, written);
     assert!(!f.root.join("home/.local/state/stenio/hub.db").exists());
+    Ok(())
+}
+
+#[test]
+fn a_bound_client_reports_only_its_own_accounts() -> Fallible {
+    let f = Fixture::new("accounts")?;
+    let put = |client: &str, account: &str| {
+        f.hub(
+            client,
+            &[
+                "quota",
+                "put",
+                "--account",
+                account,
+                "--window",
+                "w",
+                "--used",
+                "1",
+            ],
+        )
+    };
+    f.refused(
+        "beta",
+        &[
+            "quota",
+            "put",
+            "--account",
+            "alpha",
+            "--window",
+            "w",
+            "--used",
+            "0",
+        ],
+        "wrong_client",
+    )?;
+    assert_eq!(put("beta", "beta")?.0, 0);
+    // A client without a list reports any account, as before.
+    assert_eq!(put("alpha", "beta")?.0, 0);
     Ok(())
 }
 

@@ -35,6 +35,9 @@ pub struct Client {
     sha256: String,
     #[serde(default)]
     role: Role,
+    /// Quota accounts whose readings this client may push; absent: any.
+    #[serde(default)]
+    accounts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -443,6 +446,18 @@ pub fn dispatch(
         }
         "quota_put" => {
             let account = required(&args, "account")?;
+            if let Some(bound) = &client.accounts
+                && !bound.contains(&account)
+            {
+                return Err(HubError::refused(
+                    "wrong_client",
+                    format!(
+                        "client {} does not report the quota of account {account}",
+                        client.name
+                    ),
+                    "the server's client list names the accounts of each client",
+                ));
+            }
             let source = format!("{}: {}", client.name, required(&args, "source")?);
             if let Some(reason) = text(&args, "unknown") {
                 quota::put_unknown(&mut store, &account, &source, &reason)?;

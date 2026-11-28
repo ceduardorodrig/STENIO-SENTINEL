@@ -758,7 +758,8 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         let who = worker(tx, &request.worker)?;
         let run = resolve_run(tx, &who, request.run.as_deref(), &wanted)?;
         if wanted.iter().any(Resource::starts_work) {
-            quota::gate(tx, &cfg.quota, &who)?;
+            let declared = cfg.accounts.get(&who.harness).map(String::as_str);
+            quota::gate(tx, &cfg.quota, &who, declared)?;
         }
         // The slots of the only open run still bound the fleet, even for a claim outside it.
         let bounding = match &run {
@@ -893,12 +894,13 @@ fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResul
     }
 }
 
-/// Attempts of a row since the owner last reset it: distinct fences whose lease expired or that
-/// were handed back as failed. Derived from the events, so it spans runs and needs no counter.
+/// Attempts of a row since the owner last reset it: distinct fences whose lease expired, that
+/// were handed back as failed or blocked, or that were released without a result. Derived from
+/// the events, so it spans runs and needs no counter.
 pub fn row_attempts(conn: &Connection, row: &str) -> HubResult<u32> {
     let mut stmt = conn.prepare(
         "SELECT type, payload FROM events WHERE resource = ?1 \
-         AND type IN ('lease_expired', 'handback', 'attempts_reset') ORDER BY seq",
+         AND type IN ('lease_expired', 'handback', 'release', 'attempts_reset') ORDER BY seq",
     )?;
     let found = stmt.query_map([format!("row:{row}")], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -909,7 +911,10 @@ pub fn row_attempts(conn: &Connection, row: &str) -> HubResult<u32> {
         let body: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
         match kind.as_str() {
             "attempts_reset" => spent.clear(),
-            "handback" if body["verdict"] != "failed" => {}
+            "handback" if body["verdict"] != "failed" && body["verdict"] != "blocked" => {}
+            // A claim given up with nothing handed back is churn; a hand-back ends its claim
+            // with another reason.
+            "release" if body["reason"] != RELEASED => {}
             _ => {
                 spent.insert(body["fence"].as_i64().unwrap_or_default());
             }
@@ -925,7 +930,10 @@ fn refuse_spent_row(conn: &Connection, row: &str, limit: u32) -> HubResult<()> {
     }
     Err(HubError::refused(
         "attempts",
-        format!("{row} used {spent} of {limit} attempts (expired or failed); it needs the owner"),
+        format!(
+            "{row} used {spent} of {limit} attempts (expired, failed, blocked or released \
+             without a result); it needs the owner"
+        ),
         format!(
             "ask the owner (stenio hub ask --row {row}); only the owner runs `stenio hub \
              reset-attempts --row {row} --reason <why>`"

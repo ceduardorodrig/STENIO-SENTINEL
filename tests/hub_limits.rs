@@ -270,3 +270,152 @@ fn an_empty_folder_is_not_compliant() -> Fallible {
     assert!(said.contains("nothing judged"), "{said}");
     Ok(())
 }
+
+impl Fixture {
+    fn sql(&self, statement: &str) -> Fallible {
+        let db = rusqlite::Connection::open(self.0.join("state/hub.db"))?;
+        assert!(db.execute(statement, [])? > 0, "{statement}");
+        Ok(())
+    }
+
+    fn audit_fails(&self, why: &str) -> Fallible {
+        let (code, value) = self.hub(&["audit"])?;
+        assert_eq!(code, 1, "{value}");
+        let problems = value["problems"].to_string();
+        assert!(problems.contains(why), "{why}: {problems}");
+        Ok(())
+    }
+
+    fn fenced(&self, worker: &str) -> Made<String> {
+        Ok(
+            self.ok(&["claim", "--worker", worker, "row:GB-001"])?["fence"]
+                .as_i64()
+                .ok_or("no fence")?
+                .to_string(),
+        )
+    }
+}
+
+#[test]
+fn a_new_account_label_does_not_leave_the_declared_account() -> Fallible {
+    let f = Fixture::new("label", &shipped())?;
+    f.ok(&[
+        "quota",
+        "put",
+        "--account",
+        "anthropic",
+        "--window",
+        "w",
+        "--used",
+        "100",
+    ])?;
+    let w = f.join()?;
+    f.refused(&["claim", "--worker", &w, "row:GB-001"], "quota")?;
+    Ok(())
+}
+
+#[test]
+fn an_override_written_beside_the_chain_lifts_nothing() -> Fallible {
+    let f = Fixture::new("forged", &shipped())?;
+    let w = f.join()?;
+    f.ok(&[
+        "quota",
+        "put",
+        "--account",
+        "a",
+        "--window",
+        "w",
+        "--used",
+        "100",
+    ])?;
+    f.sql(
+        "INSERT INTO meta(key, value) VALUES('quota_override:a', \
+         '{\"account\":\"a\",\"until_ms\":99999999999999}')",
+    )?;
+    f.refused(&["claim", "--worker", &w, "row:GB-001"], "quota")?;
+    f.audit_fails("quota_override:a")?;
+    Ok(())
+}
+
+#[test]
+fn an_audit_sees_edited_results_questions_and_sessions() -> Fallible {
+    let f = Fixture::new("audit", &shipped())?;
+    let joined = f.ok(&[
+        "join",
+        "--harness",
+        "claude-code",
+        "--account",
+        "a",
+        "--session",
+        "s1",
+    ])?;
+    let w = joined["worker"].as_str().ok_or("no worker")?.to_string();
+    let fence = f.fenced(&w)?;
+    f.ok(&[
+        "handback",
+        "--worker",
+        &w,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence,
+        "--verdict",
+        "partial",
+        "--remaining",
+        "r",
+    ])?;
+    f.ok(&["ask", "--worker", &w, "--text", "which?"])?;
+    assert_eq!(f.ok(&["audit"])?["ok"], json!(true));
+    f.sql("UPDATE results SET remaining = 'nothing'")?;
+    f.audit_fails("result of GB-001")?;
+    f.sql("UPDATE results SET remaining = 'r'")?;
+    f.sql("UPDATE meta SET value = 's2' WHERE key LIKE 'session:%'")?;
+    f.audit_fails("session of")?;
+    f.sql("UPDATE meta SET value = 's1' WHERE key LIKE 'session:%'")?;
+    f.sql("DELETE FROM questions")?;
+    f.audit_fails("no longer stored")?;
+    Ok(())
+}
+
+#[test]
+fn claims_given_up_or_blocked_spend_the_attempt_budget() -> Fallible {
+    let f = Fixture::new("churn", &shipped())?;
+    let w = f.join()?;
+    for _ in 0..2 {
+        let fence = f.fenced(&w)?;
+        f.ok(&["release", "--worker", &w, "--fence", &fence])?;
+    }
+    let fence = f.fenced(&w)?;
+    f.ok(&[
+        "handback",
+        "--worker",
+        &w,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence,
+        "--verdict",
+        "blocked",
+        "--remaining",
+        "r",
+    ])?;
+    f.refused(&["claim", "--worker", &w, "row:GB-001"], "attempts")?;
+    Ok(())
+}
+
+#[test]
+fn a_backup_of_another_ledger_does_not_pass_the_check() -> Fallible {
+    let f = Fixture::new("foreign", &shipped())?;
+    f.join()?;
+    let out = f.0.join("backups");
+    let out = out.to_str().ok_or("path")?;
+    f.ok(&["backup", "--out", out])?;
+    f.ok(&["backup", "--check", out])?;
+    // Later events do not make the snapshot foreign.
+    f.join()?;
+    f.ok(&["backup", "--check", out])?;
+    fs::remove_dir_all(f.0.join("state"))?;
+    f.join()?;
+    f.refused(&["backup", "--check", out], "backup_foreign")?;
+    Ok(())
+}

@@ -83,10 +83,26 @@ fn override_key(account: &str) -> String {
     format!("quota_override:{account}")
 }
 
-/// The live owner override of `account`, if any.
+/// The live owner override of `account`, if any: the newest recorded event decides, so a value
+/// written beside the chain lifts nothing.
 pub fn owner_override(conn: &Connection, account: &str, now: i64) -> HubResult<Option<Value>> {
-    Ok(meta(conn, &override_key(account))?
+    let newest: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM events WHERE type = 'quota_override' AND resource = ?1 \
+             ORDER BY seq DESC LIMIT 1",
+            [account],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(newest
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|mut record| {
+            if let Some(map) = record.as_object_mut() {
+                map.remove("actor");
+                map.remove("verified");
+            }
+            record
+        })
         .filter(|o| o["until_ms"].as_i64().is_some_and(|until| until > now)))
 }
 
@@ -151,14 +167,27 @@ pub fn set_override(
 
 /// Refuses new work when the account is too full, or when too many of its workers already hold
 /// work for what is known about it.
-pub fn gate(conn: &Connection, policy: &QuotaPolicy, who: &Worker) -> HubResult<()> {
+pub fn gate(
+    conn: &Connection,
+    policy: &QuotaPolicy,
+    who: &Worker,
+    declared: Option<&str>,
+) -> HubResult<()> {
     let now = now_ms();
     if owner_override(conn, &who.account, now)?.is_some() {
         return Ok(());
     }
+    let mut judged = vec![who.account.clone()];
+    if let Some(declared) = declared.filter(|d| *d != who.account)
+        && owner_override(conn, declared, now)?.is_none()
+    {
+        judged.push(declared.to_string());
+    }
+    // A worker is judged by the account it names and by the one its harness is declared to use,
+    // so a new account label does not leave an exhausted one behind.
     let current: Vec<Sample> = samples(conn)?
         .into_iter()
-        .filter(|s| s.account == who.account && s.confidence(policy, now) != "unknown")
+        .filter(|s| judged.contains(&s.account) && s.confidence(policy, now) != "unknown")
         .collect();
     // A stale high reading still blocks: usage does not fall before the window resets.
     let over: Vec<&Sample> = current
@@ -180,15 +209,15 @@ pub fn gate(conn: &Connection, policy: &QuotaPolicy, who: &Worker) -> HubResult<
             "quota",
             format!(
                 "account {} used {worst:.0}% of {} (limit {stop:.0}%)",
-                who.account, first.window
+                first.account, first.window
             ),
             format!(
                 "checkpoint and resume after resume_after; only the owner may authorize more, at a \
                  terminal: stenio hub quota override --account {} --for 4h --reason <why>",
-                who.account
+                first.account
             ),
         )
-        .with("account", who.account.clone())
+        .with("account", first.account.clone())
         .with("resume_after", resume));
     }
     let fresh: Vec<f64> = current
