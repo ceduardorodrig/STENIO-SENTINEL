@@ -140,8 +140,18 @@ struct Args {
     #[arg(long, help = "Format errors as GitHub Actions annotations")]
     github_format: bool,
 
-    #[arg(long, help = "Fail immediately with exit code 1 if errors are found")]
+    #[arg(
+        long,
+        help = "Accepted for 4.x callers: an ERROR finding fails the run with or without it"
+    )]
     strict: bool,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["strict", "gate", "pre_commit"],
+        help = "Report ERROR findings without failing the run (exit 0); a failed --fix still fails"
+    )]
+    advisory: bool,
 
     #[arg(
         long,
@@ -573,17 +583,16 @@ fn compact_summary(
     files: usize,
     errors: usize,
     warnings: usize,
-    strict: bool,
+    blocking: bool,
 ) -> String {
-    // The verdict follows the findings, never the exit code: without `--strict` the process
-    // still returns 0, and a "PASS ... errors=7" line would be exactly the masked failure this
-    // summary exists to expose.
+    // The verdict follows the findings, never the exit code: an advisory run returns 0, and a
+    // "PASS ... errors=7" line would be exactly the masked failure this summary exists to expose.
     let fail = errors > 0;
     format!(
         "stenio: {} rules={rules} files={files} violations={} errors={errors} warnings={warnings} exit={}",
         if fail { "FAIL" } else { "PASS" },
         errors + warnings,
-        i32::from(fail && strict)
+        i32::from(fail && blocking)
     )
 }
 
@@ -2001,7 +2010,7 @@ fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline
         errors,
         violations.len() - errors
     );
-    i32::from(errors > 0)
+    i32::from(errors > 0 && !args.advisory)
 }
 
 /// The linked queues are audited here only when no homelab audit already covers them.
@@ -2451,7 +2460,7 @@ fn main() -> Result<()> {
                     .iter()
                     .filter(|v| v.severity == docker::DockerSeverity::Error)
                     .count();
-                if error_count > 0 && (args.strict || args.gate) {
+                if error_count > 0 && !args.advisory {
                     std::process::exit(1);
                 }
             }
@@ -2521,7 +2530,7 @@ fn main() -> Result<()> {
     if args.dry {
         let (violations, files_count, duration) = scan_dry_directory(&args.path, 6, &whitelist);
         print_dry_report(&violations, files_count, duration);
-        if !violations.is_empty() && args.strict {
+        if !violations.is_empty() && !args.advisory {
             std::process::exit(1);
         }
         return Ok(());
@@ -2593,9 +2602,9 @@ fn main() -> Result<()> {
         .violations
         .iter()
         .any(|v| v.rule_id == engine::FIX_FAILED_ID);
-    // `--pre-commit check` is a gate: an error blocks it with or without `--strict`.
-    let strict = args.strict || args.pre_commit.as_deref() == Some("check");
-    let strict_exit = fix_failed || (strict && report.error_count > 0);
+    // GB-306: an ERROR fails the run in every scope and selection; advisory mode is explicit.
+    let blocking = !args.advisory;
+    let strict_exit = fix_failed || (blocking && report.error_count > 0);
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2627,7 +2636,7 @@ fn main() -> Result<()> {
                 report.total_files_scanned,
                 report.error_count,
                 report.warning_count,
-                strict || fix_failed,
+                blocking || fix_failed,
             )
         );
         if report.total_files_skipped > 0 {

@@ -49,6 +49,11 @@ struct Args {
     old: String,
     #[arg(long, help = "The candidate engine")]
     new: String,
+    #[arg(
+        long,
+        help = "Run scopes without --strict: shows which targets a change of the plain exit code turns red"
+    )]
+    plain: bool,
     #[arg(long, default_value_t = CLONE_TIMEOUT_S, help = "Seconds one clone may take")]
     clone_timeout: u64,
     #[arg(
@@ -176,7 +181,13 @@ fn delta(old: &str, new: &str) -> (usize, usize, Vec<String>) {
 const GATE: &str = "gate";
 
 /// One read-only run: exit code and standard output. Exit codes other than 0 and 1 are failures.
-fn run_engine(r: &dyn Runner, bin: &str, mode: &str, dir: &Path) -> Result<(i32, String), String> {
+fn run_engine(
+    r: &dyn Runner,
+    bin: &str,
+    mode: &str,
+    dir: &Path,
+    plain: bool,
+) -> Result<(i32, String), String> {
     let mut argv = vec![bin.to_string()];
     match mode {
         GATE => argv.push("--gate".to_string()),
@@ -184,7 +195,7 @@ fn run_engine(r: &dyn Runner, bin: &str, mode: &str, dir: &Path) -> Result<(i32,
         scope => argv.extend(["--scope".to_string(), scope.to_string()]),
     }
     argv.extend(["--path".to_string(), dir.display().to_string()]);
-    if mode != GATE {
+    if mode != GATE && !plain {
         argv.push("--strict".to_string());
     }
     argv.push("--compact".to_string());
@@ -309,6 +320,8 @@ pub struct Clones {
     pub seconds: u64,
     /// `owner/name` whose failed clone is reported and does not fail the comparison.
     pub allow_skip: Vec<String>,
+    /// Scope runs pass no `--strict`.
+    pub plain: bool,
 }
 
 impl Default for Clones {
@@ -316,6 +329,7 @@ impl Default for Clones {
         Self {
             seconds: CLONE_TIMEOUT_S,
             allow_skip: Vec::new(),
+            plain: false,
         }
     }
 }
@@ -349,7 +363,11 @@ pub fn compare(
     repos.extend(extra.iter().cloned());
     repos.sort();
     repos.dedup();
-    let engines = Engines { old, new };
+    let engines = Engines {
+        old,
+        new,
+        plain: clones.plain,
+    };
     let mut tally = Tally::default();
     for (index, full) in repos.iter().enumerate() {
         let slug = full.replace('/', "__");
@@ -456,6 +474,7 @@ pub fn compare(
 struct Engines<'a> {
     old: &'a str,
     new: &'a str,
+    plain: bool,
 }
 
 /// Counts derived from the targets iterated.
@@ -513,8 +532,8 @@ fn compare_target(
     tally.compared += 1;
     for s in scopes.iter().map(String::as_str).chain([GATE]) {
         match (
-            run_engine(r, engines.old, s, dir),
-            run_engine(r, engines.new, s, dir),
+            run_engine(r, engines.old, s, dir, engines.plain),
+            run_engine(r, engines.new, s, dir, engines.plain),
         ) {
             (Ok((old_code, a)), Ok((new_code, b))) => {
                 let (x, y, add) = delta(&a, &b);
@@ -609,6 +628,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         &Clones {
             seconds: a.clone_timeout,
             allow_skip: a.allow_skip.clone(),
+            plain: a.plain,
         },
     );
     for l in &lines {
