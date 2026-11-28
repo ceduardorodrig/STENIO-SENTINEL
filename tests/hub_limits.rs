@@ -437,6 +437,26 @@ fn a_close_without_a_receipt_says_so_and_an_owner_act_names_its_actor() -> Falli
         ])
         .arg(f.0.join("vault"))
         .output()?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && said.contains("no_receipt"),
+        "{said}"
+    );
+    let out = f
+        .command()
+        .args([
+            "backlog",
+            "close",
+            "GB-001",
+            "--note",
+            "n",
+            "--state",
+            "discarded",
+            "--dry-run",
+            "--path",
+        ])
+        .arg(f.0.join("vault"))
+        .output()?;
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains("unverified GB-001"), "{said}");
     Ok(())

@@ -714,6 +714,8 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(pre_release::self_test_cases())
         .chain(infra::compose_restart_cases())
         .chain(backlog::self_test_cases())
+        .chain(backlog::outside::self_test_cases())
+        .chain(hub::exclusions::self_test_cases())
         .chain(verify_host::self_test_cases())
         .chain(frappe_drift::self_test_cases())
         .chain(secrets_guard::self_test_cases())
@@ -2136,6 +2138,13 @@ fn main() -> Result<()> {
         let mut rest = vec!["stenio backlog close".to_string()];
         rest.extend_from_slice(&argv[3..]);
         std::process::exit(backlog::close::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && let Some(command @ ("verify" | "adopt")) = argv.get(2).map(String::as_str)
+    {
+        let mut rest = vec![format!("stenio backlog {command}")];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::outside::run_cli(command, &rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog") {
         argv[1] = "--backlog".to_string(); // `stenio backlog --next-id MB`

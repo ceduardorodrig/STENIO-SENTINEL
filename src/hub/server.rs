@@ -332,6 +332,9 @@ pub fn dispatch(
                 args.get("written").filter(|v| !v.is_null()),
             );
         }
+        "queue_history" => {
+            return store.read(|c| Ok(json!({"ok": true, "events": guard::recorded_writes(c)?})));
+        }
         "queue_check" => {
             ledger::sweep_now(&mut store)?;
             let session = text(&args, "session");

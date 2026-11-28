@@ -396,6 +396,11 @@ struct CloseArgs {
     dry_run: bool,
     #[arg(
         long,
+        help = "Owner only, at a terminal: resolve rows that have no receipt (recorded as unverified)"
+    )]
+    without_receipt: bool,
+    #[arg(
+        long,
         help = "Ledger worker id (or $STENIO_HUB_WORKER): needed while that worker holds a backlog:<prefix>:write claim"
     )]
     worker: Option<String>,
@@ -449,6 +454,33 @@ fn collect_items(a: &CloseArgs) -> Result<Vec<CloseItem>, String> {
     Ok(items)
 }
 
+/// GB-475: a row is resolved only on a receipt; one without it may be discarded (and is reported
+/// as unverified), or resolved by the owner at a terminal.
+pub fn proven(
+    items: &[CloseItem],
+    unverified: &[String],
+    without_receipt: bool,
+    owner: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let bare: Vec<&str> = items
+        .iter()
+        .filter(|i| i.state == "resolved" && unverified.contains(&i.id))
+        .map(|i| i.id.as_str())
+        .collect();
+    if bare.is_empty() {
+        return Ok(());
+    }
+    if without_receipt {
+        return owner();
+    }
+    Err(format!(
+        "no_receipt: {} cannot be closed as resolved without a replay receipt; nothing written. \
+         Run `stenio hub receipt --worker <id> --row <ID> --tree <dir> -- <command>`, or leave \
+         the row open and hand it back partial or needs-owner",
+        bare.join(", ")
+    ))
+}
+
 /// Entry point of `stenio backlog close`. Exit codes: 0 done, 1 refused, 2 usage, 3 ledger unavailable.
 pub fn run_cli(argv: &[String]) -> i32 {
     let a = match CloseArgs::try_parse_from(argv) {
@@ -476,16 +508,32 @@ pub fn run_cli(argv: &[String]) -> i32 {
     prefixes.dedup();
     // GB-354: a recorded proof that the tree has left behind does not close a row.
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-    match crate::hub::receipt::refuse_invalid(&ids) {
-        Ok(unverified) => {
-            for id in unverified {
-                println!("unverified {id}: no replay receipt, the note is the only proof");
-            }
-        }
+    let unverified = match crate::hub::receipt::refuse_invalid(&ids) {
+        Ok(found) => found.unwrap_or_default(),
         Err(e) => {
             eprintln!("{e}");
             return e.exit_code();
         }
+    };
+    // A queue another worker holds is said first.
+    if let Err(e) = crate::hub::guard::guarded(&root, &prefixes, a.worker.as_deref(), true, || {
+        Ok(((), crate::hub::guard::Written::default()))
+    }) {
+        eprintln!("{}", crate::hub::guard::failure_text(&e));
+        return e.exit_code();
+    }
+    if let Err(why) = proven(&items, &unverified, a.without_receipt, || {
+        crate::gate::confirm_owner("UNVERIFIED")
+    }) {
+        eprintln!("{why}");
+        return 1;
+    }
+    for id in &unverified {
+        println!("unverified {id}: no replay receipt, the note is the only proof");
+    }
+    if let Err(e) = super::outside::refuse_changed(&root, &prefixes) {
+        eprintln!("{e}");
+        return e.exit_code();
     }
     // Planned and applied under one lock, so no other writer changes a file in between.
     let written =

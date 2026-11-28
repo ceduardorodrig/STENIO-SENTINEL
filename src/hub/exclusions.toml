@@ -1,0 +1,34 @@
+# The owner's standing exclusions (GB-476). The engine hands them to every worker (`stenio hub
+# join` and `stenio hub guide`). This copy is embedded; a host file
+# ($XDG_CONFIG_HOME/stenio/exclusions.toml, or the file named by STENIO_EXCLUSIONS) adds entries
+# of the same shape. `commands` (gate command patterns) and `paths` (globs never written or
+# removed) are enforced by `stenio gate` as GATE-EXCLUDED. An entry without them, or with a
+# `rule`, says so: the text alone is not enforcement.
+
+[[exclusion]]
+id = "merge"
+rule = "GATE-MERGE"
+text = "Never merge into a default branch (no gh pr merge, no merge API, no push to main or master). Open a pull request, leave it open and report it, unless the owner declared the repository in merge_allowed or you hold the release: claim of that repository for a declared release flow."
+
+[[exclusion]]
+id = "queues"
+rule = "GATE-QUEUE"
+text = "Never edit backlog.md or backlog-archive.md by hand or with a script. Write them only with stenio backlog close and stenio opportunity add."
+
+[[exclusion]]
+id = "rows"
+rule = "backlog close"
+text = "A row is resolved only with a valid receipt (stenio hub receipt). Leave rows you cannot prove open and hand them back partial or needs-owner; closing is preferably left to a reviewer."
+
+[[exclusion]]
+id = "irreversible"
+rule = "GATE-DESTROY GATE-BACKUP GATE-HISTORY GATE-POWER GATE-DB"
+text = "Do not delete or purge data, logs, database rows, backups or remote files, do not format disks, do not rewrite git history or force push, do not reboot."
+
+[[exclusion]]
+id = "owner-only"
+text = "Do not rotate secrets, print a secret, handle the owner's passwords or 2FA, spend money, publish legal or public text for the owner, or choose a legal fact. Ask with stenio hub ask. (Text only: the engine cannot detect most of this.)"
+
+[[exclusion]]
+id = "others"
+text = "Do not push or edit another session's checkout or uncommitted work. A refusal or denial is reported, never worked around. (Text only beyond tree claims.)"

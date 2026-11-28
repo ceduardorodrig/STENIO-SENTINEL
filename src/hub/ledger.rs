@@ -302,6 +302,9 @@ pub fn join(store: &mut Store, cfg: &Config, request: &Join) -> HubResult<Value>
         let mut out = json!({"ok": true, "worker": id, "account": account, "open_runs": runs,
             "lease_secs": cfg.lease.default_ttl_secs, "bound": session.is_some(),
             "next": "stenio hub status, then claim; beat before the lease expires"});
+        let standing = super::exclusions::load();
+        out["exclusions"] = json!(standing.lines());
+        out["exclusions_source"] = json!(standing.problem.unwrap_or(standing.source));
         if session.is_none() {
             out["warning"] = json!(unbound_warning(cfg, &harness, &id));
         }
@@ -1337,6 +1340,33 @@ fn handback_once(store: &mut Store, request: &Handback) -> HubResult<Value> {
 
 /// The result of a claim that holds no row (a queue writer, a release, a deploy): accepted from
 /// the holder of the newest fence of every resource, then those claims end.
+/// GB-475: a queue write claim is `done` only when the engine wrote that queue for its holder
+/// after the claim was taken.
+fn unwritten(conn: &Connection, worker: &str, resource: &str) -> HubResult<()> {
+    let Some(prefix) = resource
+        .strip_prefix("backlog:")
+        .and_then(|r| r.strip_suffix(":write"))
+    else {
+        return Ok(());
+    };
+    let written: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE type = 'backlog_write' AND worker = ?1 \
+         AND instr(',' || resource || ',', ?2) > 0 AND instr(payload, '\"rows\":[]') = 0 AND seq > IFNULL((SELECT MAX(seq) FROM events \
+         WHERE type = 'claim' AND resource = ?3 AND worker = ?1), 0)",
+        params![worker, format!(",{prefix},"), resource],
+        |r| r.get(0),
+    )?;
+    if written > 0 {
+        return Ok(());
+    }
+    Err(HubError::refused(
+        "no_queue_write",
+        format!("the engine wrote nothing under {resource} for {worker}; not done"),
+        "stenio backlog close or opportunity add with --worker, or hand back partial or blocked \
+         with --remaining",
+    ))
+}
+
 fn handback_claim(store: &mut Store, request: &Handback) -> HubResult<Value> {
     sweep_now(store)?;
     store.write(|tx| {
@@ -1367,6 +1397,11 @@ fn handback_claim(store: &mut Store, request: &Handback) -> HubResult<Value> {
             let first = &group[0].resource;
             let latest = latest_claim(tx, first)?;
             return Err(stale_fence(first, latest.as_ref(), request.fence));
+        }
+        if request.verdict == "done" {
+            for claim in &open {
+                unwritten(tx, &who.id, &claim.resource)?;
+            }
         }
         let mut resources = Vec::new();
         let mut late = false;

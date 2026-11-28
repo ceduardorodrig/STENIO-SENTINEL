@@ -208,8 +208,9 @@ fn a_receipt_goes_stale_with_the_next_commit_and_a_writing_command_proves_nothin
     assert_eq!((code, no["code"].as_str()), (Some(1), Some("not_holder")));
     f.claim(&w, "row:GB-001")?;
     f.refused(&["closable", "--row", "GB-001"], "no_receipt")?;
-    // A row without a receipt closes as before.
-    assert!(close(&f)?.0);
+    // A row without a receipt is not resolved (GB-475).
+    let (closed, why) = close(&f)?;
+    assert!(!closed && why.contains("no_receipt"), "{why}");
 
     // Ignored build output is not part of the tree.
     let (code, green) = receipt(&["sh", "-c", "mkdir -p target && date +%N > target/out"])?;
