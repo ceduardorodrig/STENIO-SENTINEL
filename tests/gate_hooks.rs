@@ -211,3 +211,35 @@ fn gb421_every_audit_entry_names_the_harness() {
         "{text}"
     );
 }
+
+#[test]
+fn a_small_host_gets_no_unbounded_journal_read() {
+    let home = Home::new("small");
+    let config = home.0.join(".config/stenio");
+    std::fs::create_dir_all(&config).expect("config folder");
+    std::fs::write(config.join("gate.toml"), "small_hosts = [\"tiny\"]\n").expect("config");
+    let run = |command: &str| {
+        let payload = format!(
+            r#"{{"tool_name":"Bash","tool_input":{{"command":"{command}"}},"session_id":"s1"}}"#
+        );
+        home.hook(&payload)
+    };
+    let denied = run("ssh me@tiny journalctl -u x");
+    assert_eq!(denied.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("GATE-LOAD"));
+    assert_eq!(
+        run("ssh tiny 'journalctl --since today | tail'")
+            .status
+            .code(),
+        Some(2)
+    );
+    for bounded in [
+        "ssh tiny journalctl --since today -n 200 -u x",
+        "ssh tiny 'journalctl -S -1h --lines=50'",
+        "ssh tiny journalctl --disk-usage",
+        "ssh big journalctl -u x",
+        "journalctl -u x",
+    ] {
+        assert_eq!(run(bounded).status.code(), Some(0), "{bounded}");
+    }
+}

@@ -874,6 +874,7 @@ pub fn audit_stenio_integrity(stenio_src_dir: &Path) -> GuardianReport {
                 "GATE-SELF",
                 "GATE-UNREAD",
                 "GATE-TEARDOWN",
+                "GATE-LOAD",
                 "guard_files",
                 "protected_trees",
             ],

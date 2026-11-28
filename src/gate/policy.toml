@@ -98,6 +98,11 @@ commands = [
     "hermes config set|edit|unset", "hermes hooks revoke|accept",
 ]
 
+# Hosts are declared in the host file: small_hosts = ["name"].
+[[rule]]
+id = "GATE-LOAD"
+why = "reads a whole journal on a host declared small, which can starve it"
+
 [[rule]]
 id = "GATE-UNREAD"
 why = "runs something the gate could not read, so it was not judged"
