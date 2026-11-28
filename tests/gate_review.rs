@@ -272,6 +272,39 @@ fn r03_a_payload_over_the_limit_or_in_another_encoding_is_not_ignored() {
 }
 
 #[test]
+fn r03_a_script_of_many_subshells_is_judged_before_a_hook_would_time_out() {
+    let home = Home::new("r03t");
+    let mut text = String::from("#!/bin/sh\n");
+    for n in 0..14_000 {
+        text.push_str(&format!("v{n}=x{n}; y=$(date)\n"));
+    }
+    text.push_str("reboot\n");
+    let script = home.file("many.sh", text.as_bytes());
+    let started = std::time::Instant::now();
+    denied(&home, &[(&format!("bash {script}"), "GATE-POWER")]);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 8, "{took:?}");
+}
+
+#[test]
+fn r03_a_judgement_that_takes_too_long_denies_instead_of_timing_out() {
+    let home = Home::new("r03s");
+    let mut text = String::from("#!/bin/sh\n");
+    for n in 0..7_000 {
+        text.push_str(&format!("v{n}=x{n}\n"));
+    }
+    // Each subshell writes a variable, so each one copies them all.
+    text.push_str(&"(w=1)\n".repeat(40_000));
+    text.push_str("reboot\n");
+    let script = home.file("slow.sh", text.as_bytes());
+    let started = std::time::Instant::now();
+    let (code, said) = home.check(&format!("bash {script}"));
+    let took = started.elapsed();
+    assert_eq!(code, 2, "{said}");
+    assert!(took.as_secs() < 9, "{took:?}");
+}
+
+#[test]
 fn r15_wrappers_are_seen_through() {
     let home = Home::new("r15");
     denied(
