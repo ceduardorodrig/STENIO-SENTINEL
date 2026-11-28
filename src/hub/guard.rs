@@ -228,12 +228,19 @@ pub fn backlog_write<T>(
     let dirs: Vec<PathBuf> = present_queues(root).into_iter().map(|q| q.dir).collect();
     let _locks = lock_dirs(&dirs)?;
     if ledger_path.is_none()
-        && let Some(server) = remote::declared()?
+        && let Some(server) = remote::declared_for_writes()?
     {
         return served_write(&server, root, prefixes, worker, write);
     }
     let path = ledger_file(ledger_path)?;
     if !path.exists() {
+        // A ledger the caller named and that is not there cannot show who holds the queue.
+        if ledger_path.is_none() && std::env::var_os(super::config::DB_ENV).is_some() {
+            return Err(HubError::Store(format!(
+                "the named ledger {} does not exist: nothing written",
+                path.display()
+            )));
+        }
         return write().map(|(value, _)| value).map_err(write_failed);
     }
     let mut store = Store::open(&path)?;

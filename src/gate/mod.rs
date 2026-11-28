@@ -17,14 +17,17 @@ mod selftest;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Map, Value, json};
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use crate::hub::{config, hooks};
-use judge::{Finding, Judge, PUBLISH};
+use judge::{Finding, Judge, PUBLISH, UNREAD};
 pub use selftest::self_test_cases;
 
 /// A write tool carries the file content, so the gate reads more than the ledger hooks do.
 const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
+/// How much of the file list and of the findings one audit entry keeps.
+const LIST_LIMIT: usize = 32 * 1024;
 
 const COMMAND_TOOLS: [&str; 8] = [
     "bash",
@@ -109,24 +112,6 @@ fn action_of(payload: &Value) -> Action {
     action
 }
 
-/// The text an override and the audit entry speak about.
-fn subject(action: &Action) -> String {
-    action
-        .command
-        .clone()
-        .or_else(|| action.code.clone())
-        .unwrap_or_else(|| {
-            let files: Vec<&str> = action
-                .writes
-                .iter()
-                .chain(&action.deletes)
-                .chain(&action.reads)
-                .map(String::as_str)
-                .collect();
-            files.join(" ")
-        })
-}
-
 fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Finding> {
     let mut judge = Judge::new(policy, home, &action.cwd);
     if let Some(command) = &action.command {
@@ -142,7 +127,7 @@ fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Fin
         judge.file_delete(file);
     }
     for file in &action.reads {
-        judge.file_read(file);
+        judge.tool_read(file);
     }
     judge.found
 }
@@ -156,13 +141,13 @@ struct Decision {
     notes: Vec<String>,
 }
 
-/// Applies the lease exemption and the owner's overrides to what the list matched.
+/// Applies the lease exemption and the owner's overrides to what the list matched. A lease has
+/// to name the denied command, or the directory it runs in and its remotes.
 fn decide(
     policy: &policy::Policy,
     found: Vec<Finding>,
-    subject: &str,
     state: &Path,
-    lease: impl FnOnce() -> Result<bool, String>,
+    lease: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Decision {
     let rules: Vec<&'static str> = {
         let mut r: Vec<&'static str> = found.iter().map(|f| f.rule).collect();
@@ -172,26 +157,36 @@ fn decide(
     };
     let needs_lease = |rule: &str| policy.rules.iter().any(|r| r.id == rule && r.lease);
     let mut notes = Vec::new();
-    let leased = found.iter().any(|f| needs_lease(f.rule)) && {
-        match lease() {
-            Ok(held) => {
-                if held {
-                    notes.push("allowed under a held release or deploy lease".to_string());
-                }
-                held
-            }
-            Err(why) => {
-                notes.push(format!("the lease could not be checked: {why}"));
-                false
-            }
-        }
+    let held: Vec<String> = if found.iter().any(|f| needs_lease(f.rule)) {
+        lease().unwrap_or_else(|why| {
+            notes.push(format!("the lease could not be checked: {why}"));
+            Vec::new()
+        })
+    } else {
+        Vec::new()
     };
+    let covers = |f: &Finding| {
+        needs_lease(f.rule)
+            && held
+                .iter()
+                .any(|claim| names_target(claim, &format!("{} {}", f.segment, place_of(&f.cwd))))
+    };
+    let leased = found.iter().any(&covers);
+    if leased {
+        notes.push("allowed under a held release or deploy lease".to_string());
+    }
+    if !held.is_empty() && found.iter().any(|f| needs_lease(f.rule) && !covers(f)) {
+        notes.push(format!(
+            "held {} names neither the command, the directory nor its remote",
+            held.join(", ")
+        ));
+    }
     let now = crate::hub::now_ms();
     let mut overridden = false;
     let denied: Vec<Finding> = found
         .into_iter()
-        .filter(|f| !(leased && needs_lease(f.rule)))
-        .filter(|f| match grant::covering(state, f.rule, subject, now) {
+        .filter(|f| !covers(f))
+        .filter(|f| match grant::covering(state, f.rule, &f.segment, now) {
             Some(g) => {
                 overridden = true;
                 notes.push(format!("owner override of {}: {}", f.rule, g.reason));
@@ -217,16 +212,72 @@ fn decide(
     }
 }
 
+/// Whether the claim `release:<name>` or `deploy:<name>` names this target: every part of the
+/// name is a word of it. A part of five or more letters may also begin a word, as an
+/// organisation named after its product does.
+fn names_target(claim: &str, target: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let Some((_, name)) = claim.split_once(':') else {
+        return false;
+    };
+    let (named, there) = (words(name), words(target));
+    !named.is_empty()
+        && named.iter().all(|n| {
+            there
+                .iter()
+                .any(|w| w == n || (n.len() >= 5 && w.starts_with(n.as_str())))
+        })
+}
+
+/// The directory of the action and the repository paths of its Git remotes (never the server
+/// name, which would let a claim such as `release:github` name everything).
+fn place_of(cwd: &Path) -> String {
+    let mut place = cwd.display().to_string();
+    let Some(root) = cwd.ancestors().find(|d| d.join(".git").exists()) else {
+        return place;
+    };
+    let mut git = root.join(".git");
+    // A linked work tree names its Git directory in a file; the configuration is shared.
+    if let Ok(text) = std::fs::read_to_string(&git)
+        && let Some(dir) = text.trim().strip_prefix("gitdir:")
+    {
+        git = root.join(dir.trim());
+        if let Ok(common) = std::fs::read_to_string(git.join("commondir")) {
+            git = git.join(common.trim());
+        }
+    }
+    let config = std::fs::read_to_string(git.join("config")).unwrap_or_default();
+    for url in config
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("url = "))
+    {
+        let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let path = url.split_once(['/', ':']).map_or("", |(_, path)| path);
+        place.push(' ');
+        place.push_str(path);
+    }
+    place
+}
+
 fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
     let mut lines: Vec<String> = decision
         .denied
         .iter()
         .map(|f| format!("{} ({}): {}", f.rule, policy.why(f.rule), f.detail))
         .collect();
+    // One command text may be judged several times with the same finding.
+    lines.dedup();
     lines.extend(decision.notes.iter().cloned());
     let first = decision.denied.first().map_or(PUBLISH, |f| f.rule);
     let way = if first == PUBLISH {
-        "claim the lease first (stenio hub claim --worker <id> release:<name>), or ".to_string()
+        "claim the lease of this target first (stenio hub claim --worker <id> release:<name>, \
+         the name being a word of the command, the directory or its remote), or "
+            .to_string()
     } else {
         String::new()
     };
@@ -261,6 +312,64 @@ fn audit_dir(host: &policy::Host, home: &str) -> PathBuf {
         .unwrap_or_else(|| state_dir().join("audit"))
 }
 
+/// The harness that called the hook (GB-421): the payload shape, else the nearest ancestor
+/// process that is a known harness, else its session variable, else `unknown`.
+fn harness_of(payload: &Value) -> String {
+    if payload.get("toolCall").is_some() {
+        return "antigravity".to_string();
+    }
+    let by_program = |name: &str| match name {
+        "claude" => Some("claude-code"),
+        "opencode" => Some("opencode"),
+        "hermes" => Some("hermes"),
+        "agy" | "antigravity" => Some("antigravity"),
+        _ => None,
+    };
+    let mut pid = std::os::unix::process::parent_id();
+    for _ in 0..4 {
+        let read = |file: &str| std::fs::read_to_string(format!("/proc/{pid}/{file}"));
+        if let Some(found) = read("comm").ok().and_then(|c| by_program(c.trim())) {
+            return found.to_string();
+        }
+        let parent = read("status").ok().and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("PPid:"))
+                .and_then(|p| p.trim().parse::<u32>().ok())
+        });
+        match parent {
+            Some(next) if next > 1 => pid = next,
+            _ => break,
+        }
+    }
+    config::Config::load()
+        .ok()
+        .and_then(|c| {
+            c.session
+                .harness
+                .into_iter()
+                .find(|(_, var)| std::env::var_os(var).is_some())
+                .map(|(name, _)| name)
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// The first items up to the size limit, then how many were left out.
+fn capped(items: impl Iterator<Item = String>) -> Vec<String> {
+    let (mut kept, mut size, mut more) = (Vec::new(), 0, 0);
+    for item in items {
+        size += item.len();
+        if more == 0 && size <= LIST_LIMIT {
+            kept.push(item);
+        } else {
+            more += 1;
+        }
+    }
+    if more > 0 {
+        kept.push(format!("… and {more} more"));
+    }
+    kept
+}
+
 /// Writes the entry; a record that cannot be written never changes the decision.
 fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
     let cfg = config::Config::load().ok();
@@ -274,27 +383,30 @@ fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
     put("rules", json!(decision.rules));
     put("cwd", json!(action.cwd.display().to_string()));
     put("session", json!(session));
+    put("harness", json!(harness_of(payload)));
     put("agent", json!(payload.get("agent_id")));
     if let Some(text) = action.command.as_ref().or(action.code.as_ref()) {
         put("command", json!(audit::redact(text)));
     }
-    let files: Vec<String> = action
-        .writes
-        .iter()
-        .chain(&action.deletes)
-        .chain(&action.reads)
-        .map(|f| audit::redact(f))
-        .collect();
+    let files = capped(
+        action
+            .writes
+            .iter()
+            .chain(&action.deletes)
+            .chain(&action.reads)
+            .map(|f| audit::redact(f)),
+    );
     if !files.is_empty() {
         put("files", json!(files));
     }
     if !decision.notes.is_empty() || !decision.denied.is_empty() {
-        let said: Vec<String> = decision
-            .denied
-            .iter()
-            .map(|f| audit::redact(&f.detail))
-            .chain(decision.notes.iter().map(|n| audit::redact(n)))
-            .collect();
+        let said = capped(
+            decision
+                .notes
+                .iter()
+                .map(|n| audit::redact(n))
+                .chain(decision.denied.iter().map(|f| audit::redact(&f.detail))),
+        );
         put("detail", json!(said));
     }
     if let Err(e) = audit::append(dir, entry) {
@@ -316,10 +428,55 @@ fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
     }
 }
 
+/// What the harness sent.
+enum Input {
+    Payload(Value),
+    /// More than the gate reads; whether it has the Antigravity shape.
+    TooLarge(bool),
+    Unreadable,
+}
+
+/// Reads the whole input, so that the writer never meets a closed pipe. Bytes that are not
+/// UTF-8 are replaced, not a reason to judge nothing.
+fn read_input() -> Input {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Input::Unreadable;
+    }
+    let mut handle = stdin.lock();
+    let mut bytes = Vec::new();
+    if (&mut handle)
+        .take(INPUT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Input::Unreadable;
+    }
+    if bytes.len() as u64 > INPUT_LIMIT {
+        if let Err(e) = std::io::copy(&mut handle, &mut std::io::sink()) {
+            eprintln!("stenio gate: the rest of the input was not drained: {e}");
+        }
+        let shape = b"\"toolCall\"";
+        return Input::TooLarge(bytes.windows(shape.len()).any(|w| w == shape));
+    }
+    serde_json::from_str(&String::from_utf8_lossy(&bytes)).map_or(Input::Unreadable, Input::Payload)
+}
+
 /// `stenio gate hook`: exit 2 with the reason on stderr blocks the call (Claude Code, Hermes,
 /// the OpenCode plugin); an Antigravity payload gets its JSON decision, `deny` or `ask`.
 fn hook() -> i32 {
-    let payload = hooks::read_payload_up_to(INPUT_LIMIT);
+    let (payload, oversized) = match read_input() {
+        Input::Payload(payload) => (payload, false),
+        Input::TooLarge(antigravity) => {
+            let payload = if antigravity {
+                json!({"toolCall": {}})
+            } else {
+                json!({})
+            };
+            (payload, true)
+        }
+        Input::Unreadable => (Value::Null, false),
+    };
     let antigravity = payload.get("toolCall").is_some();
     let allow = || {
         if antigravity {
@@ -342,15 +499,27 @@ fn hook() -> i32 {
     let policy = policy.with_host(&host);
     let home = std::env::var("HOME").unwrap_or_default();
     let action = action_of(&payload);
-    let found = judge_action(&policy, &home, &action);
-    let decision = decide(&policy, found, &subject(&action), &state_dir(), || {
-        hooks::holds_publish_lease(&payload)
+    let mut found = judge_action(&policy, &home, &action);
+    if oversized {
+        found.push(Finding {
+            rule: UNREAD,
+            detail: format!(
+                "the tool call is larger than {} MiB and was not judged",
+                INPUT_LIMIT / (1024 * 1024)
+            ),
+            segment: String::new(),
+            cwd: PathBuf::from(&action.cwd),
+        });
+    }
+    let mut decision = decide(&policy, found, &state_dir(), || {
+        hooks::publish_leases(&payload)
     });
+    decision.notes.extend(host.problems.iter().cloned());
     let changes = action.command.is_some()
         || action.code.is_some()
         || !action.writes.is_empty()
         || !action.deletes.is_empty();
-    if changes || decision.verdict != "allow" {
+    if changes || decision.verdict != "allow" || !host.problems.is_empty() {
         record(&audit_dir(&host, &home), &payload, &action, &decision);
     }
     if decision.verdict != "deny" {
@@ -453,6 +622,13 @@ fn check(action: &Action) -> Result<i32, String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let found = judge_action(&policy, &home, action);
     if found.is_empty() {
+        // A broken host file is a failed check, never a clean answer.
+        if !host.problems.is_empty() {
+            for problem in &host.problems {
+                println!("error: {problem}");
+            }
+            return Ok(1);
+        }
         println!("allow");
         return Ok(0);
     }

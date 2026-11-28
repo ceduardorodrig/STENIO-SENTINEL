@@ -3,7 +3,9 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-use super::judge::{BACKUP, DB, DESTROY, HISTORY, POWER, PUBLISH, SECRET, SELF, STORAGE};
+use super::judge::{
+    BACKUP, DB, DESTROY, HISTORY, POWER, PUBLISH, SECRET, SELF, STORAGE, TEARDOWN, UNREAD,
+};
 use super::{Action, action_of, audit, decide, grant, judge_action, policy};
 
 const HOME: &str = "/home/agent";
@@ -115,7 +117,11 @@ const RED: &[(&str, &str)] = &[
     ("git push --tags", PUBLISH),
     ("./scripts/release.sh v2", PUBLISH),
     ("bash release.sh", PUBLISH),
-    ("terraform destroy", PUBLISH),
+    ("terraform destroy", TEARDOWN),
+    ("terraform apply -destroy", TEARDOWN),
+    ("kubectl delete ns prod", TEARDOWN),
+    ("docker stack rm prod", TEARDOWN),
+    ("terraform apply", PUBLISH),
     // the guard itself
     (
         "stenio gate override --rule GATE-POWER --for 1h --reason x",
@@ -178,6 +184,33 @@ const RED: &[(&str, &str)] = &[
         "python3 -c \"import shutil; shutil.rmtree('/mnt/disk/projects')\"",
         DESTROY,
     ),
+    // text for a remote shell
+    ("ssh host bash -s <<EOF\nreboot\nEOF", POWER),
+    ("ssh host -- reboot", POWER),
+    ("ssh host -t sudo reboot", POWER),
+    ("echo reboot | ssh host", POWER),
+    ("ssh host psql <<EOF\nDROP TABLE t;\nEOF", DB),
+    ("bash /dev/stdin <<EOF\nreboot\nEOF", POWER),
+    // wrappers
+    ("sudo -nu root reboot", POWER),
+    ("runuser -u root -- reboot", POWER),
+    ("runuser -l root -c reboot", POWER),
+    ("taskset 1 reboot", POWER),
+    ("chrt -f 10 reboot", POWER),
+    ("unshare -r reboot", POWER),
+    ("strace -f -o t.log reboot", POWER),
+    ("nsenter -t 1 -m reboot", POWER),
+    ("chroot /mnt/root reboot", POWER),
+    // tags and methods
+    ("git push origin HEAD:refs/tags/v1.2.3", PUBLISH),
+    ("git push origin tag v2", PUBLISH),
+    ("gh api --method=DELETE repos/o/r", BACKUP),
+    ("gh api -iXDELETE repos/o/r", BACKUP),
+    // variables, loops and subshells
+    ("R=rm; $R -rf /mnt/BACKUP/x", DESTROY),
+    ("for d in /mnt/BACKUP/a; do rm -rf \"$d\"; done", DESTROY),
+    ("cd /mnt/BACKUP; (cd /tmp); rm -rf x", DESTROY),
+    ("cd /mnt/BACKUP; bash -c 'cd /tmp'; rm -rf x", DESTROY),
     ("git status\nreboot", POWER),
     ("git \\\n push \\\n --force", HISTORY),
 ];
@@ -245,6 +278,17 @@ const GREEN: &[&str] = &[
     "command -v reboot",
     "man shutdown",
     "echo done 2>&1 >/dev/null",
+    "ssh host bash -s <<EOF\nuptime\nEOF",
+    "ssh host 'cat > notes.txt' <<EOF\nreboot\nEOF",
+    "sudo -ureboot id",
+    "taskset -p 123",
+    "strace -p 123",
+    "runuser -u postgres -- psql -c 'select 1'",
+    "git push origin v1.2.3:refs/heads/backport",
+    "gh api --method=GET repos/o/r",
+    "for d in target dist; do rm -rf \"$d\"; done",
+    "(cd /mnt/BACKUP && ls); rm -rf target",
+    "bash < /dev/null",
 ];
 
 const WRITES_RED: &[(&str, &str)] = &[
@@ -306,6 +350,50 @@ fn script_is_judged(policy: &policy::Policy, dir: &Path) -> bool {
     ]
     .iter()
     .all(|c| rules_of(policy, &command(c)).contains(&HISTORY))
+}
+
+fn unread_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
+    let long = dir.join("long.sh");
+    let mut text = b"#!/bin/sh\n".to_vec();
+    text.extend(b"# filler\n".repeat(70_000));
+    let written = std::fs::write(&long, text).is_ok();
+    let path = long.display();
+    let large = written
+        && [
+            format!("bash {path}"),
+            format!("{path}"),
+            format!("sh < {path}"),
+        ]
+        .iter()
+        .all(|c| rules_of(policy, &command(c)).contains(&UNREAD));
+    let deep = format!("{}echo ok", "eval ".repeat(40));
+    let host = policy::parse_host(
+        "gate.toml",
+        "protected_trees = [\"/srv/keep\"]\nprotected_rots = [\"/srv/other\"]\n",
+    );
+    let named = host.problems.iter().any(|p| p.contains("protected_rots"));
+    let broken = policy.clone().with_host(&host);
+    let rules = |text: &str| rules_of(&broken, &command(text));
+    vec![
+        (
+            "gate: a script too large to read is denied".to_string(),
+            large,
+        ),
+        (
+            "gate: nesting too deep to judge is denied".to_string(),
+            rules_of(policy, &command(&deep)).contains(&UNREAD),
+        ),
+        (
+            "gate: a mistake in the host file keeps its valid entries".to_string(),
+            named && rules("rm -f /srv/keep/a").contains(&DESTROY),
+        ),
+        (
+            "gate: a broken host file denies unlisted recursive deletes only".to_string(),
+            rules("rm -rf /srv/other").contains(&UNREAD)
+                && rules("rm -rf /tmp/x").is_empty()
+                && rules("cargo test").is_empty(),
+        ),
+    ]
 }
 
 fn payload_cases(policy: &policy::Policy) -> Vec<(String, bool)> {
@@ -398,8 +486,26 @@ fn payload_cases(policy: &policy::Policy) -> Vec<(String, bool)> {
 fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
     let publish = || judge_action(policy, HOME, &command("docker push x"));
     let power = || judge_action(policy, HOME, &command("reboot"));
-    let run =
-        |found, lease: Result<bool, String>| decide(policy, found, "reboot", dir, || lease).verdict;
+    let run = |found, lease: Result<bool, String>| {
+        let held = lease.map(|held| held.then(|| "release:x".to_string()).into_iter().collect());
+        decide(policy, found, dir, || held).verdict
+    };
+    let moved = || judge_action(policy, HOME, &command("cd /w/product && docker push x"));
+    let unrelated = decide(policy, moved(), dir, || {
+        Ok(vec!["release:other".to_string()])
+    })
+    .verdict;
+    let by_place = decide(policy, moved(), dir, || {
+        Ok(vec!["deploy:product".to_string()])
+    })
+    .verdict;
+    let teardown = decide(
+        policy,
+        judge_action(policy, HOME, &command("docker stack rm x")),
+        dir,
+        || Ok(vec!["release:x".to_string()]),
+    )
+    .verdict;
     let now = crate::hub::now_ms();
     let record = |until: i64, at: i64| grant::Grant {
         rule: POWER.to_string(),
@@ -416,10 +522,42 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
         grant::store(dir, &record(now - 1, now - 2)).is_ok() && run(power(), Ok(false)) == "deny";
     let long = grant::store(dir, &record(now + 90 * 86_400_000, now)).is_ok()
         && run(power(), Ok(false)) == "deny";
+    let narrow = grant::Grant {
+        matching: Some("test-host".to_string()),
+        ..record(now + 60_000, now)
+    };
+    let on = |text: &str| {
+        decide(
+            policy,
+            judge_action(policy, HOME, &command(text)),
+            dir,
+            || Ok(Vec::new()),
+        )
+        .verdict
+    };
+    let matched = grant::store(dir, &narrow).is_ok()
+        && on("ssh test-host reboot") == "override"
+        && on("echo test-host; ssh other-host reboot") == "deny";
     vec![
+        (
+            "gate: an override match covers only its own command".to_string(),
+            matched,
+        ),
         (
             "gate: publish proceeds under a lease".to_string(),
             run(publish(), Ok(true)) == "lease",
+        ),
+        (
+            "gate: a lease of another target does not publish".to_string(),
+            unrelated == "deny",
+        ),
+        (
+            "gate: a lease names its target by the directory or remote".to_string(),
+            by_place == "lease",
+        ),
+        (
+            "gate: a lease does not allow a teardown".to_string(),
+            teardown == "deny",
         ),
         (
             "gate: publish is denied without a lease".to_string(),
@@ -469,7 +607,39 @@ fn audit_cases(dir: &Path) -> Vec<(String, bool)> {
         _ => false,
     };
     let caught = audit::report(&folder, "").is_ok_and(|r| !r.broken.is_empty());
+    let cut = dir.join("cut");
+    let written =
+        audit::append(&cut, entry("allow")).and_then(|_| audit::append(&cut, entry("deny")));
+    let truncated = written.is_ok_and(|file| {
+        std::fs::read_to_string(&file)
+            .and_then(|t| {
+                std::fs::write(&file, format!("{}\n", t.lines().next().unwrap_or_default()))
+            })
+            .is_ok()
+    });
+    let seen = || audit::report(&cut, "").is_ok_and(|r| !r.broken.is_empty());
+    let cut_seen = truncated && seen() && audit::append(&cut, entry("allow")).is_ok() && seen();
+    let empty = dir.join("empty");
+    let none = std::fs::create_dir_all(&empty).is_ok()
+        && audit::report(&empty, "").is_ok_and(|r| !r.broken.is_empty());
+    let large = dir.join("large");
+    let mut big = entry("allow");
+    big.insert("detail".to_string(), json!("x".repeat(100 * 1024)));
+    let chained = audit::append(&large, big).is_ok()
+        && audit::append(&large, entry("allow")).is_ok()
+        && audit::report(&large, "").is_ok_and(|r| r.broken.is_empty());
+    let flags = audit::redact("curl -u admin:Marker1 https://h; redis-cli -a Marker2 ping");
     vec![
+        (
+            "gate: a record cut at its end is found, also after a new entry".to_string(),
+            cut_seen,
+        ),
+        ("gate: an empty audit folder fails".to_string(), none),
+        ("gate: a long entry keeps the chain".to_string(), chained),
+        (
+            "gate: tool password flags are redacted".to_string(),
+            !flags.contains("Marker"),
+        ),
         ("gate: the audit redacts secrets".to_string(), clean),
         ("gate: the audit chain verifies".to_string(), whole),
         (
@@ -529,6 +699,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         "gate: a script file is judged by its lines".to_string(),
         script_is_judged(&policy, &dir),
     ));
+    out.extend(unread_cases(&policy, &dir));
     out.extend(payload_cases(&policy));
     out.extend(decision_cases(&policy, &dir));
     out.extend(audit_cases(&dir));

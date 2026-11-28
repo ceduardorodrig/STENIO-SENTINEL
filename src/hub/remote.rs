@@ -108,6 +108,19 @@ pub fn declared() -> HubResult<Option<Remote>> {
     if var(DB_ENV).is_some() {
         return Ok(None);
     }
+    declared_file()
+}
+
+/// The server of a queue write: a declared server wins over the ledger variable, which the
+/// caller chooses.
+pub fn declared_for_writes() -> HubResult<Option<Remote>> {
+    if var(URL_ENV).is_some() {
+        return declared();
+    }
+    declared_file()
+}
+
+fn declared_file() -> HubResult<Option<Remote>> {
     let user = config_home().map(|d| d.join(FILE));
     for path in user.into_iter().chain([PathBuf::from(SYSTEM_FILE)]) {
         // A file that exists but cannot be inspected must not silently select the local ledger.

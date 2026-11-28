@@ -70,6 +70,9 @@ impl Fixture {
             assert_eq!(code, 0, "{out}");
             clients.push_str(out["entry"].as_str().ok_or("no entry")?);
             clients.push_str(&format!("role = \"{role}\"\n"));
+            if name == "beta" {
+                clients.push_str("accounts = [\"beta\"]\n");
+            }
         }
         fs::write(root.join("clients.toml"), clients)?;
         let mut serve = bin(&root);
@@ -140,6 +143,26 @@ impl Fixture {
             &["join", "--harness", "claude-code", "--account", name],
         )?;
         Ok(out["worker"].as_str().ok_or("no worker")?.to_string())
+    }
+
+    /// The body of the answer to one operation sent by the client `name`, as it chose to
+    /// fill it.
+    fn op(&self, name: &str, body: &Value) -> Made<Value> {
+        let token = fs::read_to_string(self.root.join(format!("{name}.token")))?;
+        let body = body.to_string();
+        let mut stream = TcpStream::connect(&self.address)?;
+        write!(
+            stream,
+            "POST /v1/op HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: \
+             application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.address,
+            token.trim(),
+            body.len()
+        )?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        let sent = reply.split("\r\n\r\n").nth(1).ok_or("no body")?;
+        Ok(serde_json::from_str(sent.trim())?)
     }
 
     /// The status line of a raw request.
@@ -265,6 +288,62 @@ fn queue_writes_honor_the_served_claim_and_stop_without_the_server() -> Fallible
     assert_eq!(add(&f, "beta", &b)?, 3);
     assert_eq!(fs::read_to_string(&queue)?, written);
     assert!(!f.root.join("home/.local/state/stenio/hub.db").exists());
+    Ok(())
+}
+
+#[test]
+fn a_bound_client_reports_only_its_own_accounts() -> Fallible {
+    let f = Fixture::new("accounts")?;
+    let put = |client: &str, account: &str| {
+        f.hub(
+            client,
+            &[
+                "quota",
+                "put",
+                "--account",
+                account,
+                "--window",
+                "w",
+                "--used",
+                "1",
+            ],
+        )
+    };
+    f.refused(
+        "beta",
+        &[
+            "quota",
+            "put",
+            "--account",
+            "alpha",
+            "--window",
+            "w",
+            "--used",
+            "0",
+        ],
+        "wrong_client",
+    )?;
+    assert_eq!(put("beta", "beta")?.0, 0);
+    // A client without a list reports any account, as before.
+    assert_eq!(put("alpha", "beta")?.0, 0);
+    Ok(())
+}
+
+#[test]
+fn a_client_speaks_only_for_its_own_workers_and_whole_receipts() -> Fallible {
+    let f = Fixture::new("believed")?;
+    let a = f.join("alpha")?;
+    f.ok("alpha", &["claim", "--worker", &a, "release:x"])?;
+    let held = |client: &str| -> Made<Value> {
+        let asked = json!({"op": "publish_lease", "args": {"mine": [a.clone()]}});
+        Ok(f.op(client, &asked)?["body"]["held"].clone())
+    };
+    assert_eq!(held("alpha")?, json!(true));
+    assert_eq!(held("beta")?, json!(false));
+    let thin = json!({"op": "receipt_put", "args": {"worker": a, "row": "GB-001",
+        "payload": {"authoritative": true, "exit": 0}}});
+    let said = f.op("alpha", &thin)?;
+    assert_eq!(said["body"]["code"], json!("incomplete_receipt"), "{said}");
     Ok(())
 }
 
@@ -412,5 +491,42 @@ fn a_client_of_the_served_ledger_records_and_checks_receipts() -> Fallible {
         !close.status.success() && why.contains("stale_receipt"),
         "{why}"
     );
+    Ok(())
+}
+
+#[test]
+fn a_beat_returns_within_its_timeout_while_stdin_stays_open() -> Fallible {
+    let f = Fixture::new("beat")?;
+    // A server that accepts the connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = silent.local_addr()?;
+    let token = f.root.join("alpha.token");
+    let remote = f.root.join("home/.config/stenio/hub-remote.toml");
+    fs::create_dir_all(remote.parent().ok_or("no parent")?)?;
+    fs::write(
+        &remote,
+        format!(
+            "url = \"http://{address}\"\ntoken_file = \"{}\"\ntimeout_secs = 1\n",
+            token.display()
+        ),
+    )?;
+    let started = std::time::Instant::now();
+    let mut child = bin(&f.root)
+        .args(["hub", "beat", "--worker", "w-1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed().as_secs() > 15 {
+            child.kill()?;
+            return Err("beat did not return".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(3));
     Ok(())
 }

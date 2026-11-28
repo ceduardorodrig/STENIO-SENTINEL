@@ -35,8 +35,22 @@ struct Who {
 
 impl Who {
     fn id(&self) -> HubResult<String> {
-        config::worker_or_env(self.worker.as_deref())
-            .ok_or_else(|| HubError::Usage(format!("give --worker or set {WORKER_ENV}")))
+        if let Some(given) = config::worker_or_env(self.worker.as_deref()) {
+            return Ok(given);
+        }
+        // GB-420: a bound session names its worker. Sub-agents share the session, so several
+        // workers of one session still need the argument.
+        let bound = hooks::workers_of_this_session()?;
+        match bound.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err(HubError::Usage(format!(
+                "no worker is bound to this session: run `stenio hub join`, give --worker or set {WORKER_ENV}"
+            ))),
+            many => Err(HubError::Usage(format!(
+                "this session has several workers ({}): give --worker",
+                many.join(", ")
+            ))),
+        }
     }
 }
 
@@ -810,7 +824,16 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             };
             ledger::ask(&mut open()?, &request)
         }
-        Cmd::Answer { id, text, via } => ledger::answer(&mut open()?, id, &text, &via),
+        Cmd::Answer { id, text, via } => {
+            if !std::io::stdin().is_terminal() {
+                return Err(HubError::refused(
+                    "owner_only",
+                    "an answer is the owner's and needs an interactive terminal",
+                    "ask the owner (stenio hub ask)",
+                ));
+            }
+            ledger::answer(&mut open()?, id, &text, &via)
+        }
         Cmd::Receipt {
             who,
             row,
@@ -954,7 +977,20 @@ pub fn run_cli(args: &[String]) -> i32 {
     let argv = std::iter::once("stenio hub".to_string()).chain(args.iter().cloned());
     let parsed = match HubArgs::try_parse_from(argv) {
         Ok(p) => p,
-        Err(e) => return crate::util::usage_exit(&e),
+        Err(e) => {
+            let code = crate::util::usage_exit(&e);
+            // A hook wired with a wrong argument must not look like a refusal: exit 2 blocks
+            // the harness call. The heartbeat always exits 0.
+            return match args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+            {
+                Some("guard") if code != 0 => 1,
+                Some("beat") if args.iter().any(|a| a == "--from-hook") => 0,
+                _ => code,
+            };
+        }
     };
     // Hooks have their own exit contract and never fail the tool call by accident.
     match &parsed.command {

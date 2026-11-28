@@ -2588,6 +2588,15 @@ fn main() -> Result<()> {
         Err(e) => refuse(&e),
     };
 
+    // A full scan that selected nothing proves nothing.
+    if report.total_files_scanned == 0 && !args.fast && request.diff.is_none() {
+        eprintln!(
+            "stenio: nothing judged: no file was selected under {}",
+            args.path.display()
+        );
+        std::process::exit(2);
+    }
+
     // `--fix` that could not write fails the run in every mode.
     let fix_failed = report
         .violations
