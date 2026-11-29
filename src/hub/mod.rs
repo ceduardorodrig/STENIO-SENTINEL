@@ -14,6 +14,8 @@ pub mod audit;
 pub mod backup;
 pub mod cli;
 pub mod config;
+pub mod digest;
+pub mod dispatch;
 pub mod exclusions;
 pub mod guard;
 pub mod hooks;

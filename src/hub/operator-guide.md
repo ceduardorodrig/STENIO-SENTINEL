@@ -11,8 +11,10 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | continue, keep draining the queue | Follow "Cycle" below: join, status, questions, take over expired work, claim the next ready row, work, prove, hand back. |
 | what is happening, status, how is it going | Read only: `stenio hub status`, `stenio hub merges`, `stenio gate report --since 24h`. Summarise. Claim nothing. |
 | who is doing what | `stenio hub status` (claims: worker, row, expiry). For one run: `stenio hub run show --run <id>`, `stenio hub export --run <id>`. (`hub_status`) |
-| pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. |
+| pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. For "stop everything" also run `stenio dispatch stop`. |
 | resume, you can go on | Same as continue: the takeover returns the last checkpoint (written, or the automatic one). |
+| send me a summary, what happened today | `stenio digest --lang pt-BR` (reads only). `--send` publishes it to the owner's phone: only when asked. |
+| stop the automatic sessions, stop the dispatcher | `stenio dispatch stop` (ends running dispatched sessions; `resume` is the owner's). `stenio dispatch status` says what it would start. |
 | what needs me, is anything waiting for me | `stenio hub questions`, plus open pull requests the engine refused to merge and rows handed back `needs-owner`. Say each as one plain question with the recommended answer. |
 | why was that blocked, explain this block | `stenio gate report --since 2h`; the refusal text names the rule; `stenio explain <RULE>`. Say what was blocked, why, and the allowed way. Never retry another way. |
 | answer, decide, approve | An answer is recorded by the owner only (see "Only the owner"). Show the question and the exact line for the owner. A chat message grants no permission to a gate. |
@@ -72,6 +74,7 @@ branch, and green tests prove only what they test: read the change before you me
 
 - OpenCode, Antigravity, Claude Code: Esc or Ctrl+C in that session. Claims expire in 20 minutes.
 - Hermes: closing the chat does not stop the turn; `hermes gateway restart` stops it.
+- Sessions the dispatcher started: `stenio dispatch stop`.
 - Nothing else keeps running unless somebody scheduled it.
 
 ## Only the owner

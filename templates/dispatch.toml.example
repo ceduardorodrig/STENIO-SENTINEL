@@ -1,0 +1,30 @@
+# Copy to ~/.config/stenio/dispatch.toml (owner file: the gate keeps agents from editing it).
+# The dispatcher starts nothing while `enabled` is false, while the stop switch is on, or while
+# `stenio run` of the installed binary does not offer the isolation runner.
+enabled = false
+# Git checkout the runner clones for every session; the checkout itself is not written.
+repo = "/path/to/a/git/checkout"
+timeout_secs = 1800
+slots = 1
+max_used_percent = 80.0
+
+[[harness]]
+name = "opencode"
+account = "opencode-go"
+command = ["opencode", "run", "--auto", "--standalone", "-m", "opencode-go/deepseek-v4.1-flash", "{prompt}"]
+# The session reads this harness's own provider credential only because this says so.
+with_credential = true
+# allow_hosts = ["api.example.com"]   # besides the hosts of the runner's harness profile
+
+# Quota of this account cannot be read, so it has to say that it starts anyway.
+# [[harness]]
+# name = "antigravity"
+# account = "antigravity"
+# command = ["agy", "-p", "{prompt}"]
+# allow_unknown_quota = true
+
+# Headless Claude Code needs the allow entries that only the owner adds.
+# [[harness]]
+# name = "claude-code"
+# account = "anthropic"
+# command = ["claude", "-p", "{prompt}"]

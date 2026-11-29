@@ -215,6 +215,11 @@ impl Arguments<'_> {
     }
 }
 
+/// One operation on the declared ledger of this machine, local or served.
+pub fn invoke(name: &str, args: &Map<String, Value>) -> HubResult<Value> {
+    call(name, &Arguments(args), Path::new("."), None)
+}
+
 /// One operation on the ledger file at `db`, for the server.
 pub fn call_local(name: &str, args: &Map<String, Value>, db: &Path) -> HubResult<Value> {
     call(name, &Arguments(args), Path::new("."), Some(db))
