@@ -129,6 +129,14 @@ fn outcome(label: &str, claims: &[&str], forge: &Fake) -> Result<String, String>
             };
             ledger::claim(&mut store, &cfg, &request)?;
         }
+        if label == "asked" {
+            let question = crate::hub::ledger::Question {
+                worker: worker.clone(),
+                text: "Do you merge PR 7?".to_string(),
+                ..Default::default()
+            };
+            ledger::ask(&mut store, &question)?;
+        }
         let mut ledger = Ledger::Local(Box::new(store));
         super::run(&mut ledger, forge, &worker, "o/r", 7, None)?;
         let said = ledger.history(Some("o/r"))?["merges"][0]["said"]
@@ -441,6 +449,12 @@ pub fn cases() -> Vec<(String, bool)> {
         })
         .collect();
     let tags = "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: publish\n";
+    let waiting = good();
+    out.push((
+        "hub merge: a waiting owner question about the pull request -> owner_question".to_string(),
+        outcome("asked", REPO, &waiting).as_deref() == Ok("owner_question")
+            && !waiting.merged.get(),
+    ));
     out.push((
         "hub merge: a tag-only publisher does not run on a merge".to_string(),
         ships_on_merge(tags, "main") == Ok(None) && ships_on_merge(CI, "main") == Ok(None),

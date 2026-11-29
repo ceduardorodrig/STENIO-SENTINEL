@@ -612,9 +612,23 @@ pub fn context(store: &mut Store, worker: &str, repo: &str) -> HubResult<Value> 
             r.eq_ignore_ascii_case(&format!("release:{name}"))
                 || r.eq_ignore_ascii_case(&format!("deploy:{name}"))
         });
-        Ok(json!({"ok": true, "fence": fence, "release_held": release,
+        let mut stmt = c.prepare(
+            "SELECT id, IFNULL(row, ''), text || ' ' || options FROM questions \
+             WHERE state = 'waiting' ORDER BY id",
+        )?;
+        let waiting = stmt
+            .query_map([], |r| {
+                Ok(
+                    json!({"id": r.get::<_, i64>(0)?, "row": r.get::<_, String>(1)?,
+                    "text": r.get::<_, String>(2)?}),
+                )
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(
+            json!({"ok": true, "fence": fence, "release_held": release, "waiting": waiting,
             "who": {"worker": worker, "harness": harness, "harness_version": version,
-                "model": model, "session": session, "host": host}}))
+                "model": model, "session": session, "host": host}}),
+        )
     })
 }
 
@@ -739,6 +753,38 @@ impl Ledger {
     }
 }
 
+/// The waiting owner question about this work: it names the pull request number, or its row.
+fn owner_waits(held: &Value, pr: u64, row: Option<&str>) -> HubResult<()> {
+    for question in held["waiting"].as_array().into_iter().flatten() {
+        let text = question["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let words: Vec<&str> = text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '#')
+            .collect();
+        let named = words.iter().any(|w| *w == format!("#{pr}"))
+            || words
+                .windows(2)
+                .any(|w| ["pr", "prs"].contains(&w[0]) && w[1] == pr.to_string());
+        let same_row = row.is_some_and(|r| {
+            question["row"]
+                .as_str()
+                .is_some_and(|q| q.eq_ignore_ascii_case(r))
+        });
+        if named || same_row {
+            return Err(refuse(
+                "owner_question",
+                format!(
+                    "question {} for the owner is waiting about this work; only the owner's answer settles it",
+                    question["id"]
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Verify, merge the verified head, record.
 pub fn run(
     ledger: &mut Ledger,
@@ -754,6 +800,7 @@ pub fn run(
         ));
     }
     let held = ledger.context(worker, repo)?;
+    owner_waits(&held, pr, row)?;
     let seen = verify(forge, repo, pr)?;
     if !seen.ships.is_empty() && held["release_held"] != true {
         return Err(refuse(

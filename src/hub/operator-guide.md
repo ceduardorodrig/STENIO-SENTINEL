@@ -59,6 +59,7 @@ It refuses (leave the pull request open, report the reason):
 
 - changes to CI, workflows, hooks, the gate, this merge path, check configuration, code ownership,
   or a file the base branch workflows run;
+- a pull request named by a waiting owner question (or its `--row` has one);
 - a merge that publishes or deploys, or where that cannot be ruled out (publishing workflow on the
   branch, deployment records, published pages, webhooks), unless you hold `release:<name>` or
   `deploy:<name>` for that repository inside its declared flow. Merging is not deploying.
