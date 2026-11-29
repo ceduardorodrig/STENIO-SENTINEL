@@ -361,7 +361,7 @@ pub fn cases() -> Vec<(String, bool)> {
         timeout_secs: 100,
     };
     let built = runner.command(&session, &["agent".to_string()]);
-    let wanted = "run --harness opencode --repo /r --row GB-001 --account acme --net proxy \
+    let wanted = "run --harness opencode --repo /r --row GB-001 --account acme \
                   --timeout 160 -- agent";
     out.push((
         "dispatch: the program of a session always stands behind `stenio run`".to_string(),

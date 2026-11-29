@@ -222,6 +222,7 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 - Shared memory (after v5.2.0): `stenio hub memory add|list|expire|index|check` (MCP `hub_memory`, `hub_memory_add`) keeps decisions, owner instructions and lessons as one Markdown file each (source, date, author, scope, supersede/expire) in `<vault>/governance/memory/` (override: `$STENIO_MEMORY_DIR` or `dir` in `~/.config/stenio/memory.toml`), with their hashes indexed as ledger events. Secret shapes, hidden characters and non-English text are refused; `hub guide` and `hub join` deliver the relevant entries. An entry grants no permission, and the filters read text: they cannot prove a value is not a secret or that an author is who it says.
 - Model routing (after v5.2.0): `stenio hub route --size s|m|l --risk low|medium|high [--harness <name>]` (MCP `hub_route`) recommends the cheapest adequate harness and model from `src/hub/routing.toml` (override: `$STENIO_ROUTING_CONFIG` or `~/.config/stenio/routing.toml`), checks the declared live catalogue, ranks the spared accounts last, drops exhausted ones and reports unread quota as unknown. A recommendation only.
 - Verified merges (v5.2.0, owner decision 2026-11-28): `stenio hub merge --repo <owner/name> --pr <n>` (MCP `hub_merge`) merges only when the engine reads an open, clean, non-fork pull request with every check, status and workflow run successful on the exact head, required checks present, and the caller holding `repo:<owner/name>`; it pins that head, refuses changes to CI, hooks, the gate or check configuration, refuses a merge that publishes or deploys (or cannot be judged) without the `release:`/`deploy:` claim, and records who, what and how to undo (`stenio hub merges`). It does not see external tools that pull a branch, and trusts the `gh` of the machine.
+- Sandbox network (v5.5.0): `stenio run` gives the public internet and refuses the host's internal networks by default, keeps dependency caches, mounts toolchains and the Hermes environment, takes the owner's per-harness settings and keeps the Antigravity login.
 - Sandbox instructions (v5.4.0): a run gives its harness the operator skill, and `hub backlog` inside a run searches the supervisor's vault queues.
 - Sandbox review (v5.3.0): the gate judges the command after `--` of a `stenio run` that has `--rw` or `--net host`; a sandbox cannot claim a tree through a link or publish from a git directory that holds links.
 - Deleting jobs (v5.2.1): `GATE-BACKUP` also denies `config-backup`, the homelab backup, mirror and sync scripts and `systemctl start` of their units, and `rclone bisync`; `rsync` and `config-backup` dry runs pass. The lists are command names, so an unlisted script still passes.
@@ -266,14 +267,35 @@ stenio run publish --branch agent/<name> --title "<title>"   # typed inside the 
   No sudo, no service manager, no container socket, no secret store, backup tree or harness file.
 - `--ro` and `--rw` add paths; dangerous ones are refused, secrets inside them are masked, and each
   writable path is copied first (undo). The source checkout is never written: delete the clone.
-- Network: by default only the model API of the harness, through the supervisor's CONNECT proxy
-  (`--allow-host`); `--net none` or `--net host` (unrestricted).
+- Network: by default (`--net public`) the public internet in a network namespace of its own
+  ([pasta](https://passt.top/passt/about/) and an nftables filter, no privilege): localhost
+  services, private and carrier-grade ranges (LAN, tailnet), link-local and metadata addresses and
+  the networks the host is attached to are refused, and no port is forwarded. `--net proxy` keeps
+  a run to the model API of the harness through the supervisor's CONNECT proxy (`--allow-host`);
+  `--net none` or `--net host` (unrestricted).
+- Internal model endpoints: only those the owner declares in `~/.config/stenio/run.toml`
+  (`local_endpoints = ["127.0.0.1:8080"]`).
+- Speed: dependency caches (cargo, npm, pnpm, yarn, uv, pip, Go) persist in
+  `~/.cache/stenio-run-cache`, shared by sandboxed runs and never the host's (`--no-cache`).
+  Toolchains of `~/.rustup` and `~/.cargo/bin` are visible; writes to them are discarded.
+- Harness setup: the owner may declare permission settings for sandboxed runs in
+  `~/.config/stenio/run/<harness>.json` (`hermes.yaml`), mounted read-only. Antigravity keeps its
+  login in a private persistent directory (first login: `--stdin`). Every harness is told to read
+  `stenio hub guide`. With `--with-credential`, variables the owner names in `run.toml`
+  (`[credential_env.hermes]`, `file` and `names`) are handed over in the process environment; no
+  environment value is ever written on a command line.
+- Receipts (`stenio hub receipt` inside) run the command in a second sandbox with the same limits.
+  Ctrl+C or a stop of the supervisor checkpoints and releases every claim of the run.
+  `stenio dispatch`, `digest` and `gate report` are refused inside: they read the host.
 - The ledger, `stenio hub merge` and publication (branch `agent/...`, no CI changes) run in the
   supervisor, which keeps every credential. Release, deploy and queue claims are refused.
 - Audit: `~/.local/state/stenio/runs/<id>/audit.jsonl`, outside the sandbox.
 
 Limits: it is only as strong as the kernel and the arguments; `--with-credential` lets the agent
-read that credential; an allowed host can receive data; never run `git` or build tools in a task
+read that credential; the public internet can receive everything the run can read, and a public
+run records no per-connection audit; a service of the host published on a public address stays
+reachable; caches are shared between sandboxed runs, so one run can poison what a later one
+builds; never run `git` or build tools in a task
 directory on the host (its hooks and configuration are the agent's). No CPU, memory or disk quota.
 Linux only; Ubuntu 24.04 needs an AppArmor profile that lets `bwrap` create user namespaces.
 

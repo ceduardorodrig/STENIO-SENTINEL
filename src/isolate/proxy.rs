@@ -3,7 +3,7 @@
 //! it on the loopback address so that ordinary HTTPS clients can use it.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -118,6 +118,22 @@ pub fn serve(socket: &Path, rules: Vec<String>, log: Log) -> io::Result<()> {
             std::thread::spawn(move || {
                 if let Err(e) = serve_one(client, &rules, log.as_ref()) {
                     eprintln!("stenio run: proxy connection failed: {e}");
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+/// Supervisor side of one declared loopback endpoint: the socket reaches that address only.
+pub fn relay(socket: &Path, endpoint: SocketAddr) -> io::Result<()> {
+    let listener = UnixListener::bind(socket)?;
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let joined = TcpStream::connect(endpoint).and_then(|out| splice(client, out));
+                if let Err(e) = joined {
+                    eprintln!("stenio run: cannot reach {endpoint}: {e}");
                 }
             });
         }
