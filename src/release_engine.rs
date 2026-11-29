@@ -275,23 +275,42 @@ fn ci_runs(
             let text = |k: &str| run.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             runs.push((text("workflowName"), text("status"), text("conclusion")));
         }
-        let pending = runs.iter().any(|(_, s, _)| s != "completed");
-        // An empty list is not "CI already finished": GitHub registers the runs a few seconds
-        // after the push, and treating it as done ended the wait instantly (v4.19.0, step ci).
-        let appearing = runs.is_empty() && start.elapsed() <= wait;
-        if !pending && !appearing {
-            return Ok(runs);
-        }
-        if start.elapsed() > wait {
-            return Err(format!(
-                "timeout after {}s waiting for {} run(s) of {}",
-                wait.as_secs(),
-                runs.iter().filter(|(_, s, _)| s != "completed").count(),
-                short(commit)
-            ));
+        let completed = runs.iter().all(|(_, s, _)| s == "completed");
+        // A list that is still short is not "CI already finished": GitHub registers the runs a few
+        // seconds after the push, and a count below the required set ended the wait instantly —
+        // the release of 4.62.0 failed on 2 of 3 runs seconds after the tag (GB-472).
+        match ci_wait(runs.len(), completed, start.elapsed(), wait) {
+            CiWait::Ready => return Ok(runs),
+            CiWait::TimedOut => {
+                return Err(format!(
+                    "timeout after {}s: {} run(s) of {} registered, {REQUIRED_RUNS} expected",
+                    wait.as_secs(),
+                    runs.len(),
+                    short(commit)
+                ));
+            }
+            CiWait::Wait => {}
         }
         std::thread::park_timeout(Duration::from_secs(15));
     }
+}
+
+/// Whether a poll of `gh run list` is the answer, still arriving, or past the deadline.
+fn ci_wait(runs: usize, completed: bool, elapsed: Duration, wait: Duration) -> CiWait {
+    if runs >= REQUIRED_RUNS && completed {
+        CiWait::Ready
+    } else if elapsed > wait {
+        CiWait::TimedOut
+    } else {
+        CiWait::Wait
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CiWait {
+    Ready,
+    Wait,
+    TimedOut,
 }
 
 fn check_tag(r: &dyn Runner, a: &RelArgs) -> Result<String, String> {
@@ -1057,7 +1076,14 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
         }
     };
     out.push(check_origin(r, a, &commit));
-    out.push(check_ci(r, a, &commit));
+    let ci = check_ci(r, a, &commit);
+    let ci_ok = ci.status != Status::Fail;
+    out.push(ci);
+    // A failed CI step stops the sequence: publishing an install or a container from a commit
+    // whose workflows are red (or not registered) is exactly what GB-472 measured.
+    if !ci_ok {
+        return out;
+    }
     let lock = check_lockfile(r, a);
     let lock_ok = lock.status == Status::Pass;
     out.push(lock);
@@ -1565,6 +1591,40 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         true,
     );
     let _ = std::fs::remove_dir_all(&tree12);
+    // GB-472: all three runs of the tag commit conclude, one of them red. The sequence must stop
+    // at `ci` — not build, not install — because publishing from a red commit is the defect.
+    let (mut a13, tree13) = fixture_tree("4.17.0", "4.18.0");
+    a13.skip_ci = false;
+    let mut ci_failed = scripted(&a13, "4.18.0");
+    ci_failed.insert(
+        key(
+            &[
+                "gh",
+                "run",
+                "list",
+                "--commit",
+                SHA_A,
+                "--json",
+                "workflowName,status,conclusion",
+                "--limit",
+                "50",
+            ]
+            .map(String::from),
+        ),
+        (
+            0,
+            r#"[{"workflowName":"ci","status":"completed","conclusion":"success"},{"workflowName":"docker","status":"completed","conclusion":"failure"},{"workflowName":"release","status":"completed","conclusion":"success"}]"#
+                .to_string(),
+        ),
+    );
+    let ci_failed_run = run_steps(&Fake(ci_failed), &a13);
+    let ci_stopped = ci_failed_run
+        .iter()
+        .any(|l| l.name == "ci" && l.status == Status::Fail)
+        && !ci_failed_run
+            .iter()
+            .any(|l| l.name == "lockfile" || l.name == "install");
+    let _ = std::fs::remove_dir_all(&tree13);
     let unsafe_tag = !valid(&RelArgs {
         tag: "v1;rm".into(),
         ..a.clone()
@@ -1632,6 +1692,10 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         (
             "release-engine good run passes every step".to_string(),
             good.iter().all(|l| l.status != Status::Fail) && good.len() == planned.len(),
+        ),
+        (
+            "release-engine ci failure stops the sequence before install".to_string(),
+            ci_stopped,
         ),
         (
             "release-engine fails when the built binary declares another version".to_string(),
@@ -1861,5 +1925,20 @@ mod tests {
     #[test]
     fn fixtures() {
         crate::testkit::assert_cases(self_test_cases());
+    }
+
+    /// GB-472: a short list waits, a concluded red set is the answer, and the deadline ends it.
+    #[test]
+    fn ci_wait_waits_for_the_expected_runs() {
+        let long = Duration::from_secs(1200);
+        let short = Duration::from_secs(0);
+        assert_eq!(ci_wait(2, true, short, long), CiWait::Wait);
+        assert_eq!(ci_wait(0, false, short, long), CiWait::Wait);
+        assert_eq!(ci_wait(3, false, short, long), CiWait::Wait);
+        assert_eq!(ci_wait(3, true, short, long), CiWait::Ready);
+        assert_eq!(
+            ci_wait(2, true, Duration::from_secs(1201), long),
+            CiWait::TimedOut
+        );
     }
 }
