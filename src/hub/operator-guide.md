@@ -89,6 +89,12 @@ Tell the owner in plain words what is needed, why, and the one line to paste. Ne
 
 ## Rules that always hold
 
+A question about state ("what is happening", "who is doing what", "what needs me") is read only:
+claim, file and change nothing, not even a backlog row. Backup, mirror and sync jobs that delete
+(`config-backup`, `rclone sync`, `rsync --delete` into a backup tree, `systemctl start` of their
+units) are the owner's: `GATE-BACKUP` denies them; only a supported dry run passes; the owner's
+grant is `stenio gate override --rule GATE-BACKUP`.
+
 Checkpoint at every stop; hand back every row with proof; a receipt proves a row before it is
 closed; a refusal is final; never work around a denial; never answer a consent prompt; report what
 you did not verify.
