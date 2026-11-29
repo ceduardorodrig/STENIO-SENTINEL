@@ -97,6 +97,11 @@ fn vet_claim(args: &[String], ctx: &Context) -> Result<(), String> {
             continue;
         }
         let tree = arg.strip_prefix("tree:").map(Path::new);
+        // A link made inside the task directory must not claim a tree of the host.
+        let linked = |t: &Path| {
+            let work = ctx.work.canonicalize().unwrap_or_else(|_| ctx.work.clone());
+            t.canonicalize().is_ok_and(|real| !real.starts_with(work))
+        };
         let fine = arg.starts_with("row:")
             || arg.starts_with("branch:")
             || arg == "fleet:slot"
@@ -104,7 +109,9 @@ fn vet_claim(args: &[String], ctx: &Context) -> Result<(), String> {
                 .strip_prefix("repo:")
                 .is_some_and(|r| Some(r) == ctx.repo.as_deref())
             || tree.is_some_and(|t| {
-                t.starts_with(&ctx.work) && !t.components().any(|c| c.as_os_str() == "..")
+                t.starts_with(&ctx.work)
+                    && !t.components().any(|c| c.as_os_str() == "..")
+                    && !linked(t)
             });
         if !fine {
             return Err(format!(
@@ -169,6 +176,19 @@ pub fn self_contained(work: &Path) -> bool {
         ]
         .iter()
         .all(|f| std::fs::symlink_metadata(git.join(f)).is_err())
+        && ["objects", "refs", "packed-refs", "HEAD", "config"]
+            .iter()
+            .all(|n| no_links(&git.join(n)))
+}
+
+/// No symbolic link at or below a path: on the host it would resolve outside the sandbox.
+fn no_links(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
+            .is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| no_links(&e.path())))),
+        Ok(meta) => !meta.is_symlink(),
+    }
 }
 
 /// Pushes a work branch and opens its pull request. Git on the host never runs *in* the task

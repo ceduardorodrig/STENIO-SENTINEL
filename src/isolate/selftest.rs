@@ -225,6 +225,19 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
         });
     let borrowed = std::fs::write(git.join("objects/info/alternates"), "/srv/x\n")
         .map(|()| !self_contained(&root));
+    let relinked = std::fs::remove_file(git.join("objects/info/alternates"))
+        .and_then(|()| std::os::unix::fs::symlink("/srv/x", git.join("refs/borrowed")))
+        .map(|()| !self_contained(&root));
+    let ctx = Context {
+        worker: Some("w-1".to_string()),
+        repo: None,
+        work: root.clone(),
+        state: root.clone(),
+    };
+    let outside = std::os::unix::fs::symlink("/", root.join("out")).map(|()| {
+        let claim = format!("tree:{}", root.join("out").display());
+        vet(&strings(&["claim", &claim]), &ctx).is_err()
+    });
     let removed = std::fs::remove_dir_all(&root);
     vec![
         (
@@ -232,6 +245,8 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
             made.is_ok() && plain && borrowed.is_ok_and(|b| b) && removed.is_ok(),
         ),
         ("isolate-grant-git-hooks-read-only", masked),
+        ("isolate-publish-no-links", relinked.is_ok_and(|b| b)),
+        ("isolate-claim-no-linked-tree", outside.is_ok_and(|b| b)),
     ]
 }
 
