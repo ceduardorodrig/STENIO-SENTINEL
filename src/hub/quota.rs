@@ -10,7 +10,7 @@ use std::time::Duration;
 use super::config::{QuotaPolicy, QuotaSource};
 use super::ledger::Worker;
 use super::store::{NewEvent, Store, append, set_meta};
-use super::{HubError, HubResult, iso, now_ms};
+use super::{HubError, HubResult, grant, iso, now_ms};
 
 /// The window name of an entry that only explains why nothing is known.
 const NO_WINDOW: &str = "-";
@@ -145,24 +145,44 @@ pub fn set_override(
             "--for is at most 24h and --reason is not empty".to_string(),
         ));
     }
+    // Revoking reduces authority and needs no grant.
+    if secs > 0 {
+        grant::unsigned_allowed(store, grant::QUOTA)?;
+    }
     let until = now_ms().saturating_add((secs as i64).saturating_mul(1000));
-    let record = json!({"account": account, "until_ms": until, "until": iso(until),
-        "reason": reason.trim()});
-    store.write(|tx| {
-        set_meta(tx, &override_key(account), &record.to_string())?;
-        append(
-            tx,
-            NewEvent {
-                worker: "owner",
-                run: None,
-                kind: "quota_override",
-                resource: account,
-                payload: record.clone(),
-            },
-        )?;
-        Ok(())
-    })?;
+    store.write(|tx| override_tx(tx, account, until, reason.trim(), None))?;
+    grant::notice_unsigned(
+        store,
+        &format!("Quota override of {account} until {}", iso(until)),
+    );
     Ok(json!({"ok": true, "account": account, "until": iso(until)}))
+}
+
+/// Writes an override inside the caller's transaction; `signed` names the grant that carries it.
+pub(super) fn override_tx(
+    tx: &Connection,
+    account: &str,
+    until: i64,
+    reason: &str,
+    signed: Option<&str>,
+) -> HubResult<()> {
+    let mut record = json!({"account": account, "until_ms": until, "until": iso(until),
+        "reason": reason});
+    if let Some(id) = signed {
+        record["grant"] = json!(id);
+    }
+    set_meta(tx, &override_key(account), &record.to_string())?;
+    append(
+        tx,
+        NewEvent {
+            worker: "owner",
+            run: None,
+            kind: "quota_override",
+            resource: account,
+            payload: record,
+        },
+    )?;
+    Ok(())
 }
 
 /// Refuses new work when the account is too full, or when too many of its workers already hold

@@ -78,6 +78,12 @@ struct RelArgs {
     without_lease: bool,
     #[arg(
         long,
+        requires = "without_lease",
+        help = "A release.without_lease grant the owner signed, for this tag and commit"
+    )]
+    grant: Option<String>,
+    #[arg(
+        long,
         help = "Print the plan and the commands without running anything"
     )]
     dry_run: bool,
@@ -1152,8 +1158,25 @@ fn valid(a: &RelArgs) -> bool {
 
 /// No release without the `release:<name>` claim. The only way around it is the owner, at a
 /// terminal, so a broken ledger cannot lock the owner out.
-fn lease_gate(a: &RelArgs, terminal: bool) -> Result<(), String> {
+fn lease_gate(a: &RelArgs, terminal: bool, signed_only: bool) -> Result<(), String> {
     if a.without_lease {
+        if let Some(id) = &a.grant {
+            let commit = tag_commit(&Real, &a.repo, &a.tag)?;
+            let signer = crate::hub::grant::use_release(
+                &crate::hub::signers::Trust::system(),
+                crate::hub::grant::declared,
+                id,
+                &a.release_name,
+                &a.tag,
+                &commit,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("WARN {:<16} skipped by a grant signed by {signer}", "lease");
+            return Ok(());
+        }
+        if signed_only {
+            return Err("--without-lease needs --grant: a grant the owner signed".into());
+        }
         if !terminal {
             return Err("--without-lease is accepted only from an interactive terminal".into());
         }
@@ -1223,7 +1246,8 @@ pub fn run_cli(argv: &[String]) -> i32 {
         }
         return 0;
     }
-    if let Err(why) = lease_gate(&a, std::io::stdin().is_terminal()) {
+    let signed_only = a.without_lease && crate::gate::host_requires_grant();
+    if let Err(why) = lease_gate(&a, std::io::stdin().is_terminal(), signed_only) {
         println!("FAIL {:<16} {why}", "lease");
         return 1;
     }
@@ -1326,6 +1350,7 @@ fn fixture_tree(old: &str, new: &str) -> (RelArgs, PathBuf) {
         worker: None,
         release_name: "stenio".to_string(),
         without_lease: false,
+        grant: None,
     };
     let _ = std::fs::write(repo.join("target/release/stenio"), new);
     let _ = std::fs::write(install.join("stenio"), old);
@@ -1940,5 +1965,22 @@ mod tests {
             ci_wait(2, true, Duration::from_secs(1201), long),
             CiWait::TimedOut
         );
+    }
+}
+
+#[cfg(test)]
+mod lease_gate_tests {
+    use super::*;
+
+    /// Without the claim: a terminal as before, and only a grant once grants are required.
+    #[test]
+    fn a_host_that_requires_grants_refuses_the_terminal() {
+        let (mut a, tree) = fixture_tree("old", "new");
+        a.without_lease = true;
+        assert!(lease_gate(&a, true, false).is_ok());
+        assert!(lease_gate(&a, false, false).is_err());
+        let refused = lease_gate(&a, true, true);
+        assert!(refused.is_err_and(|why| why.contains("--grant")));
+        assert!(std::fs::remove_dir_all(tree).is_ok());
     }
 }

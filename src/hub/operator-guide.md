@@ -87,6 +87,12 @@ Tell the owner in plain words what is needed, why, and the one line to paste. Ne
 | Accept a queue file changed outside the engine | `stenio backlog adopt` |
 | Consent to a harness hook, permission modes, gate and permission files, secrets, passwords, 2FA, money, legal text, reboots, deleting data | Their own screens; ask, do not prepare a workaround. |
 
+**Signed grants** (off until the owner enrolls a signer; `stenio hub grant signers` says whether
+they are on). When on, ask with `stenio hub grant request --act <act> --reason <why>` (answer, quota,
+attempts, gate override, release without claim), give the owner the grant id or link, and read
+`stenio hub grant status`. When `required` is true the lines above no longer work. Steps and flags:
+`stenio hub grant guide`. A request is not a permission; never sign for the owner.
+
 ## Rules that always hold
 
 A question about state ("what is happening", "who is doing what", "what needs me") is read only:

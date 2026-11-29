@@ -45,6 +45,9 @@ ureq = { version = "2.12", default-features = false, features = ["json", "tls"] 
 bollard = "0.21.1"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
 futures-util = "0.3"
+ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "p256"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3

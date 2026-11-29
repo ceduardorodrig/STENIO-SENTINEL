@@ -20,9 +20,63 @@ use serde_json::{Map, Value, json};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
+use crate::hub::signers::Trust;
 use crate::hub::{config, hooks};
 use judge::{Finding, Judge, MERGE, PUBLISH, UNREAD};
 pub use selftest::self_test_cases;
+
+/// Whether the owner signer file of this host requires signed grants.
+pub fn host_requires_grant() -> bool {
+    grant::required(&Trust::system(), &state_dir(), crate::hub::now_ms())
+}
+
+/// Whether the declared list has a rule of this id.
+pub fn is_rule(id: &str) -> bool {
+    policy::Policy::embedded().is_ok_and(|p| p.rules.iter().any(|r| r.id == id))
+}
+
+/// This host, as a signed gate override names it.
+pub fn this_host() -> String {
+    audit::host_name()
+}
+
+/// Verifies an approved gate override for this host, before it is used up and stored.
+pub fn prepare_signed(bundle: &Value) -> crate::hub::HubResult<grant::Prepared> {
+    grant::prepare(&Trust::system(), &state_dir(), bundle)
+}
+
+/// The override checks with a signer file and state folder named by a test.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::grant;
+    use crate::hub::signers::Trust;
+    use std::path::Path;
+
+    pub fn typed(state: &Path, rule: &str, until: i64, at: i64) -> std::io::Result<()> {
+        grant::store(
+            state,
+            &grant::Grant {
+                rule: rule.to_string(),
+                until,
+                reason: "test".to_string(),
+                matching: None,
+                at,
+            },
+        )
+    }
+
+    pub fn covers(trust: &Trust, state: &Path, rule: &str, subject: &str, now: i64) -> bool {
+        grant::covering(trust, state, rule, subject, now).is_some()
+    }
+
+    pub fn install(
+        trust: &Trust,
+        state: &Path,
+        bundle: &serde_json::Value,
+    ) -> crate::hub::HubResult<serde_json::Value> {
+        grant::prepare(trust, state, bundle)?.write()
+    }
+}
 
 /// A decision only a person at a terminal may take, outside any harness session.
 pub fn confirm_owner(word: &str) -> Result<(), String> {
@@ -224,14 +278,16 @@ fn decide(
     let denied: Vec<Finding> = found
         .into_iter()
         .filter(|f| !covers(f))
-        .filter(|f| match grant::covering(state, f.rule, &f.segment, now) {
-            Some(g) => {
-                overridden = true;
-                notes.push(format!("owner override of {}: {}", f.rule, g.reason));
-                false
-            }
-            None => true,
-        })
+        .filter(
+            |f| match grant::covering(&policy.trust, state, f.rule, &f.segment, now) {
+                Some(g) => {
+                    overridden = true;
+                    notes.push(format!("owner override of {}: {}", f.rule, g.reason));
+                    false
+                }
+                None => true,
+            },
+        )
         .collect();
     let verdict = if !denied.is_empty() {
         "deny"
@@ -542,6 +598,7 @@ fn hook() -> i32 {
     let mut host = policy::host();
     let mut policy = policy.with_host(&host);
     exclude(&mut policy, &mut host);
+    policy.trust = Trust::system();
     let home = std::env::var("HOME").unwrap_or_default();
     let action = action_of(&payload);
     let mut found = judge_action(&policy, &home, &action);
@@ -720,6 +777,13 @@ fn owner_override(
     }
     if reason.trim().is_empty() {
         return Err("--reason is required".to_string());
+    }
+    // Revoking reduces authority and needs no grant.
+    if secs > 0 && host_requires_grant() {
+        return Err(format!(
+            "this host needs a grant the owner signed: stenio hub grant request --act \
+             gate.override --rule {rule} --match <text> --for 30m --reason <why>"
+        ));
     }
     let cfg = config::Config::load().map_err(|e| e.to_string())?;
     grant::confirm_owner(&rule, &cfg.session.env)?;
