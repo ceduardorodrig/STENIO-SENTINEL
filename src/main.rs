@@ -45,6 +45,7 @@ mod hostops;
 mod hub;
 mod i18n;
 mod infra;
+mod isolate;
 mod learner;
 mod lockparity;
 mod mcp;
@@ -71,6 +72,7 @@ mod secrets_guard;
 mod secrets_suite;
 mod selectors;
 mod semantic;
+mod sentinel;
 mod shell;
 mod staged;
 mod sweep;
@@ -99,7 +101,7 @@ use rule::{Rule, Severity};
     author = "Sumænimá Platform",
     version = env!("CARGO_PKG_VERSION"),
     about = "StenioSentinel — Universal Governance & Homelab Engine in Rust",
-    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to backlog-archive.md and drop their ids from every pending: list\n  preflight         Alias of --pre-release --static-only"
+    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to backlog-archive.md and drop their ids from every pending: list\n  preflight         Alias of --pre-release --static-only"
 )]
 struct Args {
     #[arg(
@@ -717,6 +719,8 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(backlog::outside::self_test_cases())
         .chain(hub::exclusions::self_test_cases())
         .chain(hub::merge::self_test_cases())
+        .chain(hub::digest::self_test_cases())
+        .chain(hub::dispatch::self_test_cases())
         .chain(verify_host::self_test_cases())
         .chain(frappe_drift::self_test_cases())
         .chain(secrets_guard::self_test_cases())
@@ -736,14 +740,18 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(ci::self_test_cases())
         .chain(opportunity::self_test_cases())
         .chain(sweep::self_test_cases())
+        .chain(sentinel::self_test_cases())
         .chain(hub::self_test_cases())
         .chain(hub::hygiene::self_test_cases())
+        .chain(hub::memory::self_test_cases())
+        .chain(hub::route::self_test_cases())
         .chain(version_text::self_test_cases())
         .chain(gate::self_test_cases())
         .chain(cv::self_test_cases())
         .chain(compare_engines::self_test_cases())
         .chain(docrules::self_test_cases())
         .chain(docrules::english_debt::self_test_cases())
+        .chain(isolate::self_test_cases())
         .chain(compact_cases())
         .chain(scope_path_cases())
     {
@@ -2187,7 +2195,19 @@ fn main() -> Result<()> {
             rest.extend_from_slice(&argv[2..]);
             std::process::exit(compare_engines::run_cli(&rest))
         }
-        Some("hub") => std::process::exit(hub::cli::run_cli(&argv[2..])),
+        Some("hub") => std::process::exit(match std::env::var(isolate::IPC_ENV) {
+            // Inside `stenio run` the ledger is reached through the supervisor.
+            Ok(ipc) => isolate::forward_hub(&ipc, &argv[2..]),
+            Err(_) => hub::cli::run_cli(&argv[2..]),
+        }),
+        Some("run") => std::process::exit(isolate::run_cli(&argv[2..])),
+        Some("digest") => std::process::exit(hub::digest::run_cli(&argv[2..])),
+        Some("dispatch") => std::process::exit(hub::dispatch::run_cli(&argv[2..])),
+        Some("sentinel") => {
+            let mut rest = vec!["stenio sentinel".to_string()];
+            rest.extend_from_slice(&argv[2..]);
+            std::process::exit(sentinel::run_cli(&rest))
+        }
         Some("gate") => {
             let mut rest = vec!["stenio gate".to_string()];
             rest.extend_from_slice(&argv[2..]);

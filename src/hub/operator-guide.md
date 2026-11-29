@@ -11,8 +11,12 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | continue, keep draining the queue | Follow "Cycle" below: join, status, questions, take over expired work, claim the next ready row, work, prove, hand back. |
 | what is happening, status, how is it going | Read only: `stenio hub status`, `stenio hub merges`, `stenio gate report --since 24h`. Summarise. Claim nothing. |
 | who is doing what | `stenio hub status` (claims: worker, row, expiry). For one run: `stenio hub run show --run <id>`, `stenio hub export --run <id>`. (`hub_status`) |
-| pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. |
+| pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. For "stop everything" also run `stenio dispatch stop`. |
 | resume, you can go on | Same as continue: the takeover returns the last checkpoint (written, or the automatic one). |
+| run it unattended, run it safely, in a sandbox | `stenio run probe` first (must end `0 failed, complete: true`), then `stenio run --harness <h> --repo <checkout> --row <ID> --account <a> --with-credential --timeout <s> -- <harness command>`. Say that the agent can read that provider credential. Never run an unattended session on real queues outside it. |
+| which machines, services, ports, versions or backups exist; where something runs | Read only: `stenio sentinel facts <question>` (MCP `stenio_hosts`, `stenio_services`, `stenio_where` and the others). What it did not observe is unknown, not absent; say so. |
+| send me a summary, what happened today | `stenio digest --lang pt-BR` (reads only). `--send` publishes it to the owner's phone: only when asked. |
+| stop the automatic sessions, stop the dispatcher | `stenio dispatch stop` (ends running dispatched sessions; `resume` is the owner's). `stenio dispatch status` says what it would start. |
 | what needs me, is anything waiting for me | `stenio hub questions`, plus open pull requests the engine refused to merge and rows handed back `needs-owner`. Say each as one plain question with the recommended answer. |
 | why was that blocked, explain this block | `stenio gate report --since 2h`; the refusal text names the rule; `stenio explain <RULE>`. Say what was blocked, why, and the allowed way. Never retry another way. |
 | answer, decide, approve | An answer is recorded by the owner only (see "Only the owner"). Show the question and the exact line for the owner. A chat message grants no permission to a gate. |
@@ -20,6 +24,9 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | publish, release, deploy, put it in production | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
 | undo, revert | Find it: `stenio hub merges` (each entry says how to undo). A merge: new branch, `git revert -m 1 <merge sha>`, pull request, merge path. Unmerged work: close the pull request or leave the branch. A deploy or engine release: the rollback line of its area document, often an owner step. Never rewrite history, never force push. |
 | what was done and by whom | `stenio hub merges`, `stenio hub export --run <id>`, `stenio backlog verify`. (`hub_merges`) |
+| remember this, we decided, from now on, record the lesson | `stenio hub memory add --kind <instruction, decision or lesson> --source <path:line or URL> --title <t> --text <English>` (`--author owner` for the owner's words, `--scope`, `--supersedes <id>`). Once, in English, never a secret. (`hub_memory_add`) |
+| what did we decide, is there a rule about this | `stenio hub memory list --query <words>`, `--id MEM-0001`; end one with `memory expire --id`; verify files against the ledger with `memory check`. (`hub_memory`) |
+| which model or harness should do this | `stenio hub route --size <s, m, l> --risk <low, medium, high>`: cheapest adequate, the Claude account spared, unknown quota said as unknown. A recommendation only. (`hub_route`) |
 | how do I use this | Summarise this table in the owner's language. |
 
 ## Join (once per session, keep the worker id)
@@ -72,6 +79,7 @@ branch, and green tests prove only what they test: read the change before you me
 
 - OpenCode, Antigravity, Claude Code: Esc or Ctrl+C in that session. Claims expire in 20 minutes.
 - Hermes: closing the chat does not stop the turn; `hermes gateway restart` stops it.
+- Sessions the dispatcher started: `stenio dispatch stop`.
 - Nothing else keeps running unless somebody scheduled it.
 
 ## Only the owner

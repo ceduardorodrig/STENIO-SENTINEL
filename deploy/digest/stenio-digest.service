@@ -1,0 +1,8 @@
+# User unit: ~/.config/systemd/user/. Shipped disabled.
+[Unit]
+Description=Send the Stenio digest to the owner's phone
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/bin/stenio digest --send

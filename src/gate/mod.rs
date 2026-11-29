@@ -11,8 +11,8 @@ mod audit;
 mod grant;
 mod judge;
 mod parse;
-mod paths;
-mod policy;
+pub(crate) mod paths;
+pub(crate) mod policy;
 mod selftest;
 
 use clap::{Parser, Subcommand};
@@ -341,6 +341,34 @@ fn state_dir() -> PathBuf {
         })
         .unwrap_or_else(std::env::temp_dir)
         .join("stenio/gate")
+}
+
+/// The gate record of this host, as `gate report` reads it.
+pub fn default_audit_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    audit_dir(&policy::host(), &home)
+}
+
+/// The entries of a chained record at or after `since` that were not simply allowed, and how
+/// many places of the chain do not hold.
+pub fn report_since(dir: &Path, since: &str) -> std::io::Result<(Vec<Value>, usize)> {
+    let found = audit::report(dir, since)?;
+    Ok((found.notable, found.broken.len()))
+}
+
+/// Appends to a chained, redacted record of the same shape as the gate record.
+pub fn append_record(dir: &Path, entry: Map<String, Value>) -> std::io::Result<()> {
+    audit::append(dir, entry).map(|_| ())
+}
+
+/// This machine's name as the records carry it.
+pub fn host_label() -> String {
+    audit::host_name()
+}
+
+/// Text with secret shapes removed.
+pub fn redact(text: &str) -> String {
+    audit::redact(text)
 }
 
 fn audit_dir(host: &policy::Host, home: &str) -> PathBuf {

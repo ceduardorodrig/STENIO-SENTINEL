@@ -118,4 +118,4 @@ proves only that its command passed on that tree, not that the command tests the
 be `discarded` without a receipt. Whoever selects another ledger escapes the comparison.
 A process of the same Unix user on the server can edit the database, and `audit` detects it but
 cannot prevent it; on a client it can read the token or select another ledger. No proof replay,
-no grants, no sandbox.
+no grants; a sandbox only for a harness started with `stenio run`.

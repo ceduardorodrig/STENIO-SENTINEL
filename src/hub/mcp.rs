@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::config::{self, Config};
 use super::store::Store;
-use super::{HubError, HubResult, ledger, quota, remote, view};
+use super::{HubError, HubResult, ledger, memory, quota, remote, route, view};
 use crate::mcp::{McpRequest, McpResponse};
 
 /// Lines of the server instructions shown to a client at start.
@@ -37,6 +37,13 @@ fn tool(name: &str, description: &str, read_only: bool, required: &[&str], props
 }
 
 pub fn tool_definitions() -> Vec<Value> {
+    let mut tools = ledger_tools();
+    tools.extend(memory::tool_definitions());
+    tools.push(route::tool_definition());
+    tools
+}
+
+fn ledger_tools() -> Vec<Value> {
     let worker = || text("Worker id from hub_join (default: STENIO_HUB_WORKER)");
     let fence = || number("Fence token returned by hub_claim");
     let cursor = || number("next_cursor of the previous page");
@@ -215,6 +222,11 @@ impl Arguments<'_> {
     }
 }
 
+/// One operation on the declared ledger of this machine, local or served.
+pub fn invoke(name: &str, args: &Map<String, Value>) -> HubResult<Value> {
+    call(name, &Arguments(args), Path::new("."), None)
+}
+
 /// One operation on the ledger file at `db`, for the server.
 pub fn call_local(name: &str, args: &Map<String, Value>, db: &Path) -> HubResult<Value> {
     call(name, &Arguments(args), Path::new("."), Some(db))
@@ -223,6 +235,17 @@ pub fn call_local(name: &str, args: &Map<String, Value>, db: &Path) -> HubResult
 fn call(name: &str, args: &Arguments<'_>, root: &Path, db: Option<&Path>) -> HubResult<Value> {
     if name == "hub_guide" {
         return Ok(json!({"ok": true, "guide": super::cli::guide()}));
+    }
+    if matches!(name, "hub_memory" | "hub_memory_add" | "hub_route") {
+        if db.is_some() {
+            return Err(HubError::Usage(
+                "the memory and the routing run on the machine of the worker".to_string(),
+            ));
+        }
+        return match name {
+            "hub_route" => route::tool_call(args.0),
+            _ => memory::tool_call(name, args.0),
+        };
     }
     if matches!(name, "hub_merge" | "hub_merges") {
         if db.is_some() {
@@ -421,7 +444,14 @@ pub fn intercept(req: &McpRequest, root: &Path, db: Option<&Path>) -> Option<Mcp
         .get("arguments")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let outcome = call(name, &Arguments(args), root, db);
+    let mut outcome = call(name, &Arguments(args), root, db);
+    if name == "hub_join"
+        && db.is_none()
+        && let Ok(joined) = &mut outcome
+    {
+        let harness = args.get("harness").and_then(Value::as_str);
+        joined["memory"] = json!(memory::digest(harness));
+    }
     Some(respond(req, tool_result(&outcome)))
 }
 
