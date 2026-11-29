@@ -1,0 +1,8 @@
+# Copy to ~/.config/stenio/digest.toml (owner file: the gate keeps agents from editing it).
+# The digest goes to a topic the phone already follows; the notification policy sends it silent
+# (priority 1), or 2 when something waits for the owner.
+server = "http://ybytu:8083"
+topic = "alerts"
+language = "pt-BR"
+since = "24h"
+# token_file = "/home/<user>/.config/stenio/ntfy.token"   # only for a server that asks for one

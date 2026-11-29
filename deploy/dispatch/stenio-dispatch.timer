@@ -1,0 +1,9 @@
+# Enable only when the owner asks, after `stenio dispatch status` shows would_start = true.
+[Unit]
+Description=Stenio dispatcher pass every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+# Enable only when the owner asks: systemctl --user enable --now stenio-digest.timer
+[Unit]
+Description=Daily Stenio digest
+
+[Timer]
+OnCalendar=*-*-* 20:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

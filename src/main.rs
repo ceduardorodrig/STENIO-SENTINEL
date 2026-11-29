@@ -717,6 +717,8 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(backlog::outside::self_test_cases())
         .chain(hub::exclusions::self_test_cases())
         .chain(hub::merge::self_test_cases())
+        .chain(hub::digest::self_test_cases())
+        .chain(hub::dispatch::self_test_cases())
         .chain(verify_host::self_test_cases())
         .chain(frappe_drift::self_test_cases())
         .chain(secrets_guard::self_test_cases())
@@ -2188,6 +2190,8 @@ fn main() -> Result<()> {
             std::process::exit(compare_engines::run_cli(&rest))
         }
         Some("hub") => std::process::exit(hub::cli::run_cli(&argv[2..])),
+        Some("digest") => std::process::exit(hub::digest::run_cli(&argv[2..])),
+        Some("dispatch") => std::process::exit(hub::dispatch::run_cli(&argv[2..])),
         Some("gate") => {
             let mut rest = vec!["stenio gate".to_string()];
             rest.extend_from_slice(&argv[2..]);

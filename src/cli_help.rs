@@ -7,6 +7,8 @@ pub const SUBCOMMANDS: &[&str] = &[
     "binary-parity",
     "compare-engines",
     "config",
+    "digest",
+    "dispatch",
     "drift",
     "frappe-drift",
     "gate",
