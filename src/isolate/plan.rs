@@ -54,7 +54,12 @@ pub const PROFILES: &[Profile] = &[
     Profile {
         name: "hermes",
         skills: Some(".hermes"),
-        programs: &[".hermes/hermes-agent", ".local/bin", ".local/share/uv"],
+        programs: &[
+            ".hermes/hermes-agent",
+            ".hermes/tools",
+            ".local/bin",
+            ".local/share/uv",
+        ],
         hosts: &[],
         credentials: &[".hermes/auth.json"],
     },
