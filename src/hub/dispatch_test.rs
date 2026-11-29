@@ -373,7 +373,7 @@ pub fn cases() -> Vec<(String, bool)> {
     ));
     out.push((
         "dispatch: the shipped example is valid and disabled".to_string(),
-        Settings::parse(include_str!("../../deploy/dispatch/dispatch.toml.example"))
+        Settings::parse(include_str!("../../templates/dispatch.toml.example"))
             .is_ok_and(|s| !s.enabled && !s.harness.is_empty()),
     ));
     out.push((

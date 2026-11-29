@@ -149,7 +149,7 @@ pub fn cases() -> Vec<(String, bool)> {
     let late = compose_since(&full, 10_000);
     let has = |needle: &str| en.contains(needle);
     let bad = |raw: &str| Delivery::parse(raw).is_err();
-    let example = include_str!("../../deploy/digest/digest.toml.example");
+    let example = include_str!("../../templates/digest.toml.example");
     [
         (
             "the shipped delivery example is valid",

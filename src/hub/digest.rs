@@ -722,7 +722,7 @@ fn run(args: &DigestArgs) -> HubResult<Value> {
             HubError::refused(
                 "not_configured",
                 "no delivery configuration",
-                "the owner writes ~/.config/stenio/digest.toml (see deploy/digest)",
+                "the owner writes ~/.config/stenio/digest.toml (templates/digest.toml.example)",
             )
         })?;
         let title = cat.say(if args.test { "title_test" } else { "title" }, &[]);

@@ -753,7 +753,7 @@ pub fn stop(state: &Path, reason: &str) -> HubResult<Value> {
 #[command(
     name = "stenio dispatch",
     about = "Start headless harness sessions for ready rows (disabled until the owner enables it)",
-    after_help = "Configuration: ~/.config/stenio/dispatch.toml (see deploy/dispatch). Sessions run only through `stenio run`."
+    after_help = "Configuration: ~/.config/stenio/dispatch.toml (templates/dispatch.toml.example). Sessions run only through `stenio run`."
 )]
 struct DispatchArgs {
     #[arg(long, global = true, help = "Print one JSON document")]
