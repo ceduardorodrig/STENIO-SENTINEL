@@ -656,8 +656,8 @@ pub fn require_release(name: &str, worker: Option<&str>) -> Result<String, Strin
             .map_err(|e| e.to_string())?;
     }
     let Some(mut store) = existing_ledger().map_err(|e| e.to_string())? else {
-        return Ok(format!(
-            "no ledger on this host, {resource} cannot be checked"
+        return Err(format!(
+            "no ledger on this host, {resource} cannot be checked (the owner may pass --without-lease from a terminal)"
         ));
     };
     let session = session_of(&cfg, &Value::Null);
