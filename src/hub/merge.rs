@@ -1,0 +1,851 @@
+//! The one sanctioned way for an agent to merge (`stenio hub merge`).
+//!
+//! Owner decision, 2026-11-28 (translated): "Yes, they may merge on their own if the tests pass.
+//! As long as everything is documented and we know exactly what was done and by whom, it is safe
+//! to be 100% automatic!"
+//!
+//! The engine verifies the facts itself, refuses on anything it cannot read, pins the merge to the
+//! verified head, and records who merged what. Merging is not deploying. Raw merges stay denied by
+//! GATE-MERGE.
+
+use super::ledger::{self, claims};
+use super::resource::Resource;
+use super::store::{self, NewEvent, Store, append};
+use super::{HubError, HubResult, now_ms, remote};
+use serde_json::{Value, json};
+
+/// The forge as the engine reads it. `Ok(None)` is "there is no such thing" (HTTP 404).
+pub trait Forge {
+    fn get(&self, path: &str) -> Result<Option<Value>, String>;
+    fn raw(&self, path: &str) -> Result<String, String>;
+    fn merge(&self, path: &str, head: &str) -> Result<Value, String>;
+}
+
+/// GitHub through the `gh` command of this machine.
+pub struct Gh;
+
+impl Gh {
+    fn run(args: &[&str]) -> Result<(bool, String, String), String> {
+        let out = std::process::Command::new("gh")
+            .arg("api")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run gh: {e}"))?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+impl Forge for Gh {
+    fn get(&self, path: &str) -> Result<Option<Value>, String> {
+        let (ok, out, err) = Self::run(&[path])?;
+        if ok {
+            return serde_json::from_str(&out)
+                .map(Some)
+                .map_err(|e| format!("{path}: not JSON: {e}"));
+        }
+        if err.contains("HTTP 404") {
+            return Ok(None);
+        }
+        // A plan without branch protection has none to honour.
+        if err.contains("Upgrade to GitHub Pro") {
+            return Ok(None);
+        }
+        Err(format!("{path}: {err}"))
+    }
+
+    fn raw(&self, path: &str) -> Result<String, String> {
+        let (ok, out, err) = Self::run(&["-H", "Accept: application/vnd.github.raw+json", path])?;
+        if ok {
+            Ok(out)
+        } else {
+            Err(format!("{path}: {err}"))
+        }
+    }
+
+    fn merge(&self, path: &str, head: &str) -> Result<Value, String> {
+        let sha = format!("sha={head}");
+        let (ok, out, err) =
+            Self::run(&["-X", "PUT", path, "-f", &sha, "-f", "merge_method=merge"])?;
+        if !ok {
+            return Err(err);
+        }
+        serde_json::from_str(&out).map_err(|e| format!("not JSON: {e}"))
+    }
+}
+
+fn refuse(code: &'static str, message: impl Into<String>) -> HubError {
+    HubError::refused(
+        code,
+        message,
+        "leave the pull request open and report this reason to the owner; do not merge another way",
+    )
+}
+
+/// Reads that must exist: absence and failure both refuse.
+fn need(forge: &dyn Forge, path: &str) -> HubResult<Value> {
+    match forge.get(path) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(refuse("unreadable", format!("{path} was not found"))),
+        Err(e) => Err(refuse("unreadable", e)),
+    }
+}
+
+fn maybe(forge: &dyn Forge, path: &str) -> HubResult<Option<Value>> {
+    forge.get(path).map_err(|e| refuse("unreadable", e))
+}
+
+/// Every item of a counted listing (`{total_count, <key>: [...]}`), or a refusal.
+fn counted(forge: &dyn Forge, path: &str, key: &str) -> HubResult<Vec<Value>> {
+    let mut all = Vec::new();
+    for page in 1..=20 {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let body = need(forge, &format!("{path}{sep}per_page=100&page={page}"))?;
+        let (Some(total), Some(items)) = (body["total_count"].as_u64(), body[key].as_array())
+        else {
+            return Err(refuse("unreadable", format!("{path}: no {key} listing")));
+        };
+        all.extend(items.iter().cloned());
+        if all.len() as u64 >= total {
+            return Ok(all);
+        }
+        if items.is_empty() {
+            break;
+        }
+    }
+    Err(refuse(
+        "unreadable",
+        format!("{path}: listing is incomplete"),
+    ))
+}
+
+struct Pull {
+    head: String,
+    base: String,
+    title: String,
+    url: String,
+    files: u64,
+}
+
+fn read_pull(forge: &dyn Forge, repo: &str, pr: u64) -> HubResult<Pull> {
+    let body = need(forge, &format!("repos/{repo}/pulls/{pr}"))?;
+    if body["state"] != "open" || body["merged"] == true {
+        return Err(refuse("not_open", format!("{repo}#{pr} is not open")));
+    }
+    if body["draft"] != false {
+        return Err(refuse("draft", format!("{repo}#{pr} is a draft")));
+    }
+    if body["mergeable"] != true {
+        return Err(refuse(
+            "not_mergeable",
+            format!("{repo}#{pr} is not known to be mergeable (try again in a minute if new)"),
+        ));
+    }
+    let state = body["mergeable_state"].as_str().unwrap_or("unknown");
+    if !["clean", "has_hooks"].contains(&state) {
+        return Err(refuse(
+            "not_clean",
+            format!(
+                "{repo}#{pr} is '{state}': a check, a review or the branch protection blocks it"
+            ),
+        ));
+    }
+    let from = body["head"]["repo"]["full_name"].as_str().unwrap_or("");
+    if !from.eq_ignore_ascii_case(repo) {
+        return Err(refuse(
+            "fork",
+            format!("{repo}#{pr} comes from another repository"),
+        ));
+    }
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    match (
+        text(&body["head"]["sha"]),
+        text(&body["base"]["ref"]),
+        body["changed_files"].as_u64(),
+    ) {
+        (Some(head), Some(base), Some(files))
+            if head.chars().all(|c| c.is_ascii_hexdigit()) && plain(&base) =>
+        {
+            Ok(Pull {
+                head,
+                base,
+                files,
+                title: text(&body["title"]).unwrap_or_default(),
+                url: text(&body["html_url"]).unwrap_or_default(),
+            })
+        }
+        _ => Err(refuse("unreadable", format!("{repo}#{pr}: head or base"))),
+    }
+}
+
+/// A name that can go into an API path or query unchanged.
+fn plain(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+}
+
+/// Why a changed file could weaken the checks that judge its own pull request.
+fn guards_itself(path: &str, workflows: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    let under = |dir: &str| lower.starts_with(dir) || lower.contains(&format!("/{dir}"));
+    if [
+        ".github/",
+        ".githooks/",
+        ".husky/",
+        ".gitea/",
+        ".forgejo/",
+        ".circleci/",
+    ]
+    .iter()
+    .any(|d| under(d))
+        || [
+            ".gitlab-ci.yml",
+            "codeowners",
+            ".pre-commit-config.yaml",
+            "lefthook.yml",
+        ]
+        .contains(&name)
+    {
+        return Some("CI, hooks or code ownership");
+    }
+    if [
+        "src/gate/",
+        "scripts/agent-hooks/",
+        "scripts/agent-harness/",
+        ".claude/",
+        ".agents/",
+    ]
+    .iter()
+    .any(|d| under(d))
+        || ["src/hub/merge.rs", "src/hub/hooks.rs", "src/hub/guard.rs"]
+            .iter()
+            .any(|f| lower.ends_with(f))
+    {
+        return Some("the gate, the hooks or this merge path");
+    }
+    if name.starts_with(".stenio") || (name.starts_with("stenio") && name.ends_with(".toml")) {
+        return Some("the configuration of the checks");
+    }
+    if (path.contains('/') || name.ends_with(".sh")) && workflows.contains(path) {
+        return Some("a file the workflows of the base branch run");
+    }
+    None
+}
+
+fn glob(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, tail)) => {
+            let tail = tail.trim_start_matches('*');
+            text.strip_prefix(head).is_some_and(|rest| {
+                (0..=rest.len())
+                    .filter(|i| rest.is_char_boundary(*i))
+                    .any(|i| glob(tail, &rest[i..]))
+            })
+        }
+    }
+}
+
+/// The events of a workflow with their filters.
+fn triggers(doc: &serde_yaml::Value) -> Vec<(String, serde_yaml::Value)> {
+    use serde_yaml::Value as Y;
+    let on = doc.get("on").or_else(|| doc.get(Y::Bool(true)));
+    match on {
+        Some(Y::String(one)) => vec![(one.clone(), Y::Null)],
+        Some(Y::Sequence(list)) => list
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| (s.to_string(), Y::Null)))
+            .collect(),
+        Some(Y::Mapping(map)) => map
+            .iter()
+            .filter_map(|(k, v)| k.as_str().map(|s| (s.to_string(), v.clone())))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn listed(filter: &serde_yaml::Value, key: &str) -> Option<Vec<String>> {
+    filter.get(key)?.as_sequence().map(|list| {
+        list.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    })
+}
+
+/// Whether the `branches` filters of an event let `base` through.
+fn covers(filter: &serde_yaml::Value, base: &str) -> bool {
+    if let Some(only) = listed(filter, "branches") {
+        // A negated pattern is not worked out: it counts as covering.
+        return only.iter().any(|p| p.starts_with('!') || glob(p, base));
+    }
+    if let Some(never) = listed(filter, "branches-ignore") {
+        return !never.iter().any(|p| glob(p, base));
+    }
+    // A push filtered to tags only does not run for a branch.
+    filter.get("tags").is_none() && filter.get("tags-ignore").is_none()
+}
+
+/// Marks of a workflow that ships something. A false mark only asks for the release claim.
+const SHIPS: [&str; 22] = [
+    "deploy",
+    "publish",
+    "release",
+    "docker push",
+    "push: true",
+    "push: ${{",
+    "build-push-action",
+    "login-action",
+    "packages: write",
+    "contents: write",
+    "id-token",
+    "pages",
+    "secrets.",
+    "ssh ",
+    "scp ",
+    "rsync",
+    "kubectl",
+    "helm ",
+    "terraform",
+    "wrangler",
+    "environment:",
+    ".github/workflows/",
+];
+
+/// Why a merge into `base` would publish or deploy through this workflow, if it would.
+fn ships_on_merge(text: &str, base: &str) -> Result<Option<String>, String> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
+    let found = triggers(&doc);
+    if found.is_empty() {
+        return Err("no readable 'on'".to_string());
+    }
+    let runs = found.iter().any(|(event, filter)| match event.as_str() {
+        "push" => covers(filter, base),
+        "workflow_run" | "delete" => true,
+        "pull_request" | "pull_request_target" => {
+            listed(filter, "types").is_some_and(|t| t.iter().any(|t| t == "closed"))
+        }
+        _ => false,
+    });
+    if !runs {
+        return Ok(None);
+    }
+    // Re-serialized, so comments do not count.
+    let said = serde_yaml::to_string(&doc)
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
+    Ok(SHIPS
+        .iter()
+        .find(|mark| said.contains(*mark))
+        .map(|mark| format!("it runs on the merge and holds '{}'", mark.trim())))
+}
+
+/// Whether a pull request into `base` must start this workflow, whatever it changes.
+fn must_run(text: &str, base: &str) -> bool {
+    serde_yaml::from_str::<serde_yaml::Value>(text).is_ok_and(|doc| {
+        triggers(&doc).iter().any(|(event, filter)| {
+            event == "pull_request"
+                && covers(filter, base)
+                && ["paths", "paths-ignore", "types"]
+                    .iter()
+                    .all(|k| filter.get(k).is_none())
+        })
+    })
+}
+
+/// What the engine verified about a pull request.
+struct Verified {
+    pull: Pull,
+    checks: Vec<String>,
+    files: Vec<String>,
+    ships: Vec<String>,
+}
+
+fn verify(forge: &dyn Forge, repo: &str, pr: u64) -> HubResult<Verified> {
+    let pull = read_pull(forge, repo, pr)?;
+    let (head, base) = (pull.head.clone(), pull.base.clone());
+
+    let mut workflows: Vec<(String, String)> = Vec::new();
+    if let Some(list) = maybe(
+        forge,
+        &format!("repos/{repo}/contents/.github/workflows?ref={base}"),
+    )? {
+        let Some(list) = list.as_array() else {
+            return Err(refuse("unreadable", "the workflow directory"));
+        };
+        for item in list {
+            let path = item["path"].as_str().unwrap_or_default();
+            if path.ends_with(".yml") || path.ends_with(".yaml") {
+                if !plain(path) {
+                    return Err(refuse("unreadable", format!("workflow name {path}")));
+                }
+                let text = forge
+                    .raw(&format!("repos/{repo}/contents/{path}?ref={base}"))
+                    .map_err(|e| refuse("unreadable", e))?;
+                workflows.push((path.to_string(), text));
+            }
+        }
+    }
+    let all_text: String = workflows.iter().map(|(_, t)| t.as_str()).collect();
+
+    let mut files = Vec::new();
+    let mut seen = 0u64;
+    for page in 1..=30 {
+        let body = need(
+            forge,
+            &format!("repos/{repo}/pulls/{pr}/files?per_page=100&page={page}"),
+        )?;
+        let Some(items) = body.as_array() else {
+            return Err(refuse("unreadable", "the changed files"));
+        };
+        for item in items {
+            seen += 1;
+            for key in ["filename", "previous_filename"] {
+                let Some(path) = item[key].as_str() else {
+                    continue;
+                };
+                if let Some(why) = guards_itself(path, &all_text) {
+                    return Err(refuse(
+                        "guards_itself",
+                        format!("{path} changes {why}: only the owner merges that"),
+                    ));
+                }
+                files.push(path.to_string());
+            }
+        }
+        if items.len() < 100 {
+            break;
+        }
+    }
+    if seen != pull.files || seen == 0 {
+        return Err(refuse(
+            "unreadable",
+            format!("{seen} of {} changed files could be read", pull.files),
+        ));
+    }
+
+    let mut checks = Vec::new();
+    let mut names = Vec::new();
+    for run in counted(
+        forge,
+        &format!("repos/{repo}/commits/{head}/check-runs?filter=latest"),
+        "check_runs",
+    )? {
+        let name = run["name"].as_str().unwrap_or("?").to_string();
+        if run["status"] != "completed"
+            || run["conclusion"] != "success"
+            || run["head_sha"] != head.as_str()
+        {
+            return Err(refuse(
+                "check_failed",
+                format!(
+                    "check '{name}' is {} / {} on {head}",
+                    run["status"], run["conclusion"]
+                ),
+            ));
+        }
+        checks.push(format!("{name}: success"));
+        names.push(name);
+    }
+    for status in counted(
+        forge,
+        &format!("repos/{repo}/commits/{head}/status"),
+        "statuses",
+    )? {
+        let name = status["context"].as_str().unwrap_or("?").to_string();
+        if status["state"] != "success" {
+            return Err(refuse(
+                "check_failed",
+                format!("status '{name}' is {} on {head}", status["state"]),
+            ));
+        }
+        checks.push(format!("{name}: success"));
+        names.push(name);
+    }
+    if checks.is_empty() {
+        return Err(refuse(
+            "no_checks",
+            format!("no check reported on {head}: nothing proves the tests passed"),
+        ));
+    }
+    let runs = counted(
+        forge,
+        &format!("repos/{repo}/actions/runs?head_sha={head}"),
+        "workflow_runs",
+    )?;
+    for run in &runs {
+        if run["status"] != "completed" || run["conclusion"] != "success" {
+            return Err(refuse(
+                "check_failed",
+                format!(
+                    "workflow '{}' is {} / {}",
+                    run["name"].as_str().unwrap_or("?"),
+                    run["status"],
+                    run["conclusion"]
+                ),
+            ));
+        }
+    }
+    for (path, text) in &workflows {
+        if must_run(text, &base) && !runs.iter().any(|r| r["path"] == path.as_str()) {
+            return Err(refuse(
+                "check_missing",
+                format!("{path} has no run on {head}"),
+            ));
+        }
+    }
+
+    let mut required: Vec<String> = Vec::new();
+    if let Some(protection) = maybe(
+        forge,
+        &format!("repos/{repo}/branches/{base}/protection/required_status_checks"),
+    )? {
+        required.extend(
+            protection["contexts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str().map(str::to_string)),
+        );
+    }
+    if let Some(rules) = maybe(forge, &format!("repos/{repo}/rules/branches/{base}"))? {
+        for rule in rules.as_array().into_iter().flatten() {
+            if rule["type"] == "required_status_checks" {
+                required.extend(
+                    rule["parameters"]["required_status_checks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["context"].as_str().map(str::to_string)),
+                );
+            }
+        }
+    }
+    if let Some(missing) = required.iter().find(|r| !names.contains(r)) {
+        return Err(refuse(
+            "check_missing",
+            format!("required check '{missing}' did not succeed on {head}"),
+        ));
+    }
+
+    let mut ships = Vec::new();
+    for (path, text) in &workflows {
+        match ships_on_merge(text, &base) {
+            Ok(Some(why)) => ships.push(format!("{path}: {why}")),
+            Ok(None) => {}
+            Err(e) => ships.push(format!("{path}: cannot be judged ({e})")),
+        }
+    }
+    if let Some(list) = maybe(
+        forge,
+        &format!("repos/{repo}/deployments?ref={base}&per_page=1"),
+    )? && list.as_array().is_none_or(|l| !l.is_empty())
+    {
+        ships.push(format!("{base} has deployment records"));
+    }
+    if let Some(pages) = maybe(forge, &format!("repos/{repo}/pages"))?
+        && pages["source"]["branch"] == base.as_str()
+    {
+        ships.push(format!("{base} is the source of the published pages"));
+    }
+    let hooks = need(forge, &format!("repos/{repo}/hooks?per_page=100"))?;
+    if hooks
+        .as_array()
+        .is_none_or(|l| l.iter().any(|h| h["active"] != false))
+    {
+        ships.push("the repository calls a webhook, whose effect is unknown".to_string());
+    }
+
+    Ok(Verified {
+        pull,
+        checks,
+        files,
+        ships,
+    })
+}
+
+/// The worker as the ledger knows it, and whether it holds the claims a merge needs.
+pub fn context(store: &mut Store, worker: &str, repo: &str) -> HubResult<Value> {
+    ledger::sweep_now(store)?;
+    let claim = Resource::parse(&format!("repo:{repo}"))?.name;
+    let name = repo
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    store.read(|c| {
+        let (harness, version, model, host): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = c
+            .query_row(
+                "SELECT harness, harness_version, model, host FROM workers WHERE id = ?1",
+                [worker],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|_| refuse("unknown_worker", format!("{worker} never joined")))?;
+        let session = store::meta(c, &format!("session:{worker}"))?;
+        let now = now_ms();
+        let held: Vec<(String, i64)> =
+            claims(c, "WHERE released IS NULL AND holder = ?1", [worker])?
+                .into_iter()
+                .filter(|c| c.live(now))
+                .map(|c| (c.resource, c.fence))
+                .collect();
+        let Some((_, fence)) = held.iter().find(|(r, _)| r.eq_ignore_ascii_case(&claim)) else {
+            return Err(HubError::refused(
+                "no_claim",
+                format!("{worker} does not hold {claim}"),
+                format!("stenio hub claim --worker {worker} {claim}"),
+            ));
+        };
+        let release = held.iter().any(|(r, _)| {
+            r.eq_ignore_ascii_case(&format!("release:{name}"))
+                || r.eq_ignore_ascii_case(&format!("deploy:{name}"))
+        });
+        let mut stmt = c.prepare(
+            "SELECT id, IFNULL(row, ''), text || ' ' || options FROM questions \
+             WHERE state = 'waiting' ORDER BY id",
+        )?;
+        let waiting = stmt
+            .query_map([], |r| {
+                Ok(
+                    json!({"id": r.get::<_, i64>(0)?, "row": r.get::<_, String>(1)?,
+                    "text": r.get::<_, String>(2)?}),
+                )
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(
+            json!({"ok": true, "fence": fence, "release_held": release, "waiting": waiting,
+            "who": {"worker": worker, "harness": harness, "harness_version": version,
+                "model": model, "session": session, "host": host}}),
+        )
+    })
+}
+
+/// Records a merge event; who did it is read from the ledger, not taken from the caller.
+pub fn record(
+    store: &mut Store,
+    worker: &str,
+    repo: &str,
+    kind: &str,
+    body: &Value,
+) -> HubResult<Value> {
+    if !["merge_attempt", "merge"].contains(&kind) {
+        return Err(HubError::Usage("unknown merge event".to_string()));
+    }
+    let who = context(store, worker, repo)?["who"].clone();
+    let resource = Resource::parse(&format!("repo:{repo}"))?.name;
+    let mut payload = body.clone();
+    payload["who"] = who;
+    store.write(|tx| {
+        let seq = append(
+            tx,
+            NewEvent {
+                worker,
+                run: None,
+                kind,
+                resource: &resource,
+                payload: payload.clone(),
+            },
+        )?;
+        Ok(json!({"ok": true, "seq": seq}))
+    })
+}
+
+/// "What was done and by whom": every recorded merge, newest first, in plain language.
+pub fn history(store: &mut Store, repo: Option<&str>) -> HubResult<Value> {
+    store.read(|c| {
+        let events = store::events(c)?;
+        let wanted = repo.map(str::to_ascii_lowercase);
+        let mut done = Vec::new();
+        for event in events.iter().rev() {
+            if !["merge", "merge_attempt"].contains(&event.kind.as_str()) {
+                continue;
+            }
+            let body: Value = serde_json::from_str(&event.payload).unwrap_or(Value::Null);
+            let name = body["repo"].as_str().unwrap_or_default();
+            if wanted.as_deref().is_some_and(|w| !name.eq_ignore_ascii_case(w)) {
+                continue;
+            }
+            // An attempt is shown only while no result followed it.
+            if event.kind == "merge_attempt"
+                && done.iter().any(|d: &Value| d["repo"] == body["repo"] && d["pr"] == body["pr"])
+            {
+                continue;
+            }
+            let who = &body["who"];
+            let text = |v: &Value| v.as_str().unwrap_or("unknown").to_string();
+            let when = super::iso(event.at);
+            let said = if event.kind == "merge" {
+                format!(
+                    "{when}: {} ({}, model {}, session {}, host {}) merged {}#{} \"{}\" into {}: head {}, merge {}, {} file(s), checks: {}. Undo: {}",
+                    text(&who["worker"]), text(&who["harness"]), text(&who["model"]),
+                    text(&who["session"]), text(&who["host"]), name, body["pr"],
+                    text(&body["title"]), text(&body["base"]), text(&body["head"]),
+                    text(&body["merge_sha"]), body["files"],
+                    body["checks"].as_array().map_or(String::new(), |l| l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+                    text(&body["revert"])
+                )
+            } else {
+                format!(
+                    "{when}: {} started to merge {}#{} and no result is recorded: check the pull request",
+                    text(&who["worker"]), name, body["pr"]
+                )
+            };
+            done.push(json!({"repo": name, "pr": body["pr"], "when": when, "said": said,
+                "record": body}));
+        }
+        Ok(json!({"ok": true, "merges": done}))
+    })
+}
+
+/// Where the claim is checked and the record kept.
+pub enum Ledger {
+    Local(Box<Store>),
+    Served(remote::Remote),
+}
+
+impl Ledger {
+    /// The declared server, else the existing ledger of this machine.
+    pub fn declared() -> HubResult<Ledger> {
+        if let Some(server) = remote::declared()? {
+            return Ok(Ledger::Served(server));
+        }
+        let path = super::config::db_path()?;
+        if !path.exists() {
+            return Err(HubError::Store("no ledger on this host".to_string()));
+        }
+        Ok(Ledger::Local(Box::new(Store::open(&path)?)))
+    }
+
+    fn context(&mut self, worker: &str, repo: &str) -> HubResult<Value> {
+        match self {
+            Ledger::Local(store) => context(store, worker, repo),
+            Ledger::Served(s) => s.call("merge_context", json!({"worker": worker, "repo": repo})),
+        }
+    }
+
+    fn record(&mut self, worker: &str, repo: &str, kind: &str, body: &Value) -> HubResult<Value> {
+        match self {
+            Ledger::Local(store) => record(store, worker, repo, kind, body),
+            Ledger::Served(s) => s.call(
+                "merge_record",
+                json!({"worker": worker, "repo": repo, "kind": kind, "body": body}),
+            ),
+        }
+    }
+
+    pub fn history(&mut self, repo: Option<&str>) -> HubResult<Value> {
+        match self {
+            Ledger::Local(store) => history(store, repo),
+            Ledger::Served(s) => s.call("merges", json!({"repo": repo})),
+        }
+    }
+}
+
+/// The waiting owner question about this work: it names the pull request number, or its row.
+fn owner_waits(held: &Value, pr: u64, row: Option<&str>) -> HubResult<()> {
+    for question in held["waiting"].as_array().into_iter().flatten() {
+        let text = question["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let words: Vec<&str> = text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '#')
+            .collect();
+        let named = words.iter().any(|w| *w == format!("#{pr}"))
+            || words
+                .windows(2)
+                .any(|w| ["pr", "prs"].contains(&w[0]) && w[1] == pr.to_string());
+        let same_row = row.is_some_and(|r| {
+            question["row"]
+                .as_str()
+                .is_some_and(|q| q.eq_ignore_ascii_case(r))
+        });
+        if named || same_row {
+            return Err(refuse(
+                "owner_question",
+                format!(
+                    "question {} for the owner is waiting about this work; only the owner's answer settles it",
+                    question["id"]
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify, merge the verified head, record.
+pub fn run(
+    ledger: &mut Ledger,
+    forge: &dyn Forge,
+    worker: &str,
+    repo: &str,
+    pr: u64,
+    row: Option<&str>,
+) -> HubResult<Value> {
+    if !(plain(repo) && repo.matches('/').count() == 1 && pr > 0) {
+        return Err(HubError::Usage(
+            "give --repo owner/name and --pr N".to_string(),
+        ));
+    }
+    let held = ledger.context(worker, repo)?;
+    owner_waits(&held, pr, row)?;
+    let seen = verify(forge, repo, pr)?;
+    if !seen.ships.is_empty() && held["release_held"] != true {
+        return Err(refuse(
+            "publishes",
+            format!(
+                "merging into {} publishes or deploys, or that cannot be ruled out ({}); it needs the release: or deploy: claim of this repository",
+                seen.pull.base,
+                seen.ships.join("; ")
+            ),
+        ));
+    }
+    let again = read_pull(forge, repo, pr)?;
+    if again.head != seen.pull.head || again.base != seen.pull.base {
+        return Err(refuse(
+            "head_moved",
+            format!("{repo}#{pr} changed while it was verified"),
+        ));
+    }
+    // The claim may have expired while the forge was read.
+    let held = ledger.context(worker, repo)?;
+    let mut body = json!({"repo": repo, "pr": pr, "row": row, "title": seen.pull.title,
+        "url": seen.pull.url, "base": seen.pull.base, "head": seen.pull.head,
+        "files": seen.pull.files, "paths": seen.files.iter().take(50).collect::<Vec<_>>(),
+        "checks": seen.checks, "published_under_claim": seen.ships, "fence": held["fence"]});
+    ledger.record(worker, repo, "merge_attempt", &body)?;
+    let answer = forge
+        .merge(&format!("repos/{repo}/pulls/{pr}/merge"), &seen.pull.head)
+        .map_err(|e| refuse("forge_refused", format!("GitHub refused the merge: {e}")))?;
+    let Some(sha) = answer["sha"].as_str().filter(|_| answer["merged"] == true) else {
+        return Err(refuse("forge_refused", format!("not merged: {answer}")));
+    };
+    body["merge_sha"] = json!(sha);
+    body["revert"] = json!(format!(
+        "on a new branch from {}: git revert -m 1 {sha}; open a pull request and merge it with stenio hub merge",
+        seen.pull.base
+    ));
+    if let Err(e) = ledger.record(worker, repo, "merge", &body) {
+        return Err(HubError::Store(format!(
+            "{repo}#{pr} WAS MERGED as {sha} but the record failed ({e}); report this to the owner now"
+        )));
+    }
+    Ok(json!({"ok": true, "merged": true, "record": body}))
+}
+
+pub use self_test::cases as self_test_cases;
+
+#[path = "merge_test.rs"]
+mod self_test;

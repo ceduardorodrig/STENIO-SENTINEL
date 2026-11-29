@@ -716,6 +716,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(backlog::self_test_cases())
         .chain(backlog::outside::self_test_cases())
         .chain(hub::exclusions::self_test_cases())
+        .chain(hub::merge::self_test_cases())
         .chain(verify_host::self_test_cases())
         .chain(frappe_drift::self_test_cases())
         .chain(secrets_guard::self_test_cases())

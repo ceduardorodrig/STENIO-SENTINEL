@@ -8,7 +8,7 @@
 [[exclusion]]
 id = "merge"
 rule = "GATE-MERGE"
-text = "Never merge into a default branch (no gh pr merge, no merge API, no push to main or master). Open a pull request, leave it open and report it, unless the owner declared the repository in merge_allowed or you hold the release: claim of that repository for a declared release flow."
+text = "Never merge by hand (no gh pr merge, no merge API, no push to main or master). Open a pull request and merge it only with stenio hub merge (owner decision 2026-11-28: agents merge alone when the engine verifies that the tests passed, and records who did what). If it refuses, leave the pull request open and report the reason. A declared release flow holding the release: claim of the repository keeps its own path."
 
 [[exclusion]]
 id = "queues"

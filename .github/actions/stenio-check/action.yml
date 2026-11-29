@@ -3,21 +3,23 @@ description: "Runs the StenioSentinel governance engine against this repository 
 
 # POR QUE EXISTE (29/09/2026)
 # ---------------------------
-# Os repositórios consumidores clonavam o código do motor e rodavam
-# `cargo build --release` a cada CI. Isso tinha três problemas:
-#   1. Quebrava sempre que o caminho do motor mudava (o CI do CV apontava para
-#      `sumaenima-hub/scripts/steniocheck-rs`, purgado em 70d7132, e falhava com
+# WHY IT EXISTS (2026-09-29)
+# ---------------------------
+# Consumer repositories cloned the engine source and ran
+# `cargo build --release` on every CI run. That had three problems:
+#   1. It broke whenever the engine path moved (the CV CI pointed at
+#      `sumaenima-hub/scripts/steniocheck-rs`, purged in 70d7132, and failed with
 #      "manifest path does not exist").
-#   2. Gastava ~1 min de build por repo por execução.
-#   3. Cada repo podia ficar preso numa versão diferente do motor.
+#   2. About 1 min of build per repository per run.
+#   3. Each repository could stay stuck on a different engine version.
 #
-# Agora o binário é publicado como release pelo próprio repositório do motor
-# (`.github/workflows/release.yml`) e esta action apenas o baixa e executa.
-# Uma única fonte de verdade: atualizar o motor é publicar uma tag nova.
+# The engine repository now publishes the binary as a release
+# (`.github/workflows/release.yml`) and this action only downloads and runs it.
+# One source of truth: updating the engine is publishing a new tag.
 #
-# ⚠️ O repositório do motor é PÚBLICO, então o download não exige token.
+# ⚠️ The engine repository is PUBLIC, so the download needs no token.
 #
-# USO (mínimo):
+# USAGE (minimum):
 #   - uses: ceduardorodrig/STENIO-SENTINEL/.github/actions/stenio-check@v2
 #     with:
 #       scope: cv
@@ -62,13 +64,13 @@ outputs:
 runs:
   using: "composite"
   steps:
-    # A tag da action e a tag da RELEASE são coisas diferentes:
-    #   - a action é consumida como `@v1` (trilha major, estável);
-    #   - a release do binário é tagueada por versão (`v3.2.0`).
-    # Deduzir a versão do binário a partir do ref da action dava 404, porque
-    # `releases/download/v1/stenio` não existe. O padrão seguro é usar sempre a
-    # release mais recente publicada; consumidores que precisam fixar uma versão
-    # passam `with: version: v3.2.0`.
+    # The action tag and the RELEASE tag are different things:
+    #   - the action is consumed as `@v1` or `@v2` (stable major track);
+    #   - the binary release is tagged by version (`v3.2.0`).
+    # Deriving the binary version from the action ref gave 404, because
+    # `releases/download/v1/stenio` does not exist. The default is the release of
+    # the commit of this action; a consumer that needs another version passes
+    # `with: version: v3.2.0`.
     - name: Resolve engine version
       id: resolve
       shell: bash
@@ -77,7 +79,7 @@ runs:
       run: |
         # A track (`@v1`: engine 4.x, `@v2`: 5.x) never floats to a later major: the default is the
         # release of this very commit, and `cargo test` keeps it equal to Cargo.toml.
-        VERSION="${INPUT_VERSION:-v5.1.0}"
+        VERSION="${INPUT_VERSION:-v5.2.0}"
         echo "version=$VERSION" >> "$GITHUB_OUTPUT"
         echo "🛡️ StenioSentinel: usando a release '$VERSION'"
 
@@ -102,13 +104,13 @@ runs:
         fi
 
         echo "⬇️  Baixando $URL"
-        # --retry: rede instável no runner não deve derrubar o gate.
+        # --retry: a flaky runner network must not fail the gate.
         curl -fsSL --retry 3 --retry-connrefused -o "$BIN" "$URL"
         chmod +x "$BIN"
 
-        # Verifica a integridade quando o checksum estiver disponível.
-        # O motor executa com privilégios do runner e é baixado pela rede:
-        # conferir o sha256 é barato e protege contra asset corrompido.
+        # Verify integrity when the checksum is available.
+        # The engine runs with the runner privileges and comes over the network:
+        # checking the sha256 is cheap and protects against a corrupted asset.
         if curl -fsSL --retry 3 -o "$RUNNER_TEMP/stenio/stenio.sha256" "$SUM_URL" 2>/dev/null; then
           (cd "$RUNNER_TEMP/stenio" && sha256sum -c stenio.sha256)
           echo "✅ Checksum verificado"
@@ -132,8 +134,8 @@ runs:
         BIN="$RUNNER_TEMP/stenio/stenio"
 
         ARGS=(--scope "$SCOPE" --path "$TARGET")
-        # O `--github-format` emite ::error/::warning que aparecem como
-        # anotações no PR — o motivo de o CV já usar essa flag.
+        # `--github-format` emits ::error/::warning, shown as
+        # pull request annotations (the reason the CV repository uses it).
         case "$GH_FORMAT" in
           true|True|1) ARGS+=(--github-format) ;;
         esac
@@ -154,7 +156,7 @@ runs:
 
         echo "$OUT"
 
-        # Expõe o relatório cru como output (o job pode reusar em comentário de PR).
+        # Expose the raw report as an output (a job may reuse it in a PR comment).
         {
           echo "report<<STENIO_EOF"
           echo "$OUT"

@@ -1,0 +1,96 @@
+# Stenio operator guide (read this before acting)
+
+The owner speaks plain language, in Portuguese or English, and must not need to remember commands.
+You run the commands. Answer in the owner's language, short, without jargon: what happened, the
+proof, and what (if anything) needs the owner. Every command also exists as an MCP tool where named.
+
+## What the owner says and what you do
+
+| The owner asks, in any language (match the meaning, not the words) | You do |
+|---|---|
+| continue, keep draining the queue | Follow "Cycle" below: join, status, questions, take over expired work, claim the next ready row, work, prove, hand back. |
+| what is happening, status, how is it going | Read only: `stenio hub status`, `stenio hub merges`, `stenio gate report --since 24h`. Summarise. Claim nothing. |
+| who is doing what | `stenio hub status` (claims: worker, row, expiry). For one run: `stenio hub run show --run <id>`, `stenio hub export --run <id>`. (`hub_status`) |
+| pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. |
+| resume, you can go on | Same as continue: the takeover returns the last checkpoint (written, or the automatic one). |
+| what needs me, is anything waiting for me | `stenio hub questions`, plus open pull requests the engine refused to merge and rows handed back `needs-owner`. Say each as one plain question with the recommended answer. |
+| why was that blocked, explain this block | `stenio gate report --since 2h`; the refusal text names the rule; `stenio explain <RULE>`. Say what was blocked, why, and the allowed way. Never retry another way. |
+| answer, decide, approve | An answer is recorded by the owner only (see "Only the owner"). Show the question and the exact line for the owner. A chat message grants no permission to a gate. |
+| merge it | The merge path below. |
+| publish, release, deploy, put it in production | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
+| undo, revert | Find it: `stenio hub merges` (each entry says how to undo). A merge: new branch, `git revert -m 1 <merge sha>`, pull request, merge path. Unmerged work: close the pull request or leave the branch. A deploy or engine release: the rollback line of its area document, often an owner step. Never rewrite history, never force push. |
+| what was done and by whom | `stenio hub merges`, `stenio hub export --run <id>`, `stenio backlog verify`. (`hub_merges`) |
+| how do I use this | Summarise this table in the owner's language. |
+
+## Join (once per session, keep the worker id)
+
+| Harness | Command (or MCP `hub_join`) |
+|---|---|
+| Claude Code | `stenio hub join --harness claude-code --session "$CLAUDE_CODE_SESSION_ID"` |
+| Hermes | `stenio hub join --harness hermes --account opencode-go --session "$HERMES_SESSION_ID"` (the account of the model provider in use) |
+| OpenCode | `stenio hub join --harness opencode --session "$OPENCODE_SESSION_ID"` |
+| Antigravity | `stenio hub join --harness antigravity --session "$ANTIGRAVITY_CONVERSATION_ID"` (quota unknown: one working worker) |
+
+Queues: `governance/backlog.md` (GB), `mnemocine/backlog.md` (HB), `clients/miracena/backlog.md`
+(MB), `docs/backlog.md` of the `sumaenima-hub` checkout (SB); search with
+`stenio hub backlog --query <text>`. An open run, and the file it names, set the order; else take
+the highest priority ready row. Claim `fleet:slot` before starting a sub-agent.
+
+## Merging (owner decision, 2026-11-28)
+
+The owner's words, translated from Portuguese (the original is in the vault runbook): "Yes, they may
+merge on their own if the tests pass. As long as everything is documented and we know exactly what
+was done and by whom, it is safe to be 100% automatic!"
+
+One path only:
+
+    stenio hub claim --worker <id> repo:<owner/name>
+    stenio hub merge --worker <id> --repo <owner/name> --pr <n> [--row <ID>]
+    stenio hub release --worker <id> --fence <n>
+
+(MCP: `hub_claim`, `hub_merge`.) The engine merges only when it has itself read that the pull request
+is open, not a draft, not from a fork, mergeable and clean; that every check, status and workflow run
+on the exact head commit succeeded (none, pending, skipped or unreadable is a refusal); that every
+required check is there; and that the head did not move. It records worker, harness, model, session,
+host, repository, pull request, title, head, merge commit, file count, checks, time and how to undo;
+`stenio hub merges` reads it back.
+
+It refuses (leave the pull request open, report the reason):
+
+- changes to CI, workflows, hooks, the gate, this merge path, check configuration, code ownership,
+  or a file the base branch workflows run;
+- a pull request named by a waiting owner question (or its `--row` has one);
+- a merge that publishes or deploys, or where that cannot be ruled out (publishing workflow on the
+  branch, deployment records, published pages, webhooks), unless you hold `release:<name>` or
+  `deploy:<name>` for that repository inside its declared flow. Merging is not deploying.
+
+`gh pr merge`, the merge API and pushes to `main`/`master` stay denied (GATE-MERGE). Do not ask the
+owner to edit `merge_allowed`. Limits: the engine cannot see a tool outside GitHub that pulls a
+branch, and green tests prove only what they test: read the change before you merge it.
+
+## Stopping other agents
+
+- OpenCode, Antigravity, Claude Code: Esc or Ctrl+C in that session. Claims expire in 20 minutes.
+- Hermes: closing the chat does not stop the turn; `hermes gateway restart` stops it.
+- Nothing else keeps running unless somebody scheduled it.
+
+## Only the owner
+
+Tell the owner in plain words what is needed, why, and the one line to paste. Never do these:
+
+| Need | Line for the owner (own terminal, never inside an agent session) |
+|---|---|
+| Record an answer to a question | `ssh -t <hub host> stenio-hub-owner answer --id <n> --text "<answer>"` (local ledger: `stenio hub answer --id <n> --text "<answer>"`) |
+| New attempts for a row | `ssh -t <hub host> stenio-hub-owner reset-attempts --row <ID> --reason "<why>"` |
+| Lift a quota gate | `stenio hub quota override --account <a> --for 4h --reason "<why>"` |
+| Lift one gate rule for a while | `stenio gate override --rule GATE-... --for 1h --reason "<why>"` |
+| Accept a queue file changed outside the engine | `stenio backlog adopt` |
+| Consent to a harness hook, permission modes, gate and permission files, secrets, passwords, 2FA, money, legal text, reboots, deleting data | Their own screens; ask, do not prepare a workaround. |
+
+## Rules that always hold
+
+Checkpoint at every stop; hand back every row with proof; a receipt proves a row before it is
+closed; a refusal is final; never work around a denial; never answer a consent prompt; report what
+you did not verify.
+
+## Worker reference

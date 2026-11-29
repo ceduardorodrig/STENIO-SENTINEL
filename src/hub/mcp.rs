@@ -116,6 +116,28 @@ pub fn tool_definitions() -> Vec<Value> {
                 "options": list("Possible answers"), "recommendation": text("Recommended answer")}),
         ),
         tool(
+            "hub_merge",
+            "Merge a pull request when the engine verifies it: open, mergeable, every check successful on the exact head, you hold repo:<owner/name>. Records who, what and how to undo. The only merge path for agents; never merge another way.",
+            false,
+            &["repo", "pr"],
+            json!({"worker": worker(), "repo": text("owner/name"),
+                "pr": number("Pull request number"), "row": text("Backlog row of the work")}),
+        ),
+        tool(
+            "hub_merges",
+            "What was merged and by whom, in plain language.",
+            true,
+            &[],
+            json!({"repo": text("Only this owner/name")}),
+        ),
+        tool(
+            "hub_guide",
+            "Read this first when the owner asks, in any language, to continue, report, pause, stop, resume, publish, merge, undo, decide or explain a block: the operator guide.",
+            true,
+            &[],
+            json!({}),
+        ),
+        tool(
             "stenio_quota",
             "Account limits as read from real sources; anything not read is 'unknown', never 0.",
             false,
@@ -199,6 +221,32 @@ pub fn call_local(name: &str, args: &Map<String, Value>, db: &Path) -> HubResult
 }
 
 fn call(name: &str, args: &Arguments<'_>, root: &Path, db: Option<&Path>) -> HubResult<Value> {
+    if name == "hub_guide" {
+        return Ok(json!({"ok": true, "guide": super::cli::guide()}));
+    }
+    if matches!(name, "hub_merge" | "hub_merges") {
+        if db.is_some() {
+            return Err(HubError::Usage(
+                "a merge runs on the machine of the worker, not on the server".to_string(),
+            ));
+        }
+        let mut ledger = super::merge::Ledger::declared()?;
+        if name == "hub_merges" {
+            return ledger.history(args.text("repo")?.as_deref());
+        }
+        let pr = args
+            .number("pr")?
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| HubError::Usage("missing argument 'pr'".to_string()))?;
+        return super::merge::run(
+            &mut ledger,
+            &super::merge::Gh,
+            &args.worker()?,
+            &args.required("repo")?,
+            pr,
+            args.text("row")?.as_deref(),
+        );
+    }
     let server = match db {
         Some(_) => None,
         None => remote::declared()?,

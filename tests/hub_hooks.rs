@@ -56,6 +56,9 @@ impl Fixture {
             .env("HOME", &self.0)
             .env_remove("STENIO_HUB_WORKER")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("OPENCODE_SESSION_ID")
+            .env_remove("HERMES_SESSION_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -462,5 +465,132 @@ fn a_spent_row_waits_for_the_owner() -> Fallible {
     )?;
     assert_eq!(reset.code, 1);
     assert!(reset.err.contains("owner_only"), "{}", reset.err);
+    Ok(())
+}
+
+/// GB-480, the Antigravity timeout: a session claims a row and its tree, edits, beats only
+/// through the hook and dies without writing anything.
+#[test]
+fn an_expired_lease_hands_the_successor_what_the_hook_saw() -> Fallible {
+    let f = Fixture::new("auto")?;
+    let clone = f.0.join("clone");
+    fs::create_dir_all(&clone)?;
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(args)
+            .status()
+    };
+    assert!(git(&["init", "-q", "-b", "wave/x"])?.success());
+    let tree = format!("tree:{}", clone.display());
+    let dead = f.join("agy-dead")?;
+    assert_eq!(
+        f.run(
+            &[
+                "hub",
+                "claim",
+                "--worker",
+                &dead,
+                "row:GB-001",
+                &tree,
+                "--ttl",
+                "3s"
+            ],
+            ""
+        )?
+        .code,
+        0
+    );
+    fs::write(clone.join("unfinished.rs"), "x")?;
+    let payload = json!({"conversationId": "agy-dead",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}});
+    f.run(&["hub", "beat", "--from-hook"], &payload.to_string())?;
+    std::thread::sleep(Duration::from_millis(3200));
+    let next = f.join("s-next")?;
+    let taken = f.run(
+        &[
+            "hub",
+            "claim",
+            "--worker",
+            &next,
+            "row:GB-001",
+            "--ttl",
+            "3s",
+            "--json",
+        ],
+        "",
+    )?;
+    let said: Value = serde_json::from_str(taken.out.trim())?;
+    let seen = &said["takeover"][0]["checkpoint"];
+    assert_eq!(seen["automatic"], true, "{}", taken.out);
+    assert_eq!(seen["clone"], clone.display().to_string(), "{}", taken.out);
+    assert_eq!(seen["branch"], "wave/x");
+    assert_eq!(seen["dirty"][0], "?? unfinished.rs");
+    assert_eq!(seen["last_tool"], "run_command");
+    assert_eq!(seen["last_event"]["type"], "claim");
+    assert!(!taken.out.contains("cargo test"), "arguments are not kept");
+    assert_eq!(f.run(&["hub", "audit"], "")?.code, 0);
+    Ok(())
+}
+
+#[test]
+fn a_written_checkpoint_stays_ahead_of_the_automatic_one() -> Fallible {
+    let f = Fixture::new("written")?;
+    let clone = f.0.join("clone");
+    fs::create_dir_all(&clone)?;
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    let tree = format!("tree:{}", clone.display());
+    let first = f.join("s-first")?;
+    let claimed = f.run(
+        &[
+            "hub", "claim", "--worker", &first, &tree, "--ttl", "3s", "--json",
+        ],
+        "",
+    )?;
+    let fence = serde_json::from_str::<Value>(claimed.out.trim())?["fence"].to_string();
+    let written = f.run(
+        &[
+            "hub",
+            "event",
+            "--worker",
+            &first,
+            "--type",
+            "checkpoint",
+            "--fence",
+            &fence,
+            "--next-step",
+            "run the tests",
+        ],
+        "",
+    )?;
+    assert_eq!(written.code, 0, "{}", written.err);
+    f.run(
+        &["hub", "beat", "--from-hook"],
+        &json!({"session_id": "s-first"}).to_string(),
+    )?;
+    std::thread::sleep(Duration::from_millis(3200));
+    let next = f.join("s-next")?;
+    let taken = f.run(
+        &[
+            "hub", "claim", "--worker", &next, &tree, "--ttl", "3s", "--json",
+        ],
+        "",
+    )?;
+    let said: Value = serde_json::from_str(taken.out.trim())?;
+    let told = &said["takeover"][0];
+    assert_eq!(
+        told["checkpoint"]["next_step"], "run the tests",
+        "{}",
+        taken.out
+    );
+    assert_eq!(told["automatic_checkpoint"]["automatic"], true);
     Ok(())
 }

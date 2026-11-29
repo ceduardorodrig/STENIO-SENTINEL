@@ -20,12 +20,14 @@ pub mod hooks;
 pub mod hygiene;
 pub mod ledger;
 pub mod mcp;
+pub mod merge;
 pub mod quota;
 pub mod receipt;
 pub mod remote;
 pub mod resource;
 mod selftest;
 pub mod server;
+pub mod skill;
 pub mod store;
 pub mod view;
 

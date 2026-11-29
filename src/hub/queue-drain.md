@@ -51,7 +51,8 @@ unavailable.
    `--proof` (done) or `--remaining` (partial, blocked, failed); add `--defect` for new findings.
    A fence without a row (queue, release, deploy) is handed back the same way, without
    `--row`; a queue write claim is `done` only after the engine wrote that queue.
-   Code work ends at an open pull request: do not merge it (GATE-MERGE). A row you cannot prove
+   Code work goes to a pull request. Merge it only with `stenio hub merge` (operator guide,
+   "Merging"); raw merges are denied (GATE-MERGE). A row you cannot prove
    with a receipt stays open (`partial` or `needs-owner`); `backlog close` refuses `resolved`
    without one and refuses an archive changed outside the engine (`stenio backlog verify`).
 8. `lease_lost` or `stale_fence`: stop writing; someone else may own the row now.
@@ -108,7 +109,8 @@ every directory. Backup and `hub backup --check` run on the server.
 
 ## Limits of this release
 
-GATE-MERGE, GATE-QUEUE and GATE-EXCLUDED read command text, only in a harness that calls the
+`hub merge` runs as the agent with its `gh` login: whoever fakes `gh` or selects another ledger
+escapes it, so branch protection stays the real barrier. GATE-MERGE, GATE-QUEUE and GATE-EXCLUDED read command text, only in a harness that calls the
 gate. They do not see an alias, a program that computes the command or the path, an MCP server
 call the harness does not pass to the gate, or a merge in the web interface; branch protection
 on the forge is the real barrier. A release claim is taken by the worker itself, and a receipt

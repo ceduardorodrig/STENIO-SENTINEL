@@ -207,6 +207,14 @@ fn renew(who: Option<&str>, fence: Option<i64>) -> HubResult<()> {
         if let Err(e) = ledger::beat(&mut store, &cfg, &request) {
             eprintln!("stenio hub beat ({worker}): {e}");
         }
+        if snapshot_due(&cfg, &payload, &worker) {
+            let trees = store.read(|c| ledger::held_trees(c, &worker))?;
+            if let Some(seen) = seen_in(&payload, &trees)
+                && let Err(e) = ledger::auto_checkpoint(&mut store, &worker, &seen)
+            {
+                eprintln!("stenio hub beat ({worker}): {e}");
+            }
+        }
     }
     Ok(())
 }
@@ -281,7 +289,8 @@ fn renew_served(
     let agent = agent_of(cfg, payload);
     let said = join_report(payload);
     // A join is reported once, so it is never throttled; each sub-agent has its own interval.
-    if said.is_none() && !beat_due(cfg, &format!("{key}{agent}")) {
+    let edits = !edited_files(payload).is_empty();
+    if !beat_due(cfg, &format!("{key}{agent}")) && said.is_none() && !edits {
         return Ok(());
     }
     let workers = match &named {
@@ -293,8 +302,79 @@ fn renew_served(
         if let Err(e) = server.call("hub_beat", request) {
             eprintln!("stenio hub beat ({worker}): {e}");
         }
+        if snapshot_due(cfg, payload, &worker)
+            && let Err(e) = snapshot_served(&server, payload, &worker)
+        {
+            eprintln!("stenio hub beat ({worker}): {e}");
+        }
     }
     Ok(())
+}
+
+/// An edit is seen at once; other tool calls at most once per hook interval (GB-480).
+fn snapshot_due(cfg: &Config, payload: &Value, worker: &str) -> bool {
+    let due = beat_due(cfg, &format!("snap{worker}"));
+    due || !edited_files(payload).is_empty()
+}
+
+fn snapshot_served(server: &remote::Remote, payload: &Value, worker: &str) -> HubResult<()> {
+    let reply = server.call("held_trees", json!({"worker": worker}))?;
+    let trees: Vec<String> = reply["trees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    if let Some(seen) = seen_in(payload, &trees) {
+        server.call("auto_checkpoint", json!({"worker": worker, "seen": seen}))?;
+    }
+    Ok(())
+}
+
+const DIRTY_LIMIT: usize = 100;
+
+/// Branch, HEAD and changed paths of one claimed clone; nothing for a directory git cannot read.
+fn tree_state(clone: &str) -> Option<Value> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                clone,
+            ])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let status = git(&["status", "--porcelain"])?;
+    let line = |args: &[&str]| git(args).map(|s| s.trim().to_string());
+    let dirty: Vec<&str> = status.lines().collect();
+    Some(
+        json!({"clone": clone, "branch": line(&["branch", "--show-current"]),
+        "head": line(&["rev-parse", "--verify", "--quiet", "HEAD"]),
+        "dirty": dirty.iter().take(DIRTY_LIMIT).collect::<Vec<_>>(),
+        "dirty_total": dirty.len()}),
+    )
+}
+
+/// The automatic checkpoint of the claimed trees. Only the tool name of the call is kept: its
+/// arguments can hold anything.
+fn seen_in(payload: &Value, trees: &[String]) -> Option<Value> {
+    let seen: Vec<Value> = trees.iter().filter_map(|t| tree_state(t)).collect();
+    if seen.is_empty() {
+        return None;
+    }
+    let tool = payload
+        .get("tool_name")
+        .or_else(|| payload.get("toolCall").and_then(|c| c.get("name")))
+        .and_then(Value::as_str);
+    Some(json!({"trees": seen, "last_tool": tool}))
 }
 
 /// `stenio hub beat --from-hook`: always exit 0 and nothing on stdout.
