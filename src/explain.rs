@@ -543,6 +543,17 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
         remediation: "Revert edits in the mirror path. Connect to the upstream host via SSH, edit the source configuration file, test in container runtime, and run config-backup.",
     },
     RuleExplanation {
+        id: "TEST-FIXTURE-CLEARS-SESSION-ENV",
+        name: "Test Fixture Incomplete Session Environment Scrub",
+        severity: "ERROR",
+        tag: "test",
+        summary: "A test fixture that neutralises harness session identity must clear every declared session variable from defaults.toml, not just the harness used by its author.",
+        rationale: "GB-479: tests/hub_hooks.rs removed CLAUDE_CODE_SESSION_ID but not OPENCODE_SESSION_ID or ANTIGRAVITY_CONVERSATION_ID, so running cargo test from within OpenCode or Antigravity caused hub guard tests to fail. A fixture must clear all declared harness session variables.",
+        bad_example: "cmd.env_remove(\"CLAUDE_CODE_SESSION_ID\");",
+        good_example: "cmd.env_remove(\"CLAUDE_CODE_SESSION_ID\")\n    .env_remove(\"HERMES_SESSION_ID\")\n    .env_remove(\"OPENCODE_SESSION_ID\")\n    .env_remove(\"ANTIGRAVITY_CONVERSATION_ID\");",
+        remediation: "Add .env_remove() for every session variable declared in src/hub/defaults.toml [session].env.",
+    },
+    RuleExplanation {
         id: "TEST-NO-SILENT-SKIP",
         name: "Prohibition of Silent Test Skipping or Commenting",
         severity: "ERROR",

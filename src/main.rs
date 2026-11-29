@@ -77,6 +77,7 @@ mod sweep;
 #[cfg(test)]
 mod testkit;
 mod testscope;
+mod test_session_env;
 mod tools;
 mod typegen;
 mod util;

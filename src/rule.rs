@@ -503,6 +503,18 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Do not disable tests or comment assertions to force passes. Identify and resolve root causes in code."),
     ));
 
+    // ── 16.1 Test Fixture: Complete Session Environment Scrub ───────────────
+    rules.push(Rule::new(
+        "TEST-FIXTURE-CLEARS-SESSION-ENV",
+        "test",
+        Severity::Error,
+        "Test Fixture Incomplete Session Environment Scrub",
+        "A test fixture that removes a harness session environment variable must remove every declared session variable from defaults.toml.",
+        r"(?m)^.*stenio-session-env-marker.*$",
+        &["rs"],
+        Some("When scrubbing harness session identity in test fixtures, call env_remove for every declared session variable: CLAUDE_CODE_SESSION_ID, HERMES_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID."),
+    ));
+
     // ── 17. Reliability: Prohibition of Empty Catch Blocks ─────────────────
     rules.push(Rule::new(
         "CODE-NO-EMPTY-CATCH",

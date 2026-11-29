@@ -514,6 +514,20 @@ impl Engine {
             );
         }
 
+        let test_session_env_id = crate::test_session_env::RULE_ID;
+        if !restricted
+            && (ext == "rs" || path_str.ends_with(".rs"))
+            && content.contains("env_remove")
+            && (tag_filter.is_none() || tag_filter == Some("test"))
+            && only_rule.map_or(true, |r| r.eq_ignore_ascii_case(test_session_env_id))
+        {
+            file_violations.extend(crate::test_session_env::check_file(
+                path,
+                &content,
+                &self.whitelist,
+            ));
+        }
+
         // 2. Rule Automaton Audit
         for (idx, rule) in self.rules.iter().enumerate() {
             // A credential in a dot file counts whatever its extension.

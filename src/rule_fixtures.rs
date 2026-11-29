@@ -159,6 +159,12 @@ fn cases() -> Vec<Case> {
             "{\"strict\": true}",
         ),
         case(
+            "TEST-FIXTURE-CLEARS-SESSION-ENV",
+            "tests/fixture.rs",
+            "fn run() { cmd.env_remove(\"CLAUDE_CODE_SESSION_ID\"); }",
+            "fn run() { cmd.env_remove(\"CLAUDE_CODE_SESSION_ID\").env_remove(\"HERMES_SESSION_ID\").env_remove(\"OPENCODE_SESSION_ID\").env_remove(\"ANTIGRAVITY_CONVERSATION_ID\"); }",
+        ),
+        case(
             "TEST-NO-SILENT-SKIP",
             "a.ts",
             concat!("it.", "skip('x')"),

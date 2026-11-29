@@ -81,7 +81,8 @@ impl Whitelist {
             || rule_id.starts_with("ARCH-")
             || rule_id.starts_with("RUST-")
             || rule_id.starts_with("CONF-")
-            || rule_id == "TEST-NO-SILENT-SKIP";
+            || rule_id == "TEST-NO-SILENT-SKIP"
+            || rule_id == "TEST-FIXTURE-CLEARS-SESSION-ENV";
 
         if is_inviolable {
             return false;
