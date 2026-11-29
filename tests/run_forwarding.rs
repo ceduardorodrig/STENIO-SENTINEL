@@ -12,6 +12,9 @@ fn hub_inside_a_sandbox_is_forwarded_to_the_supervisor() -> std::io::Result<()> 
         .output()?;
     assert_eq!(out.status.code(), Some(3));
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("the supervisor of this run did not answer"), "{said}");
+    assert!(
+        said.contains("the supervisor of this run did not answer"),
+        "{said}"
+    );
     Ok(())
 }
