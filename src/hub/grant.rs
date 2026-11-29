@@ -37,6 +37,8 @@ pub const ANSWER: &str = "question.answer";
 pub const RESET: &str = "row.reset_attempts";
 pub const GATE: &str = "gate.override";
 pub const RELEASE: &str = "release.without_lease";
+pub const MERGE: &str = "merge.approve";
+const MERGE_PULLS: usize = 20;
 
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS grants(
   id TEXT PRIMARY KEY, act TEXT NOT NULL, same TEXT NOT NULL, worker TEXT NOT NULL,
@@ -94,6 +96,15 @@ impl Doc {
         Ok(until)
     }
 
+    /// The pinned pull requests of a merge approval.
+    pub fn pulls(&self) -> Vec<&str> {
+        self.params
+            .get("pulls")
+            .and_then(Value::as_array)
+            .map(|l| l.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
     /// The act in plain words. Everything shown comes from the signed bytes.
     pub fn summary(&self) -> String {
         match self.act.as_str() {
@@ -124,6 +135,11 @@ impl Doc {
                 self.text("release"),
                 self.text("tag"),
                 self.text("commit")
+            ),
+            MERGE => format!(
+                "Approve for merging, until {}, exactly these heads: {}",
+                self.text("until"),
+                self.pulls().join(", ")
             ),
             other => format!("Unknown act {other}"),
         }
@@ -338,6 +354,30 @@ fn scope(
             p.insert("host".into(), json!(limited(args, "host", 80)?));
             secs = Some(lasting(args, GATE_MAX_SECS)?);
         }
+        MERGE => {
+            let listed: Vec<&str> = args
+                .get("pulls")
+                .and_then(Value::as_array)
+                .map(|l| l.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if listed.is_empty() || listed.len() > MERGE_PULLS {
+                return Err(HubError::Usage(format!(
+                    "{MERGE} needs 1 to {MERGE_PULLS} --pr owner/name#number@<head>"
+                )));
+            }
+            let mut pins = Vec::new();
+            for entry in listed {
+                let item = super::owner::pin(entry)?;
+                if item.head.is_none() {
+                    return Err(HubError::Usage(format!(
+                        "{entry}: pin the full head commit with @"
+                    )));
+                }
+                pins.push(item.to_string());
+            }
+            p.insert("pulls".into(), json!(pins));
+            secs = Some(lasting(args, super::owner::APPROVAL_MAX_SECS as i64)?);
+        }
         RELEASE => {
             for key in ["release", "tag", "commit"] {
                 p.insert(key.into(), json!(limited(args, key, 120)?));
@@ -345,7 +385,7 @@ fn scope(
         }
         other => {
             return Err(HubError::Usage(format!(
-                "unknown act '{other}': {QUOTA}, {ANSWER}, {RESET}, {GATE} or {RELEASE}"
+                "unknown act '{other}': {QUOTA}, {ANSWER}, {RESET}, {GATE}, {RELEASE} or {MERGE}"
             )));
         }
     }
@@ -585,6 +625,20 @@ fn apply(tx: &Transaction<'_>, doc: &Doc, now: i64) -> HubResult<()> {
             }
             ledger::reset_tx(tx, &row, &doc.reason, Some(&doc.id)).map(|_| ())
         }
+        MERGE => {
+            let until = doc
+                .until(super::owner::APPROVAL_MAX_SECS as i64)
+                .map_err(scope_error)?;
+            if until <= now {
+                return Err(expired("the approval would already be over"));
+            }
+            let pins = doc
+                .pulls()
+                .into_iter()
+                .map(super::owner::pin)
+                .collect::<HubResult<Vec<_>>>()?;
+            super::owner::record_approvals(tx, &pins, until, "grant", Some(&doc.id)).map(|_| ())
+        }
         other => Err(scope_error(format!("{other} is not a ledger act"))),
     }
 }
@@ -644,7 +698,7 @@ pub fn submit_at(store: &mut Store, id: &str, proof: &Proof, now: i64) -> HubRes
     let fingerprint = signer.fingerprint().map_err(HubError::Store)?;
     let proof_text = serde_json::to_string(proof)
         .map_err(|e| HubError::Store(format!("cannot store a signature: {e}")))?;
-    let now_applies = [QUOTA, ANSWER, RESET].contains(&doc.act.as_str());
+    let now_applies = [QUOTA, ANSWER, RESET, MERGE].contains(&doc.act.as_str());
     let (state, kind) = if now_applies {
         ("consumed", "grant_consumed")
     } else {

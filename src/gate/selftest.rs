@@ -491,11 +491,37 @@ fn queue_and_exclusion(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool
         decide(policy, found, &state, || Ok(vec![claim.to_string()])).verdict
     };
     out.push((
-        "gate: only a release claim naming the repository lifts a merge".to_string(),
-        decided("release:product") == "lease"
-            && decided("release:other") == "deny"
-            && decided("deploy:product") == "deny"
-            && decided("release:acme") == "deny",
+        "gate: no self-taken claim lifts a merge".to_string(),
+        decided("release:product") == "deny" && decided("deploy:product") == "deny",
+    ));
+    let reads = |c: &str| rules_of(policy, &command(c)).contains(&SECRET);
+    out.push((
+        "gate: jq may list the key names of a secret file and nothing else".to_string(),
+        !reads("jq keys ~/.hermes/auth.json")
+            && !reads("jq -r 'keys[]' ~/.hermes/auth.json")
+            && [
+                "jq . ~/.hermes/auth.json",
+                "jq 'keys, .' ~/.hermes/auth.json",
+                "jq keys[0] ~/.hermes/auth.json",
+                "jq -r keys --rawfile a ~/.hermes/auth.json x.json",
+                "jq -n --slurpfile keys ~/.hermes/auth.json '$keys'",
+                "jq -f keys ~/.hermes/auth.json",
+            ]
+            .iter()
+            .all(|c| reads(c)),
+    ));
+    out.push((
+        "gate: the owner's merge approval and dismissal are denied to agents".to_string(),
+        [
+            "stenio hub approve-merge --pr o/r#1",
+            "stenio hub dismiss --id 1 --reason x",
+            "ssh -t kavure stenio-hub-owner approve-merge --pr o/r#1",
+            "ssh kavure sudo stenio-hub-owner answer --id 1 --text yes",
+        ]
+        .iter()
+        .all(|c| rules_of(policy, &command(c)).contains(&SELF))
+            && !rules_of(policy, &command("ssh -t kavure stenio-hub-owner questions"))
+                .contains(&SELF),
     ));
     out
 }

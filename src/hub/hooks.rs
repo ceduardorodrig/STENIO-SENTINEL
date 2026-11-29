@@ -98,6 +98,11 @@ fn agent_of(cfg: &Config, payload: &Value) -> String {
         .to_string()
 }
 
+/// How recent a join has to be for the hook that reports it to re-bind its session.
+const JOIN_FRESH_MS: i64 = 120_000;
+/// Separates the command from the answer in what a hook reports about a join.
+pub(super) const JOIN_PARTS: char = '\u{1}';
+
 /// Sub-agents share their parent's session id, and only the hook payload tells them apart. So the
 /// hook that reports a join binds the new worker to the agent that ran it.
 pub(super) fn learn_join(
@@ -106,7 +111,18 @@ pub(super) fn learn_join(
     agent: &str,
     said: &str,
 ) -> HubResult<()> {
+    // A reporter that sends no command (an older client) re-binds nothing.
+    let (command, said) = said.split_once(JOIN_PARTS).unwrap_or(("", said));
     store.write(|tx| {
+        // A join that named another session than the harness's own would leave the guard
+        // blocking the very agent that made it. Bind it to the session of the hook, but only
+        // when this very call joined it: the command names the session the worker recorded and
+        // the answer carries the worker.
+        for (worker, named) in ledger::unseen_joins(tx, now_ms() - JOIN_FRESH_MS)? {
+            if said.contains(&worker) && named.len() >= 8 && command.contains(&named) {
+                ledger::bind_session(tx, &worker, session)?;
+            }
+        }
         for worker in ledger::session_workers(tx, session)? {
             if said.contains(&worker) {
                 ledger::bind_agent(tx, &worker, agent)?;
@@ -119,8 +135,13 @@ pub(super) fn learn_join(
 /// The answer of a tool call that ran a join, when the payload reports one.
 fn join_report(payload: &Value) -> Option<String> {
     let text = |key: &str| payload.get(key).map(Value::to_string).unwrap_or_default();
-    (text("tool_input").contains("hub join") || text("tool_name").contains("hub_join"))
-        .then(|| text("tool_response"))
+    (text("tool_input").contains("hub join") || text("tool_name").contains("hub_join")).then(|| {
+        format!(
+            "{}{JOIN_PARTS}{}",
+            text("tool_input"),
+            text("tool_response")
+        )
+    })
 }
 
 /// Whose trees `agent` may edit inside its session: its own workers and the unbound ones; a

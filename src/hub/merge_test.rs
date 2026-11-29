@@ -129,7 +129,19 @@ fn outcome(label: &str, claims: &[&str], forge: &Fake) -> Result<String, String>
             };
             ledger::claim(&mut store, &cfg, &request)?;
         }
-        if label == "asked" {
+        if label.contains("approved") {
+            let head = if label.contains("older") {
+                "0".repeat(40)
+            } else {
+                HEAD.to_string()
+            };
+            let pin = crate::hub::owner::pin(&format!("o/r#7@{head}"))?;
+            let until = crate::hub::now_ms() + 60_000;
+            store.write(|tx| {
+                crate::hub::owner::record_approvals(tx, &[pin], until, "terminal", None)
+            })?;
+        }
+        if label.contains("asked") {
             let question = crate::hub::ledger::Question {
                 worker: worker.clone(),
                 text: "Do you merge PR 7?".to_string(),
@@ -454,6 +466,29 @@ pub fn cases() -> Vec<(String, bool)> {
         "hub merge: a waiting owner question about the pull request -> owner_question".to_string(),
         outcome("asked", REPO, &waiting).as_deref() == Ok("owner_question")
             && !waiting.merged.get(),
+    ));
+    let approved = |label: &str, defect: Defect| {
+        let mut forge = good();
+        defect(&mut forge);
+        let got = outcome(label, REPO, &forge);
+        (got.unwrap_or_default(), forge.merged.get())
+    };
+    let guarded: Defect = |f| file(f, "src/gate/policy.toml");
+    out.push((
+        "hub merge: the owner's approval of this head merges a guarded, questioned pull request"
+            .to_string(),
+        approved("approved-asked", guarded).1,
+    ));
+    out.push((
+        "hub merge: an approval of an older head releases neither the guard nor the question"
+            .to_string(),
+        approved("approved-older", guarded) == ("guards_itself".to_string(), false)
+            && approved("approved-older-asked", |_| {}) == ("owner_question".to_string(), false),
+    ));
+    out.push((
+        "hub merge: an approval lifts no failed check".to_string(),
+        approved("approved-red", |f| check(f, "completed", "failure"))
+            == ("check_failed".to_string(), false),
     ));
     out.push((
         "hub merge: a tag-only publisher does not run on a merge".to_string(),

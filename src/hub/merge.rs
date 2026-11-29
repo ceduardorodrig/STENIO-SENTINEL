@@ -225,9 +225,16 @@ fn guards_itself(path: &str, workflows: &str) -> Option<&'static str> {
     ]
     .iter()
     .any(|d| under(d))
-        || ["src/hub/merge.rs", "src/hub/hooks.rs", "src/hub/guard.rs"]
-            .iter()
-            .any(|f| lower.ends_with(f))
+        || [
+            "src/hub/merge.rs",
+            "src/hub/hooks.rs",
+            "src/hub/guard.rs",
+            "src/hub/owner.rs",
+            "src/hub/grant.rs",
+            "src/hub/signers.rs",
+        ]
+        .iter()
+        .any(|f| lower.ends_with(f))
     {
         return Some("the gate, the hooks or this merge path");
     }
@@ -368,7 +375,9 @@ struct Verified {
     ships: Vec<String>,
 }
 
-fn verify(forge: &dyn Forge, repo: &str, pr: u64) -> HubResult<Verified> {
+/// `approved` is the head the owner approved: for exactly that head, files that guard the checks
+/// are accepted. Every other condition still holds.
+fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> HubResult<Verified> {
     let pull = read_pull(forge, repo, pr)?;
     let (head, base) = (pull.head.clone(), pull.base.clone());
 
@@ -411,10 +420,16 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64) -> HubResult<Verified> {
                 let Some(path) = item[key].as_str() else {
                     continue;
                 };
-                if let Some(why) = guards_itself(path, &all_text) {
+                if let Some(why) = guards_itself(path, &all_text)
+                    && approved != Some(head.as_str())
+                {
                     return Err(refuse(
                         "guards_itself",
-                        format!("{path} changes {why}: only the owner merges that"),
+                        format!(
+                            "{path} changes {why}: it needs the owner's recorded approval of head \
+                             {head} (the owner runs, in their own terminal on the ledger machine: stenio hub \
+                             approve-merge --pr {repo}#{pr}@{head})"
+                        ),
                     ));
                 }
                 files.push(path.to_string());
@@ -580,6 +595,11 @@ pub fn context(store: &mut Store, worker: &str, repo: &str) -> HubResult<Value> 
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let asked = format!(
+        "SELECT id, IFNULL(row, ''), text || ' ' || options FROM questions \
+         WHERE state IN {} ORDER BY id",
+        super::owner::HOLDING
+    );
     store.read(|c| {
         let (harness, version, model, host): (
             String,
@@ -612,10 +632,8 @@ pub fn context(store: &mut Store, worker: &str, repo: &str) -> HubResult<Value> 
             r.eq_ignore_ascii_case(&format!("release:{name}"))
                 || r.eq_ignore_ascii_case(&format!("deploy:{name}"))
         });
-        let mut stmt = c.prepare(
-            "SELECT id, IFNULL(row, ''), text || ' ' || options FROM questions \
-             WHERE state = 'waiting' ORDER BY id",
-        )?;
+        let mut stmt = c.prepare(&asked)?;
+        let approvals = super::owner::approvals(c, repo, now)?;
         let waiting = stmt
             .query_map([], |r| {
                 Ok(
@@ -626,6 +644,7 @@ pub fn context(store: &mut Store, worker: &str, repo: &str) -> HubResult<Value> 
             .collect::<Result<Vec<_>, _>>()?;
         Ok(
             json!({"ok": true, "fence": fence, "release_held": release, "waiting": waiting,
+                "approvals": approvals,
             "who": {"worker": worker, "harness": harness, "harness_version": version,
                 "model": model, "session": session, "host": host}}),
         )
@@ -776,7 +795,9 @@ fn owner_waits(held: &Value, pr: u64, row: Option<&str>) -> HubResult<()> {
             return Err(refuse(
                 "owner_question",
                 format!(
-                    "question {} for the owner is waiting about this work; only the owner's answer settles it",
+                    "question {0} about this work is open for the owner; only the owner settles it \
+                     (stenio hub answer --id {0} --text <answer>, stenio hub dismiss --id {0} \
+                     --reason <why>, or an approval of this pull request)",
                     question["id"]
                 ),
             ));
@@ -800,8 +821,24 @@ pub fn run(
         ));
     }
     let held = ledger.context(worker, repo)?;
-    owner_waits(&held, pr, row)?;
-    let seen = verify(forge, repo, pr)?;
+    let approval = held["approvals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["pr"].as_u64() == Some(pr))
+        .cloned();
+    let approved = approval.as_ref().and_then(|a| a["head"].as_str());
+    if approved.is_none() {
+        owner_waits(&held, pr, row)?;
+    }
+    let seen = verify(forge, repo, pr, approved)?;
+    // An approval of an older head settles nothing.
+    let approval = approval
+        .as_ref()
+        .filter(|a| a["head"].as_str() == Some(seen.pull.head.as_str()));
+    if approval.is_none() {
+        owner_waits(&held, pr, row)?;
+    }
     if !seen.ships.is_empty() && held["release_held"] != true {
         return Err(refuse(
             "publishes",
@@ -821,10 +858,19 @@ pub fn run(
     }
     // The claim may have expired while the forge was read.
     let held = ledger.context(worker, repo)?;
+    // The approval may have run out while the forge was read.
+    if let Some(used) = approval
+        && !held["approvals"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|a| a["seq"] == used["seq"]))
+    {
+        return Err(refuse("approval_expired", "the owner's approval ran out"));
+    }
     let mut body = json!({"repo": repo, "pr": pr, "row": row, "title": seen.pull.title,
         "url": seen.pull.url, "base": seen.pull.base, "head": seen.pull.head,
         "files": seen.pull.files, "paths": seen.files.iter().take(50).collect::<Vec<_>>(),
-        "checks": seen.checks, "published_under_claim": seen.ships, "fence": held["fence"]});
+        "checks": seen.checks, "published_under_claim": seen.ships, "fence": held["fence"],
+        "owner_approval": approval});
     ledger.record(worker, repo, "merge_attempt", &body)?;
     let answer = forge
         .merge(&format!("repos/{repo}/pulls/{pr}/merge"), &seen.pull.head)
