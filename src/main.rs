@@ -743,6 +743,8 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(sentinel::self_test_cases())
         .chain(hub::self_test_cases())
         .chain(hub::hygiene::self_test_cases())
+        .chain(hub::memory::self_test_cases())
+        .chain(hub::route::self_test_cases())
         .chain(version_text::self_test_cases())
         .chain(gate::self_test_cases())
         .chain(cv::self_test_cases())

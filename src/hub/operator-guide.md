@@ -24,6 +24,9 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | publish, release, deploy, put it in production | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
 | undo, revert | Find it: `stenio hub merges` (each entry says how to undo). A merge: new branch, `git revert -m 1 <merge sha>`, pull request, merge path. Unmerged work: close the pull request or leave the branch. A deploy or engine release: the rollback line of its area document, often an owner step. Never rewrite history, never force push. |
 | what was done and by whom | `stenio hub merges`, `stenio hub export --run <id>`, `stenio backlog verify`. (`hub_merges`) |
+| remember this, we decided, from now on, record the lesson | `stenio hub memory add --kind <instruction, decision or lesson> --source <path:line or URL> --title <t> --text <English>` (`--author owner` for the owner's words, `--scope`, `--supersedes <id>`). Once, in English, never a secret. (`hub_memory_add`) |
+| what did we decide, is there a rule about this | `stenio hub memory list --query <words>`, `--id MEM-0001`; end one with `memory expire --id`; verify files against the ledger with `memory check`. (`hub_memory`) |
+| which model or harness should do this | `stenio hub route --size <s, m, l> --risk <low, medium, high>`: cheapest adequate, the Claude account spared, unknown quota said as unknown. A recommendation only. (`hub_route`) |
 | how do I use this | Summarise this table in the owner's language. |
 
 ## Join (once per session, keep the worker id)

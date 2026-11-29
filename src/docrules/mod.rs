@@ -300,6 +300,11 @@ pub fn language_findings(target: &Path) -> Vec<Violation> {
     run(&Ctx::new(target, None), Some(english_required::RULE.id))
 }
 
+/// The lines of a Markdown text that the language rule judges Portuguese.
+pub fn portuguese_markdown(content: &str) -> Vec<(usize, String)> {
+    english_required::portuguese_lines(Path::new("entry.md"), content)
+}
+
 /// Writes a fixture tree, runs one rule over it and removes the tree.
 pub fn probe(rule: &DocRule, name: &str, files: &[(&str, &str)]) -> Option<Vec<Violation>> {
     probe_with(rule, name, files, None)
