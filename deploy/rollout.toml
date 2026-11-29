@@ -2,7 +2,7 @@
 # server first, so that a failure there leaves the clients on the previous version.
 
 [[target]]
-host = "kavure"
+host = "local"
 path = "/usr/local/lib/stenio-hub/stenio"
 sudo = true
 backup_unit = "stenio-hub-backup.service"

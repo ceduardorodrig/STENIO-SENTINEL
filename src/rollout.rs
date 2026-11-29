@@ -13,10 +13,13 @@ use crate::verify_release::{Out, safe};
 /// The declaration, relative to the engine repository.
 pub const DECLARATION: &str = "deploy/rollout.toml";
 
+/// A `host` with this value is the releasing machine itself, which needs no SSH server.
+pub const LOCAL: &str = "local";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
-    /// SSH destination.
+    /// SSH destination, or [`LOCAL`].
     pub host: String,
     /// The binary to replace: absolute, or `~/...`.
     pub path: String,
@@ -87,7 +90,15 @@ fn label(t: &Target) -> String {
     format!("{}:{}", t.host, t.path)
 }
 
+/// The script on the target, starting in its home directory on both transports.
 fn ssh(t: &Target, script: String) -> Vec<String> {
+    if t.host == LOCAL {
+        return vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("cd \"$HOME\" && {script}"),
+        ];
+    }
     ["ssh", "-o", "BatchMode=yes", &t.host, &script]
         .map(String::from)
         .to_vec()
@@ -108,6 +119,12 @@ pub fn parity_argv(t: &Target) -> Vec<String> {
 
 fn copy_argv(t: &Target, release: &Release) -> Vec<String> {
     let from = release.binary.display().to_string();
+    if t.host == LOCAL {
+        let script = "cp -- \"$1\" \"$HOME/$2\"";
+        return ["sh", "-c", script, "sh", &from, &staged(release)]
+            .map(String::from)
+            .to_vec();
+    }
     let to = format!("{}:{}", t.host, staged(release));
     ["scp", "-q", "-o", "BatchMode=yes", &from, &to]
         .map(String::from)
@@ -309,6 +326,27 @@ pub fn scripted(t: &Target, release: &Release, old: &str) -> Vec<(Vec<String>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_target_never_uses_the_network() {
+        let t = Target {
+            host: LOCAL.to_string(),
+            path: "/usr/local/lib/x/stenio".to_string(),
+            sudo: true,
+            backup_unit: None,
+            restart: None,
+            health: None,
+        };
+        let release = Release {
+            binary: Path::new("/tmp/stenio"),
+            version: "1.0.0",
+            sha256: "00",
+        };
+        for (argv, _) in scripted(&t, &release, "0.9.0") {
+            assert_eq!(argv.first().map(String::as_str), Some("sh"), "{argv:?}");
+            assert!(!argv.iter().any(|a| a == LOCAL), "{argv:?}");
+        }
+    }
 
     #[test]
     fn the_shipped_declaration_is_valid_and_puts_the_server_first()
