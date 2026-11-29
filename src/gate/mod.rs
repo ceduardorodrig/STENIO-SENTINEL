@@ -11,8 +11,8 @@ mod audit;
 mod grant;
 mod judge;
 mod parse;
-mod paths;
-mod policy;
+pub(crate) mod paths;
+pub(crate) mod policy;
 mod selftest;
 
 use clap::{Parser, Subcommand};

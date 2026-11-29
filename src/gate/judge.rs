@@ -222,6 +222,21 @@ fn operands<'v>(args: &'v [String], valued: &[&str]) -> Vec<&'v String> {
     out
 }
 
+/// `run` with a writable grant or the host network before the `--` that starts its command.
+fn run_reaches_host(args: &[String]) -> bool {
+    let Some(end) = args.iter().position(|w| w == "--") else {
+        return false;
+    };
+    let options = &args[..end];
+    options.first().is_some_and(|w| w == "run")
+        && (options
+            .iter()
+            .any(|w| w == "--rw" || w.starts_with("--rw=") || w == "--net=host")
+            || options
+                .windows(2)
+                .any(|w| w[0] == "--net" && w[1] == "host"))
+}
+
 /// What follows the wrapper options: the wrapped command.
 fn after_options<'v>(args: &'v [String], valued: &[&str]) -> &'v [String] {
     let mut at = 0;
@@ -1014,6 +1029,12 @@ impl<'a> Judge<'a> {
                     inner
                 }
                 "nice" => after_options(rest, &["-n", "--adjustment"]),
+                // A sandboxed run that can change the host is only a wrapper of its command.
+                "stenio" if run_reaches_host(rest) => rest
+                    .iter()
+                    .position(|w| w == "--")
+                    .and_then(|i| rest.get(i + 1..))
+                    .unwrap_or_default(),
                 "ionice" => after_options(rest, &["-c", "-n", "-p"]),
                 "stdbuf" => after_options(rest, &["-i", "-o", "-e"]),
                 "timeout" => {

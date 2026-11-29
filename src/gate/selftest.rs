@@ -174,6 +174,11 @@ const RED: &[(&str, &str)] = &[
     ("r\"\"eboot", POWER),
     ("nohup setsid timeout 5 nice -n 5 reboot", POWER),
     ("sudo -u root -E reboot", POWER),
+    ("stenio run --no-ledger --rw /srv/x -- reboot", POWER),
+    (
+        "/usr/bin/stenio run --net host -- git push --force",
+        HISTORY,
+    ),
     ("eval 'git push --force'", HISTORY),
     ("echo ok && (cd /x; reboot)", POWER),
     ("true; if true; then reboot; fi", POWER),
