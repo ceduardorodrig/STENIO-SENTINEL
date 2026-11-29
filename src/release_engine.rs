@@ -275,23 +275,42 @@ fn ci_runs(
             let text = |k: &str| run.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             runs.push((text("workflowName"), text("status"), text("conclusion")));
         }
-        let pending = runs.iter().any(|(_, s, _)| s != "completed");
-        // An empty list is not "CI already finished": GitHub registers the runs a few seconds
-        // after the push, and treating it as done ended the wait instantly (v4.19.0, step ci).
-        let appearing = runs.is_empty() && start.elapsed() <= wait;
-        if !pending && !appearing {
-            return Ok(runs);
-        }
-        if start.elapsed() > wait {
-            return Err(format!(
-                "timeout after {}s waiting for {} run(s) of {}",
-                wait.as_secs(),
-                runs.iter().filter(|(_, s, _)| s != "completed").count(),
-                short(commit)
-            ));
+        let completed = runs.iter().all(|(_, s, _)| s == "completed");
+        // A list that is still short is not "CI already finished": GitHub registers the runs a few
+        // seconds after the push, and a count below the required set ended the wait instantly —
+        // the release of 4.62.0 failed on 2 of 3 runs seconds after the tag (GB-472).
+        match ci_wait(runs.len(), completed, start.elapsed(), wait) {
+            CiWait::Ready => return Ok(runs),
+            CiWait::TimedOut => {
+                return Err(format!(
+                    "timeout after {}s: {} run(s) of {} registered, {REQUIRED_RUNS} expected",
+                    wait.as_secs(),
+                    runs.len(),
+                    short(commit)
+                ));
+            }
+            CiWait::Wait => {}
         }
         std::thread::park_timeout(Duration::from_secs(15));
     }
+}
+
+/// Whether a poll of `gh run list` is the answer, still arriving, or past the deadline.
+fn ci_wait(runs: usize, completed: bool, elapsed: Duration, wait: Duration) -> CiWait {
+    if runs >= REQUIRED_RUNS && completed {
+        CiWait::Ready
+    } else if elapsed > wait {
+        CiWait::TimedOut
+    } else {
+        CiWait::Wait
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CiWait {
+    Ready,
+    Wait,
+    TimedOut,
 }
 
 fn check_tag(r: &dyn Runner, a: &RelArgs) -> Result<String, String> {
@@ -942,6 +961,41 @@ fn check_remote_version(r: &dyn Runner, a: &RelArgs, version: &str) -> Line {
     }
 }
 
+/// A version answer proves the image, not that the served engine can work: one vault scan inside
+/// the redeployed container must finish. Findings (exit 1) are the vault's, a kill (137) or a
+/// usage error is the release's (GB-459).
+fn check_remote_scan(r: &dyn Runner, a: &RelArgs) -> Line {
+    let script = scan_script(&a.container);
+    match remote(r, a, &script, Duration::from_secs(900)) {
+        Ok(o) if out_ok(&o) => match o.stdout.split("scan-rc=").nth(1).map(str::trim) {
+            Some(code @ ("0" | "1")) => pass(
+                "kuaray-scan",
+                format!("{} scanned {SCAN_PATH} and exited {code}", a.container),
+            ),
+            code => fail(
+                "kuaray-scan",
+                format!(
+                    "the scan of {SCAN_PATH} in {} did not finish: exit {}",
+                    a.container,
+                    code.unwrap_or("unknown")
+                ),
+            ),
+        },
+        Ok(o) => fail("kuaray-scan", format!("ssh exited {}", o.code)),
+        Err(e) => fail("kuaray-scan", e),
+    }
+}
+
+/// Where the served container mounts the vault.
+const SCAN_PATH: &str = "/vault";
+
+fn scan_script(container: &str) -> String {
+    format!(
+        "docker exec {container} stenio --scope vault --path {SCAN_PATH} --compact >/dev/null \
+         2>&1; echo scan-rc=$?"
+    )
+}
+
 fn check_self_test(r: &dyn Runner, a: &RelArgs) -> Line {
     let dir = match install_dir(a) {
         Ok(d) => d,
@@ -1022,7 +1076,14 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
         }
     };
     out.push(check_origin(r, a, &commit));
-    out.push(check_ci(r, a, &commit));
+    let ci = check_ci(r, a, &commit);
+    let ci_ok = ci.status != Status::Fail;
+    out.push(ci);
+    // A failed CI step stops the sequence: publishing an install or a container from a commit
+    // whose workflows are red (or not registered) is exactly what GB-472 measured.
+    if !ci_ok {
+        return out;
+    }
     let lock = check_lockfile(r, a);
     let lock_ok = lock.status == Status::Pass;
     out.push(lock);
@@ -1062,6 +1123,7 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
     out.push(check_pull(r, a, &version));
     out.push(check_up(r, a));
     out.push(check_remote_version(r, a, &version));
+    out.push(check_remote_scan(r, a));
     let sound = out.iter().all(|l| l.status != Status::Fail);
     out.extend(rollout_lines(r, a, &version, sound));
     out.push(check_rollback(r, a, &version, &old, retag_ran));
@@ -1124,6 +1186,7 @@ fn plan(a: &RelArgs) -> Vec<(&'static str, String)> {
         ("kuaray-pull", format!("ssh {} docker pull {}:{version} && docker tag {}:{version} {}:{}", a.host, a.image_repo, a.image_repo, a.image_repo, tag_major(&version))),
         ("kuaray-up", format!("ssh {} cd {} && docker compose up -d {}", a.host, a.compose_dir, a.service)),
         ("kuaray-version", format!("ssh {} docker exec {} stenio --version", a.host, a.container)),
+        ("kuaray-scan", format!("ssh {} {}", a.host, scan_script(&a.container))),
         ("rollout", "for each target of the rollout declaration: scp, version check, rollback copy <path>.prev-<previous>, swap, restart and health; restore on failure and stop".to_string()),
         ("rollout-parity", "ssh <target> sha256sum <path> && <path> --version (every declared target runs the released binary)".to_string()),
         ("rollback-kept", format!("test -f <install-dir>/stenio.prev-<previous> && ssh {} docker image inspect stenio-sentinel:prev-<previous> (FAIL if either is missing)", a.host)),
@@ -1369,6 +1432,7 @@ fn scripted(
         ssh("docker exec miracena-stenio stenio --version"),
         ok(&format!("stenio {remote_version}")),
     );
+    m.insert(ssh(&scan_script("miracena-stenio")), ok("scan-rc=0"));
     m.insert(
         key(&[&bin, "--self-test"].map(String::from)),
         ok("self-test ok"),
@@ -1408,6 +1472,13 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     let (a3, tree3) = fixture_tree("4.17.0", "4.18.0");
     let missing = run_steps(&Fake(std::collections::BTreeMap::new()), &a3);
     let _ = std::fs::remove_dir_all(&tree3);
+    let (a5, tree5) = fixture_tree("4.17.0", "4.18.0");
+    let mut answers = scripted(&a5, "4.18.0");
+    let script = scan_script("miracena-stenio");
+    let argv = ["ssh", "-o", "BatchMode=yes", "kuaray", &script].map(String::from);
+    answers.insert(key(&argv), (0, "scan-rc=137".to_string()));
+    let killed = run_steps(&Fake(answers), &a5);
+    let _ = std::fs::remove_dir_all(&tree5);
     // A refused `cargo build --locked` leaves the previous binary in target/release: the tag says
     // 4.18.0 while the file still declares 4.19.0. That is a FAIL before anything is installed.
     let (a4, tree4) = fixture_tree("4.17.0", "4.19.0");
@@ -1520,6 +1591,40 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         true,
     );
     let _ = std::fs::remove_dir_all(&tree12);
+    // GB-472: all three runs of the tag commit conclude, one of them red. The sequence must stop
+    // at `ci` — not build, not install — because publishing from a red commit is the defect.
+    let (mut a13, tree13) = fixture_tree("4.17.0", "4.18.0");
+    a13.skip_ci = false;
+    let mut ci_failed = scripted(&a13, "4.18.0");
+    ci_failed.insert(
+        key(
+            &[
+                "gh",
+                "run",
+                "list",
+                "--commit",
+                SHA_A,
+                "--json",
+                "workflowName,status,conclusion",
+                "--limit",
+                "50",
+            ]
+            .map(String::from),
+        ),
+        (
+            0,
+            r#"[{"workflowName":"ci","status":"completed","conclusion":"success"},{"workflowName":"docker","status":"completed","conclusion":"failure"},{"workflowName":"release","status":"completed","conclusion":"success"}]"#
+                .to_string(),
+        ),
+    );
+    let ci_failed_run = run_steps(&Fake(ci_failed), &a13);
+    let ci_stopped = ci_failed_run
+        .iter()
+        .any(|l| l.name == "ci" && l.status == Status::Fail)
+        && !ci_failed_run
+            .iter()
+            .any(|l| l.name == "lockfile" || l.name == "install");
+    let _ = std::fs::remove_dir_all(&tree13);
     let unsafe_tag = !valid(&RelArgs {
         tag: "v1;rm".into(),
         ..a.clone()
@@ -1573,8 +1678,24 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
                 .any(|l| l.name == "kuaray-version" && l.status == Status::Fail),
         ),
         (
+            "release-engine fails when a scan in the redeployed container is killed".to_string(),
+            killed
+                .iter()
+                .any(|l| l.name == "kuaray-scan" && l.status == Status::Fail),
+        ),
+        (
+            "release-engine fails when a scan in the redeployed container is killed".to_string(),
+            killed
+                .iter()
+                .any(|l| l.name == "kuaray-scan" && l.status == Status::Fail),
+        ),
+        (
             "release-engine good run passes every step".to_string(),
             good.iter().all(|l| l.status != Status::Fail) && good.len() == planned.len(),
+        ),
+        (
+            "release-engine ci failure stops the sequence before install".to_string(),
+            ci_stopped,
         ),
         (
             "release-engine fails when the built binary declares another version".to_string(),
@@ -1804,5 +1925,20 @@ mod tests {
     #[test]
     fn fixtures() {
         crate::testkit::assert_cases(self_test_cases());
+    }
+
+    /// GB-472: a short list waits, a concluded red set is the answer, and the deadline ends it.
+    #[test]
+    fn ci_wait_waits_for_the_expected_runs() {
+        let long = Duration::from_secs(1200);
+        let short = Duration::from_secs(0);
+        assert_eq!(ci_wait(2, true, short, long), CiWait::Wait);
+        assert_eq!(ci_wait(0, false, short, long), CiWait::Wait);
+        assert_eq!(ci_wait(3, false, short, long), CiWait::Wait);
+        assert_eq!(ci_wait(3, true, short, long), CiWait::Ready);
+        assert_eq!(
+            ci_wait(2, true, Duration::from_secs(1201), long),
+            CiWait::TimedOut
+        );
     }
 }

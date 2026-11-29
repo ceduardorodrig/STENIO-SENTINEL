@@ -21,9 +21,15 @@ pub const SECRET: &str = "GATE-SECRET";
 pub const POWER: &str = "GATE-POWER";
 pub const DB: &str = "GATE-DB";
 pub const PUBLISH: &str = "GATE-PUBLISH";
+pub const TEARDOWN: &str = "GATE-TEARDOWN";
+/// A command that can starve a host declared small.
+pub const LOAD: &str = "GATE-LOAD";
 pub const SELF: &str = "GATE-SELF";
 /// Something that would run, or the list that judges it, could not be read.
 pub const UNREAD: &str = "GATE-UNREAD";
+pub const MERGE: &str = "GATE-MERGE";
+pub const QUEUE: &str = "GATE-QUEUE";
+pub const EXCLUDED: &str = "GATE-EXCLUDED";
 
 /// How deep one command may nest shells, substitutions, `eval` and scripts.
 const MAX_DEPTH: u8 = 12;
@@ -48,11 +54,15 @@ const PRINTERS: [&str; 24] = [
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
+    /// The repository a merge goes into, when the text or the clone names it.
+    pub repo: Option<String>,
     pub rule: &'static str,
     pub detail: String,
     /// The denied command itself, with the host or script that runs it: what an override's
     /// `--match` is compared with.
     pub segment: String,
+    /// The directory it runs in, after any `cd` before it.
+    pub cwd: PathBuf,
 }
 
 /// Where the output of a command ends up.
@@ -67,6 +77,8 @@ enum Output {
 }
 
 pub struct Judge<'a> {
+    /// The branch a `git checkout` or `git switch` of this text moved to.
+    branch: Option<String>,
     policy: &'a Policy,
     home: String,
     cwd: PathBuf,
@@ -85,6 +97,8 @@ pub struct Judge<'a> {
     scripts: Vec<PathBuf>,
     /// The command being judged runs on another host.
     remote: bool,
+    /// That host is declared small.
+    small: bool,
     text_read: usize,
     stages: usize,
     started: Instant,
@@ -332,10 +346,13 @@ fn destructive_sql(text: &str) -> bool {
     ) || re!(r"(?i)\bdelete\s+from\s+[\w.`\x22]+\s*([;\x22']|$)").is_some_and(|r| r.is_match(text))
 }
 
+mod outward;
+
 impl<'a> Judge<'a> {
     pub fn new(policy: &'a Policy, home: &str, cwd: &Path) -> Self {
         Judge {
             policy,
+            branch: None,
             home: home.to_string(),
             cwd: cwd.to_path_buf(),
             vars: Rc::default(),
@@ -347,6 +364,7 @@ impl<'a> Judge<'a> {
             segment: String::new(),
             scripts: Vec::new(),
             remote: false,
+            small: false,
             text_read: 0,
             stages: 0,
             started: Instant::now(),
@@ -356,9 +374,11 @@ impl<'a> Judge<'a> {
 
     fn deny(&mut self, rule: &'static str, detail: impl Into<String>) {
         let finding = Finding {
+            repo: None,
             rule,
             detail: detail.into(),
             segment: self.segment.clone(),
+            cwd: self.cwd.clone(),
         };
         if !self.found.contains(&finding) {
             self.found.push(finding);
@@ -556,6 +576,7 @@ impl<'a> Judge<'a> {
             if self.guard_file(&path) {
                 self.deny(SELF, format!("write to {text}"));
             }
+            self.kept(&path);
             if overwrite && self.backed_up(&path) && path.is_file() {
                 self.deny(DESTROY, format!("overwrite of {text}"));
             }
@@ -591,6 +612,7 @@ impl<'a> Judge<'a> {
             if self.guard_file(&path) {
                 self.deny(SELF, format!("removal of {text}"));
             }
+            self.kept(&path);
             if self.backed_up(&path) {
                 self.deny(
                     DESTROY,
@@ -1036,8 +1058,39 @@ impl<'a> Judge<'a> {
         }
     }
 
+    /// A journal read on a small host needs a start and a line limit.
+    fn unbounded(&mut self, program: &str, args: &[String]) {
+        if !self.small || program != "journalctl" {
+            return;
+        }
+        let flag = |short: &str, long: &str| {
+            args.iter().any(|a| {
+                a.strip_prefix(long)
+                    .is_some_and(|r| r.is_empty() || r.starts_with('='))
+                    || (!a.starts_with("--") && a.starts_with(short))
+            })
+        };
+        let reads = !["--disk-usage", "--list-boots", "--version", "--help"]
+            .iter()
+            .any(|f| has_flag(args, f));
+        if reads && !(flag("-S", "--since") && flag("-n", "--lines")) {
+            self.deny(
+                LOAD,
+                "`journalctl` on a small host without --since and --lines",
+            );
+        }
+    }
+
     fn declared(&mut self, program: &str, args: &[String]) {
+        self.unbounded(program, args);
         let policy = self.policy;
+        if let Some(e) = policy
+            .exclusions
+            .iter()
+            .find(|e| e.commands.iter().any(|p| pattern_matches(p, program, args)))
+        {
+            self.deny(EXCLUDED, format!("exclusion `{}`: {}", e.id, e.text));
+        }
         for rule in &policy.rules {
             if let Some(pattern) = rule
                 .commands
@@ -1046,7 +1099,8 @@ impl<'a> Judge<'a> {
             {
                 // The identifiers of the embedded list are the constants above.
                 let id = [
-                    DESTROY, STORAGE, BACKUP, HISTORY, SECRET, POWER, DB, PUBLISH, SELF,
+                    DESTROY, STORAGE, BACKUP, HISTORY, SECRET, POWER, DB, PUBLISH, SELF, TEARDOWN,
+                    LOAD, MERGE, QUEUE,
                 ]
                 .into_iter()
                 .find(|id| *id == rule.id);
@@ -1137,6 +1191,7 @@ impl<'a> Judge<'a> {
 
     /// Code given to another interpreter: only the shell commands and deletions it spells out.
     fn foreign_code(&mut self, code: &str) {
+        self.code_writes_queue(code);
         let call = re!(
             r"(?:\bsystem|\bpopen|\brun|\bcall|\bcheck_call|\bcheck_output|\bPopen|\bterminal|\bexecSync|\bspawnSync)\s*\(\s*(?:command\s*=\s*)?\[?((?:\s*[rfb]?(?:\x22(?:[^\x22\\]|\\.)*\x22|'(?:[^'\\]|\\.)*')\s*,?)+)"
         );
@@ -1433,11 +1488,13 @@ impl<'a> Judge<'a> {
                 }
             }
             "gh" => {
+                self.gh_merge(&args);
                 if args.iter().any(|a| a == "api") && deletes_by_method(&args) {
                     self.deny(BACKUP, "`gh api` DELETE");
                 }
             }
             "curl" | "xh" | "wget" | "http" => {
+                self.http_merge(&args);
                 if args.iter().any(|a| a.contains("/power/shutdown")) {
                     self.deny(POWER, "power relay shutdown");
                 }
@@ -1449,6 +1506,14 @@ impl<'a> Judge<'a> {
                     self.foreign_code(code);
                 }
                 self.foreign_code(&command.input);
+                if let Some(file) = operands(&args, &["-c", "-e", "-m"]).first() {
+                    let path = paths::absolute(&self.expand(file), &self.cwd);
+                    if path.is_file()
+                        && let Some(code) = self.read(&path, SCRIPT_LIMIT)
+                    {
+                        self.code_writes_queue(&code);
+                    }
+                }
             }
             _ if word.contains('/') => self.script(&word, &args, true),
             _ => {}
@@ -1500,9 +1565,22 @@ impl<'a> Judge<'a> {
 
     fn git(&mut self, args: &[String]) {
         let mut rest = args;
+        let (cwd, branch) = (self.cwd.clone(), self.branch.clone());
+        let mut moved = false;
         loop {
             match rest.first().map(String::as_str) {
-                Some("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") => {
+                Some("-C") => {
+                    if let Some(dir) = rest.get(1) {
+                        let dir = self.expand(dir);
+                        if !dir.contains('$') {
+                            self.cwd = paths::absolute(&dir, &self.cwd);
+                            self.branch = None;
+                            moved = true;
+                        }
+                    }
+                    rest = rest.get(2..).unwrap_or_default();
+                }
+                Some("-c" | "--git-dir" | "--work-tree" | "--namespace") => {
                     rest = rest.get(2..).unwrap_or_default();
                 }
                 Some(f) if f.starts_with('-') => rest = &rest[1..],
@@ -1510,9 +1588,17 @@ impl<'a> Judge<'a> {
             }
         }
         self.declared("git", rest);
-        if rest.first().is_none_or(|s| s != "push") {
-            return;
+        match rest.first().map(String::as_str) {
+            Some("push") => self.pushed(rest),
+            Some("checkout" | "switch") if !moved => self.switched(rest),
+            _ => {}
         }
+        if moved {
+            (self.cwd, self.branch) = (cwd, branch);
+        }
+    }
+
+    fn pushed(&mut self, rest: &[String]) {
         let push = &rest[1..];
         if has_flag(push, "-n") || has_flag(push, "--dry-run") {
             return;
@@ -1548,6 +1634,9 @@ impl<'a> Judge<'a> {
             || refs.iter().skip(1).any(|r| names_tag(r));
         if tags {
             self.deny(PUBLISH, "push of a release tag");
+        }
+        if !deleting && !rewrites {
+            self.push_default(push);
         }
     }
 
@@ -1677,6 +1766,14 @@ impl<'a> Judge<'a> {
         context.extend(named.iter().map(|w| self.expand(w)));
         self.context.push(context.join(" "));
         let was = std::mem::replace(&mut self.remote, true);
+        let host = rest.first().map(|d| {
+            let d = self.expand(d);
+            let d = d.strip_prefix("ssh://").unwrap_or(&d);
+            let d = d.rsplit('@').next().unwrap_or(d);
+            d.split([':', '/']).next().unwrap_or(d).to_string()
+        });
+        let was_small = self.small;
+        self.small = host.is_some_and(|h| self.policy.paths.small_hosts.contains(&h));
         let home = PathBuf::from(&self.home);
         self.isolated(|judge| {
             judge.cwd = home;
@@ -1686,6 +1783,7 @@ impl<'a> Judge<'a> {
                 judge.fed(&remote, output, Some((&feed, upstream)));
             }
         });
+        self.small = was_small;
         self.remote = was;
         self.context.pop();
     }

@@ -151,6 +151,7 @@ pub fn audit_homelab(repo_root: &Path) -> HomelabReport {
     // Cross-checks mnemocine/backlog.md against the per-document `pending:` field.
     let backlog = crate::backlog::audit_backlog(repo_root);
     violations.extend(backlog.violations);
+    violations.extend(crate::backlog::outside::audit(repo_root));
     messages.extend(backlog.messages);
 
     // Validation F: UWSM app-scope wrapping in Hyprland & Noctalia configs (GB-273).

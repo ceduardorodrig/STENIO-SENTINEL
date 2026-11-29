@@ -21,9 +21,22 @@ struct ClaimState {
 #[derive(Debug, Default)]
 struct Replay {
     claims: BTreeMap<(i64, String), ClaimState>,
-    /// `(row, fence)` to `(verdict, current, worker)`.
-    results: BTreeMap<(String, i64), (String, bool, String)>,
-    answers: BTreeMap<i64, Option<String>>,
+    /// `(row, fence)` to the stored columns of the result.
+    results: BTreeMap<(String, i64), ResultState>,
+    /// Question id to its text and answer.
+    questions: BTreeMap<i64, (Option<String>, Option<String>)>,
+    /// Worker to the harness session its join recorded.
+    sessions: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ResultState {
+    verdict: String,
+    current: bool,
+    worker: String,
+    run: String,
+    /// Branch, pull request, proof, remaining work and defects.
+    said: [Option<String>; 5],
 }
 
 impl Replay {
@@ -62,26 +75,45 @@ impl Replay {
                     c.checkpoint = Some(body);
                 }
             }
-            "handback" => {
-                let verdict = payload["verdict"].as_str().unwrap_or("").to_string();
-                self.results
-                    .insert((row, fence), (verdict, true, event.worker.clone()));
+            "handback" if event.resource.starts_with("row:") => {
+                let said = ["branch", "pr", "proof", "remaining"]
+                    .map(|k| payload[k].as_str().map(str::to_string));
+                let [branch, pr, proof, remaining] = said;
+                let defects = payload.get("defects").map(Value::to_string);
+                self.results.insert(
+                    (row, fence),
+                    ResultState {
+                        verdict: payload["verdict"].as_str().unwrap_or("").to_string(),
+                        current: true,
+                        worker: event.worker.clone(),
+                        run: event.run.clone(),
+                        said: [branch, pr, proof, remaining, defects],
+                    },
+                );
             }
             "result_superseded" => {
                 if let Some(r) = self.results.get_mut(&(row, fence)) {
-                    r.1 = false;
+                    r.current = false;
                 }
             }
             "question" => {
                 if let Some(id) = payload["id"].as_i64() {
-                    self.answers.insert(id, None);
+                    let text = payload["text"].as_str().map(str::to_string);
+                    self.questions.insert(id, (text, None));
                 }
             }
             "answer" => {
                 if let Some(id) = payload["id"].as_i64() {
-                    self.answers
-                        .insert(id, payload["answer"].as_str().map(str::to_string));
+                    self.questions.entry(id).or_default().1 =
+                        payload["answer"].as_str().map(str::to_string);
                 }
+            }
+            // Joins recorded before the session was part of the event say nothing about it.
+            "join" if payload.get("session").is_some() => {
+                self.sessions.insert(
+                    event.worker.clone(),
+                    payload["session"].as_str().map(str::to_string),
+                );
             }
             _ => {}
         }
@@ -156,25 +188,29 @@ fn compare_claims(conn: &Connection, replay: &Replay) -> HubResult<Vec<String>> 
 fn compare_results(conn: &Connection, replay: &Replay) -> HubResult<Vec<String>> {
     let mut problems = Vec::new();
     let mut stmt = conn.prepare(
-        "SELECT row, fence, verdict, current, worker, IFNULL(run, '') FROM results ORDER BY id",
+        "SELECT row, fence, verdict, current, worker, IFNULL(run, ''), branch, pr, proof, \
+         remaining, defects FROM results ORDER BY id",
     )?;
     let stored = stmt
         .query_map([], |r| {
             Ok((
                 (r.get::<_, String>(0)?, r.get::<_, i64>(1)?),
-                (
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
-                    r.get::<_, String>(4)?,
-                ),
-                r.get::<_, String>(5)?,
+                ResultState {
+                    verdict: r.get(2)?,
+                    current: r.get(3)?,
+                    worker: r.get(4)?,
+                    run: r.get(5)?,
+                    said: [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+                },
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut current: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (key, value, run) in &stored {
-        if value.1 {
-            *current.entry((key.0.clone(), run.clone())).or_default() += 1;
+    for (key, value) in &stored {
+        if value.current {
+            *current
+                .entry((key.0.clone(), value.run.clone()))
+                .or_default() += 1;
         }
         if replay.results.get(key) != Some(value) {
             problems.push(format!(
@@ -193,11 +229,74 @@ fn compare_results(conn: &Connection, replay: &Replay) -> HubResult<Vec<String>>
     for ((row, _), n) in current.into_iter().filter(|(_, n)| *n > 1) {
         problems.push(format!("{row} has {n} accepted results"));
     }
-    for q in view::questions(conn, false)? {
-        let id = q["id"].as_i64().unwrap_or(-1);
-        let answer = q["answer"].as_str().map(str::to_string);
-        if replay.answers.get(&id) != Some(&answer) {
+    Ok(problems)
+}
+
+fn compare_questions(conn: &Connection, replay: &Replay) -> HubResult<Vec<String>> {
+    let mut problems = Vec::new();
+    let mut stmt = conn.prepare("SELECT id, text, answer FROM questions ORDER BY id")?;
+    let stored = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ),
+            ))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    for (id, value) in &stored {
+        if replay.questions.get(id) != Some(value) {
             problems.push(format!("question {id} differs from its events"));
+        }
+    }
+    for id in replay.questions.keys() {
+        if !stored.contains_key(id) {
+            problems.push(format!(
+                "question {id} is in the events and no longer stored"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
+/// Values beside the tables that steer a decision: owner overrides and session bindings.
+fn compare_meta(conn: &Connection, events: &[Event], replay: &Replay) -> HubResult<Vec<String>> {
+    let mut problems = Vec::new();
+    let mut overrides: BTreeMap<String, Value> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.kind == "quota_override") {
+        let mut record: Value = serde_json::from_str(&e.payload).unwrap_or(Value::Null);
+        if let Some(map) = record.as_object_mut() {
+            map.remove("actor");
+            map.remove("verified");
+        }
+        overrides.insert(format!("quota_override:{}", e.resource), record);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT key, value FROM meta WHERE key LIKE 'quota_override:%' \
+         OR key LIKE 'session:%' ORDER BY key",
+    )?;
+    let stored = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    for (key, value) in &stored {
+        if let Some(worker) = key.strip_prefix("session:") {
+            if let Some(recorded) = replay.sessions.get(worker)
+                && recorded.as_ref() != Some(value)
+            {
+                problems.push(format!("the session of {worker} differs from its join"));
+            }
+        } else if overrides.get(key) != serde_json::from_str(value).ok().as_ref() {
+            problems.push(format!("{key} differs from its events"));
+        }
+    }
+    for key in overrides.keys().filter(|k| !stored.contains_key(*k)) {
+        problems.push(format!("{key} is in the events and no longer stored"));
+    }
+    for (worker, session) in &replay.sessions {
+        if session.is_some() && !stored.contains_key(&format!("session:{worker}")) {
+            problems.push(format!("the session of {worker} is no longer stored"));
         }
     }
     Ok(problems)
@@ -221,6 +320,8 @@ pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubRe
         }
         problems.extend(compare_claims(conn, &replay)?);
         problems.extend(compare_results(conn, &replay)?);
+        problems.extend(compare_questions(conn, &replay)?);
+        problems.extend(compare_meta(conn, &events, &replay)?);
         let mut rows = Vec::new();
         if let Some(run) = run {
             for row in ledger::run_rows(conn, run)? {

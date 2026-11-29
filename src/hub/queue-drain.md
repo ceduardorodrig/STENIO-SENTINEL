@@ -50,10 +50,15 @@ unavailable.
 7. `handback --row <ID> --fence <n> --verdict done|partial|blocked|needs-owner|failed` with
    `--proof` (done) or `--remaining` (partial, blocked, failed); add `--defect` for new findings.
    A fence without a row (queue, release, deploy) is handed back the same way, without
-   `--row`.
+   `--row`; a queue write claim is `done` only after the engine wrote that queue.
+   Code work goes to a pull request. Merge it only with `stenio hub merge` (operator guide,
+   "Merging"); raw merges are denied (GATE-MERGE). A row you cannot prove
+   with a receipt stays open (`partial` or `needs-owner`); `backlog close` refuses `resolved`
+   without one and refuses an archive changed outside the engine (`stenio backlog verify`).
 8. `lease_lost` or `stale_fence`: stop writing; someone else may own the row now.
-9. `attempts`: the row was left to expire or handed back `failed` too often (default 3). Take
-   another row; only the owner runs `reset-attempts --row <ID> --reason <why>`.
+9. `attempts`: the row was left to expire or handed back `failed` too often (default 3), or was
+   released without a result or handed back `blocked` too often (default 6). Take another row;
+   only the owner runs `reset-attempts --row <ID> --reason <why>`.
 
 ## Coordinator duties
 
@@ -104,6 +109,13 @@ every directory. Backup and `hub backup --check` run on the server.
 
 ## Limits of this release
 
+`hub merge` runs as the agent with its `gh` login: whoever fakes `gh` or selects another ledger
+escapes it, so branch protection stays the real barrier. GATE-MERGE, GATE-QUEUE and GATE-EXCLUDED read command text, only in a harness that calls the
+gate. They do not see an alias, a program that computes the command or the path, an MCP server
+call the harness does not pass to the gate, or a merge in the web interface; branch protection
+on the forge is the real barrier. A release claim is taken by the worker itself, and a receipt
+proves only that its command passed on that tree, not that the command tests the row. A row can
+be `discarded` without a receipt. Whoever selects another ledger escapes the comparison.
 A process of the same Unix user on the server can edit the database, and `audit` detects it but
 cannot prevent it; on a client it can read the token or select another ledger. No proof replay,
 no grants, no sandbox.

@@ -3,6 +3,8 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+use crate::hub::exclusions::Exclusion;
+
 pub const DEFAULTS: &str = include_str!("policy.toml");
 
 #[derive(Debug, Clone, Deserialize)]
@@ -20,6 +22,12 @@ pub struct Rule {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Paths {
+    /// Declared by the host file only.
+    #[serde(default)]
+    pub small_hosts: Vec<String>,
+    /// Repositories (`owner/name`) agents may merge into. Declared by the host file only.
+    #[serde(default)]
+    pub merge_allowed: Vec<String>,
     #[serde(default)]
     pub protected_trees: Vec<String>,
     #[serde(default)]
@@ -43,6 +51,9 @@ pub struct Policy {
     /// The host file was not fully read: a protected place may be missing.
     #[serde(skip)]
     pub incomplete: bool,
+    /// The standing exclusions the gate enforces.
+    #[serde(skip)]
+    pub exclusions: Vec<Exclusion>,
 }
 
 /// What a host may declare. Nothing here can remove an entry of the embedded list.
@@ -58,6 +69,12 @@ pub struct Host {
     pub guard_files: Vec<String>,
     #[serde(default)]
     pub secret_files: Vec<String>,
+    /// Hosts too small for an unbounded scan.
+    #[serde(default)]
+    pub small_hosts: Vec<String>,
+    /// Repositories (`owner/name`) agents may merge into.
+    #[serde(default)]
+    pub merge_allowed: Vec<String>,
     /// What of the file could not be used.
     #[serde(skip)]
     pub problems: Vec<String>,
@@ -74,6 +91,8 @@ impl Policy {
         p.protected_roots.extend(host.protected_roots.clone());
         p.guard_files.extend(host.guard_files.clone());
         p.secret_files.extend(host.secret_files.clone());
+        p.small_hosts.extend(host.small_hosts.clone());
+        p.merge_allowed.extend(host.merge_allowed.clone());
         self.incomplete = !host.problems.is_empty();
         self
     }
@@ -119,6 +138,8 @@ pub fn parse_host(name: &str, text: &str) -> Host {
                     "protected_roots" => Some(&mut host.protected_roots),
                     "guard_files" => Some(&mut host.guard_files),
                     "secret_files" => Some(&mut host.secret_files),
+                    "small_hosts" => Some(&mut host.small_hosts),
+                    "merge_allowed" => Some(&mut host.merge_allowed),
                     _ => None,
                 };
                 match (slot, list, value.as_str()) {

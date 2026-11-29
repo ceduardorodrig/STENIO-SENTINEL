@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use super::store::Store;
+use super::store::{self, Store};
 use super::{HubError, HubResult, audit, config, view};
 
 const STAMP: &str = "%Y%m%dT%H%M%S%3fZ";
@@ -149,11 +149,40 @@ pub fn check(dir: &Path, max_age_secs: u64) -> HubResult<Value> {
             max_age_secs / 3600
         )));
     }
-    restore_test(&file)?;
+    let (_, events) = restore_test(&file)?;
+    same_history(&config::db_path()?, &file, &events)?;
     Ok(
         json!({"ok": true, "file": file.display().to_string(), "age_secs": age,
         "restore_test": "audit ok"}),
     )
+}
+
+/// A snapshot backs up this ledger only when its last event is the live event of that number.
+fn same_history(db: &Path, file: &Path, exported: &str) -> HubResult<()> {
+    if !db.exists() {
+        return Err(HubError::Store(format!("no ledger at {}", db.display())));
+    }
+    let last: Value = exported
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str(l).ok())
+        .unwrap_or(Value::Null);
+    let live = Store::open(db)?.read(store::events)?;
+    let found = last["seq"]
+        .as_i64()
+        .and_then(|seq| live.iter().find(|e| e.seq == seq));
+    if found.is_some_and(|e| last["hash"] == json!(e.hash)) {
+        return Ok(());
+    }
+    Err(HubError::refused(
+        "backup_foreign",
+        format!(
+            "{} does not hold the history of the ledger at {}",
+            file.display(),
+            db.display()
+        ),
+        "stenio hub backup --out <dir> on the machine that holds the ledger",
+    ))
 }
 
 /// Why the last backup of the ledger at `db` does not count, if it does not.

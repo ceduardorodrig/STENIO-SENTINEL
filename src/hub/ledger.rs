@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-use super::config::Config;
+use super::config::{Attempts, Config};
 use super::resource::{self, Resource};
 use super::store::{NewEvent, Store, append, next_counter};
 use super::{HubError, HubResult, iso, now_ms, quota};
@@ -302,6 +302,9 @@ pub fn join(store: &mut Store, cfg: &Config, request: &Join) -> HubResult<Value>
         let mut out = json!({"ok": true, "worker": id, "account": account, "open_runs": runs,
             "lease_secs": cfg.lease.default_ttl_secs, "bound": session.is_some(),
             "next": "stenio hub status, then claim; beat before the lease expires"});
+        let standing = super::exclusions::load();
+        out["exclusions"] = json!(standing.lines());
+        out["exclusions_source"] = json!(standing.problem.unwrap_or(standing.source));
         if session.is_none() {
             out["warning"] = json!(unbound_warning(cfg, &harness, &id));
         }
@@ -758,7 +761,8 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         let who = worker(tx, &request.worker)?;
         let run = resolve_run(tx, &who, request.run.as_deref(), &wanted)?;
         if wanted.iter().any(Resource::starts_work) {
-            quota::gate(tx, &cfg.quota, &who)?;
+            let declared = cfg.accounts.get(&who.harness).map(String::as_str);
+            quota::gate(tx, &cfg.quota, &who, declared)?;
         }
         // The slots of the only open run still bound the fleet, even for a claim outside it.
         let bounding = match &run {
@@ -785,7 +789,7 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
             if wanted.kind == "row" {
                 refuse_final_row(tx, wanted.value(), run.as_deref())?;
                 if !skip_budget {
-                    refuse_spent_row(tx, wanted.value(), cfg.attempts.limit)?;
+                    refuse_spent_row(tx, wanted.value(), &cfg.attempts)?;
                 }
             }
             if wanted.kind == "tree" {
@@ -822,6 +826,16 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                     told["checkpoint"] = checkpoint;
                     told["checkpoint_by"] = json!(by.id);
                     told["checkpoint_host"] = json!(by.host);
+                }
+                // GB-480: what the heartbeat hook saw. A written checkpoint stays first.
+                if let Some((seen, by)) = last_automatic(tx, &name)? {
+                    if told["checkpoint"].is_null() {
+                        told["checkpoint"] = seen;
+                        told["checkpoint_by"] = json!(by.id);
+                        told["checkpoint_host"] = json!(by.host);
+                    } else {
+                        told["automatic_checkpoint"] = seen;
+                    }
                 }
                 takeovers.push(told);
             }
@@ -871,10 +885,111 @@ fn last_checkpoint(conn: &Connection, resource: &str) -> HubResult<Option<(Value
     Ok(None)
 }
 
+/// Event of the checkpoint the heartbeat hook records by itself (GB-480).
+const AUTOMATIC: &str = "auto_checkpoint";
+
+/// The newest automatic checkpoint of `resource` since the last claim that ended with a result.
+fn last_automatic(conn: &Connection, resource: &str) -> HubResult<Option<(Value, Worker)>> {
+    let history = claims(
+        conn,
+        "WHERE resource = ?1 AND released IS NOT NULL",
+        [resource],
+    )?;
+    let done = history
+        .iter()
+        .filter(|c| c.reason.as_deref() == Some(HANDBACK))
+        .map(|c| c.fence)
+        .max()
+        .unwrap_or_default();
+    let found: Option<(String, String)> = conn
+        .query_row(
+            "SELECT worker, payload FROM events WHERE resource = ?1 AND type = ?2 \
+             ORDER BY seq DESC LIMIT 1",
+            params![resource, AUTOMATIC],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((holder, payload)) = found else {
+        return Ok(None);
+    };
+    let body: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    if body["fence"].as_i64().is_none_or(|fence| fence <= done) {
+        return Ok(None);
+    }
+    Ok(Some((body, worker(conn, &holder)?)))
+}
+
+/// The directories of the live `tree:` claims of a worker, as paths of its own machine.
+pub fn held_trees(conn: &Connection, worker_id: &str) -> HubResult<Vec<String>> {
+    Ok(
+        claims(conn, "WHERE released IS NULL AND holder = ?1", [worker_id])?
+            .iter()
+            .filter_map(|c| c.resource.strip_prefix("tree:"))
+            .map(|path| match path.strip_prefix("/@") {
+                Some(owned) => owned
+                    .find('/')
+                    .map_or_else(String::new, |at| owned[at..].to_string()),
+                None => path.to_string(),
+            })
+            .filter(|path| !path.is_empty())
+            .collect(),
+    )
+}
+
+/// Records what the hook saw in the trees of a worker on each of its live claims. `seen` holds
+/// `trees` and `last_tool`; the same content is recorded once.
+pub fn auto_checkpoint(store: &mut Store, worker_id: &str, seen: &Value) -> HubResult<Value> {
+    let trees = seen["trees"].as_array().cloned().unwrap_or_default();
+    let Some(first) = trees.first().cloned() else {
+        return Ok(json!({"ok": true, "recorded": 0}));
+    };
+    store.write(|tx| {
+        let who = worker(tx, worker_id)?;
+        let last: Option<Value> = tx
+            .query_row(
+                "SELECT type, resource, seq FROM events WHERE worker = ?1 \
+                 AND type NOT IN ('beat', ?2) ORDER BY seq DESC LIMIT 1",
+                params![who.id, AUTOMATIC],
+                |r| {
+                    Ok(json!({"type": r.get::<_, String>(0)?,
+                        "resource": r.get::<_, String>(1)?, "seq": r.get::<_, i64>(2)?}))
+                },
+            )
+            .optional()?;
+        let mut recorded = 0;
+        for claim in claims(tx, "WHERE released IS NULL AND holder = ?1", [&who.id])? {
+            let body = json!({"automatic": true, "fence": claim.fence,
+                "clone": first["clone"], "branch": first["branch"], "head": first["head"],
+                "dirty": first["dirty"], "dirty_total": first["dirty_total"],
+                "trees": trees, "last_event": last, "last_tool": seen["last_tool"]});
+            if let Some((old, _)) = last_automatic(tx, &claim.resource)?
+                && old["fence"] == body["fence"]
+                && old["trees"] == body["trees"]
+            {
+                continue;
+            }
+            append(
+                tx,
+                NewEvent {
+                    worker: &who.id,
+                    run: claim.run.as_deref(),
+                    kind: AUTOMATIC,
+                    resource: &claim.resource,
+                    payload: body,
+                },
+            )?;
+            recorded += 1;
+        }
+        Ok(json!({"ok": true, "recorded": recorded}))
+    })
+}
+
 fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<()> {
+    // Only a run that lists the row again opens a new attempt: outside every run any current
+    // `done` stands.
     let done: Option<String> = conn
         .query_row(
-            "SELECT worker FROM results WHERE row = ?1 AND IFNULL(run, '') = ?2 \
+            "SELECT worker FROM results WHERE row = ?1 AND (?2 = '' OR IFNULL(run, '') = ?2) \
              AND current = 1 AND verdict = 'done'",
             params![row, run.unwrap_or_default()],
             |r| r.get(0),
@@ -894,43 +1009,71 @@ fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResul
 /// Attempts of a row since the owner last reset it: distinct fences whose lease expired or that
 /// were handed back as failed. Derived from the events, so it spans runs and needs no counter.
 pub fn row_attempts(conn: &Connection, row: &str) -> HubResult<u32> {
+    Ok(row_budget(conn, row)?.0)
+}
+
+/// Attempts, and churn: distinct fences handed back as blocked, or released with nothing handed
+/// back.
+fn row_budget(conn: &Connection, row: &str) -> HubResult<(u32, u32)> {
     let mut stmt = conn.prepare(
         "SELECT type, payload FROM events WHERE resource = ?1 \
-         AND type IN ('lease_expired', 'handback', 'attempts_reset') ORDER BY seq",
+         AND type IN ('lease_expired', 'handback', 'release', 'attempts_reset') ORDER BY seq",
     )?;
     let found = stmt.query_map([format!("row:{row}")], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     let mut spent = std::collections::BTreeSet::new();
+    let mut churn = std::collections::BTreeSet::new();
     for event in found {
         let (kind, payload) = event?;
         let body: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        let fence = body["fence"].as_i64().unwrap_or_default();
         match kind.as_str() {
-            "attempts_reset" => spent.clear(),
+            "attempts_reset" => {
+                spent.clear();
+                churn.clear();
+            }
+            "handback" if body["verdict"] == "blocked" => {
+                churn.insert(fence);
+            }
             "handback" if body["verdict"] != "failed" => {}
+            // A hand-back ends its claim with another reason than a plain release.
+            "release" if body["reason"] == RELEASED => {
+                churn.insert(fence);
+            }
+            "release" => {}
             _ => {
-                spent.insert(body["fence"].as_i64().unwrap_or_default());
+                spent.insert(fence);
             }
         }
     }
-    Ok(u32::try_from(spent.len()).unwrap_or(u32::MAX))
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok((count(spent.len()), count(churn.len())))
 }
 
-fn refuse_spent_row(conn: &Connection, row: &str, limit: u32) -> HubResult<()> {
-    let spent = row_attempts(conn, row)?;
-    if spent < limit {
+fn refuse_spent_row(conn: &Connection, row: &str, limits: &Attempts) -> HubResult<()> {
+    let (spent, churn) = row_budget(conn, row)?;
+    let (used, limit, what) = if spent >= limits.limit {
+        (spent, limits.limit, "attempts (expired or failed)")
+    } else if churn >= limits.churn {
+        (
+            churn,
+            limits.churn,
+            "claims given up (released without a result, or blocked)",
+        )
+    } else {
         return Ok(());
-    }
+    };
     Err(HubError::refused(
         "attempts",
-        format!("{row} used {spent} of {limit} attempts (expired or failed); it needs the owner"),
+        format!("{row} used {used} of {limit} {what}; it needs the owner"),
         format!(
             "ask the owner (stenio hub ask --row {row}); only the owner runs `stenio hub \
              reset-attempts --row {row} --reason <why>`"
         ),
     )
     .with("resource", format!("row:{row}"))
-    .with("attempts", spent))
+    .with("attempts", used))
 }
 
 /// The owner gives a row a new budget. Like a quota override: terminal or owner client only.
@@ -1306,6 +1449,33 @@ fn handback_once(store: &mut Store, request: &Handback) -> HubResult<Value> {
 
 /// The result of a claim that holds no row (a queue writer, a release, a deploy): accepted from
 /// the holder of the newest fence of every resource, then those claims end.
+/// GB-475: a queue write claim is `done` only when the engine wrote that queue for its holder
+/// after the claim was taken.
+fn unwritten(conn: &Connection, worker: &str, resource: &str) -> HubResult<()> {
+    let Some(prefix) = resource
+        .strip_prefix("backlog:")
+        .and_then(|r| r.strip_suffix(":write"))
+    else {
+        return Ok(());
+    };
+    let written: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE type = 'backlog_write' AND worker = ?1 \
+         AND instr(',' || resource || ',', ?2) > 0 AND instr(payload, '\"rows\":[]') = 0 AND seq > IFNULL((SELECT MAX(seq) FROM events \
+         WHERE type = 'claim' AND resource = ?3 AND worker = ?1), 0)",
+        params![worker, format!(",{prefix},"), resource],
+        |r| r.get(0),
+    )?;
+    if written > 0 {
+        return Ok(());
+    }
+    Err(HubError::refused(
+        "no_queue_write",
+        format!("the engine wrote nothing under {resource} for {worker}; not done"),
+        "stenio backlog close or opportunity add with --worker, or hand back partial or blocked \
+         with --remaining",
+    ))
+}
+
 fn handback_claim(store: &mut Store, request: &Handback) -> HubResult<Value> {
     sweep_now(store)?;
     store.write(|tx| {
@@ -1336,6 +1506,11 @@ fn handback_claim(store: &mut Store, request: &Handback) -> HubResult<Value> {
             let first = &group[0].resource;
             let latest = latest_claim(tx, first)?;
             return Err(stale_fence(first, latest.as_ref(), request.fence));
+        }
+        if request.verdict == "done" {
+            for claim in &open {
+                unwritten(tx, &who.id, &claim.resource)?;
+            }
         }
         let mut resources = Vec::new();
         let mut late = false;

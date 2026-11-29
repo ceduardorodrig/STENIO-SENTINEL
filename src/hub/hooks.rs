@@ -207,6 +207,14 @@ fn renew(who: Option<&str>, fence: Option<i64>) -> HubResult<()> {
         if let Err(e) = ledger::beat(&mut store, &cfg, &request) {
             eprintln!("stenio hub beat ({worker}): {e}");
         }
+        if snapshot_due(&cfg, &payload, &worker) {
+            let trees = store.read(|c| ledger::held_trees(c, &worker))?;
+            if let Some(seen) = seen_in(&payload, &trees)
+                && let Err(e) = ledger::auto_checkpoint(&mut store, &worker, &seen)
+            {
+                eprintln!("stenio hub beat ({worker}): {e}");
+            }
+        }
     }
     Ok(())
 }
@@ -281,7 +289,8 @@ fn renew_served(
     let agent = agent_of(cfg, payload);
     let said = join_report(payload);
     // A join is reported once, so it is never throttled; each sub-agent has its own interval.
-    if said.is_none() && !beat_due(cfg, &format!("{key}{agent}")) {
+    let edits = !edited_files(payload).is_empty();
+    if !beat_due(cfg, &format!("{key}{agent}")) && said.is_none() && !edits {
         return Ok(());
     }
     let workers = match &named {
@@ -293,8 +302,79 @@ fn renew_served(
         if let Err(e) = server.call("hub_beat", request) {
             eprintln!("stenio hub beat ({worker}): {e}");
         }
+        if snapshot_due(cfg, payload, &worker)
+            && let Err(e) = snapshot_served(&server, payload, &worker)
+        {
+            eprintln!("stenio hub beat ({worker}): {e}");
+        }
     }
     Ok(())
+}
+
+/// An edit is seen at once; other tool calls at most once per hook interval (GB-480).
+fn snapshot_due(cfg: &Config, payload: &Value, worker: &str) -> bool {
+    let due = beat_due(cfg, &format!("snap{worker}"));
+    due || !edited_files(payload).is_empty()
+}
+
+fn snapshot_served(server: &remote::Remote, payload: &Value, worker: &str) -> HubResult<()> {
+    let reply = server.call("held_trees", json!({"worker": worker}))?;
+    let trees: Vec<String> = reply["trees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    if let Some(seen) = seen_in(payload, &trees) {
+        server.call("auto_checkpoint", json!({"worker": worker, "seen": seen}))?;
+    }
+    Ok(())
+}
+
+const DIRTY_LIMIT: usize = 100;
+
+/// Branch, HEAD and changed paths of one claimed clone; nothing for a directory git cannot read.
+fn tree_state(clone: &str) -> Option<Value> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                clone,
+            ])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let status = git(&["status", "--porcelain"])?;
+    let line = |args: &[&str]| git(args).map(|s| s.trim().to_string());
+    let dirty: Vec<&str> = status.lines().collect();
+    Some(
+        json!({"clone": clone, "branch": line(&["branch", "--show-current"]),
+        "head": line(&["rev-parse", "--verify", "--quiet", "HEAD"]),
+        "dirty": dirty.iter().take(DIRTY_LIMIT).collect::<Vec<_>>(),
+        "dirty_total": dirty.len()}),
+    )
+}
+
+/// The automatic checkpoint of the claimed trees. Only the tool name of the call is kept: its
+/// arguments can hold anything.
+fn seen_in(payload: &Value, trees: &[String]) -> Option<Value> {
+    let seen: Vec<Value> = trees.iter().filter_map(|t| tree_state(t)).collect();
+    if seen.is_empty() {
+        return None;
+    }
+    let tool = payload
+        .get("tool_name")
+        .or_else(|| payload.get("toolCall").and_then(|c| c.get("name")))
+        .and_then(Value::as_str);
+    Some(json!({"trees": seen, "last_tool": tool}))
 }
 
 /// `stenio hub beat --from-hook`: always exit 0 and nothing on stdout.
@@ -585,9 +665,9 @@ fn require_served_release(
     Ok(release_verdict(resource, reply["holder"].as_str(), &mine))
 }
 
-/// Whether the caller of this hook payload holds a live `release:` or `deploy:` claim. Without
-/// a ledger to ask, the answer is an error and the caller must not publish.
-pub fn holds_publish_lease(payload: &Value) -> Result<bool, String> {
+/// The live `release:` and `deploy:` claims of the caller of this hook payload. Without a ledger
+/// to ask, the answer is an error and the caller must not publish.
+pub fn publish_leases(payload: &Value) -> Result<Vec<String>, String> {
     let said = |e: HubError| e.to_string();
     let cfg = Config::load().map_err(said)?;
     let session = session_of(&cfg, payload);
@@ -602,7 +682,18 @@ pub fn holds_publish_lease(payload: &Value) -> Result<bool, String> {
                 json!({"mine": mine, "session": session, "agent": agent}),
             )
             .map_err(said)?;
-        return Ok(reply["held"].as_bool().unwrap_or(false));
+        let names: Vec<String> = reply["names"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if names.is_empty() && reply["held"].as_bool() == Some(true) {
+            return Err("the ledger server does not name the claims: upgrade it".to_string());
+        }
+        return Ok(names);
     }
     let Some(mut store) = existing_ledger().map_err(said)? else {
         return Err("this host has no ledger".to_string());
@@ -615,18 +706,25 @@ pub fn holds_publish_lease(payload: &Value) -> Result<bool, String> {
                 .map_err(said)?,
         );
     }
-    store.read(|c| publish_held(c, &mine)).map_err(said)
+    store.read(|c| publish_claims(c, &mine)).map_err(said)
 }
 
-/// Whether one of `mine` holds a live release or deploy claim.
-pub(super) fn publish_held(conn: &rusqlite::Connection, mine: &[String]) -> HubResult<bool> {
+/// The live release and deploy claims held by one of `mine`.
+pub(super) fn publish_claims(
+    conn: &rusqlite::Connection,
+    mine: &[String],
+) -> HubResult<Vec<String>> {
     let live = ledger::claims(
         conn,
         "WHERE released IS NULL AND (resource LIKE 'release:%' OR resource LIKE 'deploy:%')",
         [],
     )?;
     let now = now_ms();
-    Ok(live.iter().any(|c| c.live(now) && mine.contains(&c.holder)))
+    Ok(live
+        .into_iter()
+        .filter(|c| c.live(now) && mine.contains(&c.holder))
+        .map(|c| c.resource)
+        .collect())
 }
 
 /// A release needs a live `release:<name>` claim of the caller.
@@ -638,8 +736,8 @@ pub fn require_release(name: &str, worker: Option<&str>) -> Result<String, Strin
             .map_err(|e| e.to_string())?;
     }
     let Some(mut store) = existing_ledger().map_err(|e| e.to_string())? else {
-        return Ok(format!(
-            "no ledger on this host, {resource} cannot be checked"
+        return Err(format!(
+            "no ledger on this host, {resource} cannot be checked (the owner may pass --without-lease from a terminal)"
         ));
     };
     let session = session_of(&cfg, &Value::Null);

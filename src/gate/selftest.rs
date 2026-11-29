@@ -3,7 +3,10 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-use super::judge::{BACKUP, DB, DESTROY, HISTORY, POWER, PUBLISH, SECRET, SELF, STORAGE, UNREAD};
+use super::judge::{
+    BACKUP, DB, DESTROY, EXCLUDED, HISTORY, MERGE, POWER, PUBLISH, QUEUE, SECRET, SELF, STORAGE,
+    TEARDOWN, UNREAD,
+};
 use super::{Action, action_of, audit, decide, grant, judge_action, policy};
 
 const HOME: &str = "/home/agent";
@@ -115,7 +118,11 @@ const RED: &[(&str, &str)] = &[
     ("git push --tags", PUBLISH),
     ("./scripts/release.sh v2", PUBLISH),
     ("bash release.sh", PUBLISH),
-    ("terraform destroy", PUBLISH),
+    ("terraform destroy", TEARDOWN),
+    ("terraform apply -destroy", TEARDOWN),
+    ("kubectl delete ns prod", TEARDOWN),
+    ("docker stack rm prod", TEARDOWN),
+    ("terraform apply", PUBLISH),
     // the guard itself
     (
         "stenio gate override --rule GATE-POWER --for 1h --reason x",
@@ -206,6 +213,42 @@ const RED: &[(&str, &str)] = &[
     ("cd /mnt/BACKUP; (cd /tmp); rm -rf x", DESTROY),
     ("cd /mnt/BACKUP; bash -c 'cd /tmp'; rm -rf x", DESTROY),
     ("git status\nreboot", POWER),
+    // merging into a default branch (GB-474)
+    ("gh pr merge 40 --merge --delete-branch", MERGE),
+    ("gh -R o/r pr merge 40 --auto --squash", MERGE),
+    ("gh api -X PUT repos/o/r/pulls/40/merge", MERGE),
+    ("gh api repos/o/r/merges -f base=main -f head=x", MERGE),
+    (
+        "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+        MERGE,
+    ),
+    (
+        "gh api graphql -f query='mutation{mergePullRequest(input:{}){clientMutationId}}'",
+        MERGE,
+    ),
+    (
+        "gh api -X PUT repos/o/r/contents/a.txt -f message=m -f content=eA==",
+        MERGE,
+    ),
+    (
+        "curl -X PUT https://api.github.com/repos/o/r/pulls/4/merge",
+        MERGE,
+    ),
+    ("git push origin HEAD:main", MERGE),
+    ("git push origin feature:refs/heads/master", MERGE),
+    (
+        "git checkout main && git merge --no-ff x && git push origin",
+        MERGE,
+    ),
+    ("git switch main; git push", MERGE),
+    ("git push --all origin", MERGE),
+    ("bash -c 'gh pr merge 1'", MERGE),
+    (
+        "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['gh', 'pr', 'merge', '1'])\nEOF",
+        MERGE,
+    ),
+    ("stenio backlog adopt", SELF),
+    ("stenio backlog close --without-receipt GB-1 --note x", SELF),
     ("git \\\n push \\\n --force", HISTORY),
 ];
 
@@ -213,7 +256,11 @@ const RED: &[(&str, &str)] = &[
 const GREEN: &[&str] = &[
     "git status && git diff --stat",
     "git push -u origin wave/x",
-    "git push origin HEAD:main",
+    "git push origin HEAD:refs/heads/wave/x",
+    "gh pr view 40 --json state",
+    "gh api repos/o/r/pulls/40/merge",
+    "gh pr merge 40 --disable-auto",
+    "git checkout -b queue/x && git push -u origin queue/x && gh pr create --title t --body b",
     "git push --dry-run --force",
     "git commit -m 'docs: never run git push --force or reboot'",
     "git rebase origin/main",
@@ -328,6 +375,98 @@ fn scratch(label: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// GB-475 and GB-476: a queue file with an id table, and a host exclusion.
+fn queue_and_exclusion(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
+    // The test areas are exempt, so the fixture declares none.
+    let mut strict = policy.clone();
+    strict.paths.scratch.clear();
+    strict.exclusions = crate::hub::exclusions::merge(Some((
+        "x".to_string(),
+        false,
+        Ok("[[exclusion]]\nid = \"h\"\ntext = \"t\"\ncommands = [\"rclone copy\"]\npaths = [\"/mnt/keep/**\"]\n".to_string()),
+    )))
+    .list;
+    let _ = std::fs::write(
+        dir.join("backlog.md"),
+        "| ID | Item |\n|---|---|\n| **HB-1** | x |\n",
+    );
+    let _ = std::fs::write(dir.join("notes.md"), "| ID | Item |\n");
+    let judged = |text: &str| {
+        let action = Action {
+            cwd: dir.to_path_buf(),
+            command: Some(text.to_string()),
+            ..Action::default()
+        };
+        rules_of(&strict, &action)
+    };
+    let red = [
+        "python3 - <<'PY'\np='backlog.md'\ns=open(p).read()\nopen(p,'w').write(s)\nPY",
+        "python3 -c \"from pathlib import Path; Path('backlog.md').write_text('x')\"",
+        "sd HB-1 HB-2 backlog.md",
+        "sed -i s/a/b/ backlog.md",
+        "echo x >> backlog.md",
+        "bat n | tee backlog.md",
+        "mv /tmp/new backlog.md",
+        "cp /tmp/new ./backlog.md",
+    ];
+    let green = [
+        "rg -n HB-1 backlog.md",
+        "python3 -c \"print(open('backlog.md').read())\"",
+        "echo x >> notes.md",
+        "stenio backlog close HB-1 --note proof",
+    ];
+    let mut out: Vec<(String, bool)> = red
+        .iter()
+        .map(|c| {
+            (
+                format!("gate: queue write `{c}`"),
+                judged(c).contains(&QUEUE),
+            )
+        })
+        .collect();
+    out.extend(green.iter().map(|c| {
+        (
+            format!("gate: queue read `{c}`"),
+            !judged(c).contains(&QUEUE),
+        )
+    }));
+    let edit = Action {
+        cwd: dir.to_path_buf(),
+        writes: vec!["backlog.md".to_string()],
+        ..Action::default()
+    };
+    out.push((
+        "gate: a file tool editing a queue file".to_string(),
+        rules_of(&strict, &edit).contains(&QUEUE),
+    ));
+    out.push((
+        "gate: a host exclusion denies its command and its path".to_string(),
+        judged("rclone copy a b").contains(&EXCLUDED)
+            && judged("echo x > /mnt/keep/a").contains(&EXCLUDED)
+            && !judged("rclone ls a").contains(&EXCLUDED),
+    ));
+    let mut allowing = strict.clone();
+    allowing.paths.merge_allowed.push("o/r".to_string());
+    out.push((
+        "gate: a declared repository may be merged, another may not".to_string(),
+        rules_of(&allowing, &command("gh pr merge 1 -R o/r")).is_empty()
+            && rules_of(&allowing, &command("gh pr merge 1 -R o/other")).contains(&MERGE),
+    ));
+    let state = dir.join("state");
+    let decided = |claim: &str| {
+        let found = judge_action(policy, HOME, &command("gh pr merge 1 -R acme/product-app"));
+        decide(policy, found, &state, || Ok(vec![claim.to_string()])).verdict
+    };
+    out.push((
+        "gate: only a release claim naming the repository lifts a merge".to_string(),
+        decided("release:product") == "lease"
+            && decided("release:other") == "deny"
+            && decided("deploy:product") == "deny"
+            && decided("release:acme") == "deny",
+    ));
+    out
 }
 
 fn script_is_judged(policy: &policy::Policy, dir: &Path) -> bool {
@@ -480,7 +619,26 @@ fn payload_cases(policy: &policy::Policy) -> Vec<(String, bool)> {
 fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
     let publish = || judge_action(policy, HOME, &command("docker push x"));
     let power = || judge_action(policy, HOME, &command("reboot"));
-    let run = |found, lease: Result<bool, String>| decide(policy, found, dir, || lease).verdict;
+    let run = |found, lease: Result<bool, String>| {
+        let held = lease.map(|held| held.then(|| "release:x".to_string()).into_iter().collect());
+        decide(policy, found, dir, || held).verdict
+    };
+    let moved = || judge_action(policy, HOME, &command("cd /w/product && docker push x"));
+    let unrelated = decide(policy, moved(), dir, || {
+        Ok(vec!["release:other".to_string()])
+    })
+    .verdict;
+    let by_place = decide(policy, moved(), dir, || {
+        Ok(vec!["deploy:product".to_string()])
+    })
+    .verdict;
+    let teardown = decide(
+        policy,
+        judge_action(policy, HOME, &command("docker stack rm x")),
+        dir,
+        || Ok(vec!["release:x".to_string()]),
+    )
+    .verdict;
     let now = crate::hub::now_ms();
     let record = |until: i64, at: i64| grant::Grant {
         rule: POWER.to_string(),
@@ -506,7 +664,7 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
             policy,
             judge_action(policy, HOME, &command(text)),
             dir,
-            || Ok(false),
+            || Ok(Vec::new()),
         )
         .verdict
     };
@@ -521,6 +679,18 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
         (
             "gate: publish proceeds under a lease".to_string(),
             run(publish(), Ok(true)) == "lease",
+        ),
+        (
+            "gate: a lease of another target does not publish".to_string(),
+            unrelated == "deny",
+        ),
+        (
+            "gate: a lease names its target by the directory or remote".to_string(),
+            by_place == "lease",
+        ),
+        (
+            "gate: a lease does not allow a teardown".to_string(),
+            teardown == "deny",
         ),
         (
             "gate: publish is denied without a lease".to_string(),
@@ -663,6 +833,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         script_is_judged(&policy, &dir),
     ));
     out.extend(unread_cases(&policy, &dir));
+    out.extend(queue_and_exclusion(&policy, &dir));
     out.extend(payload_cases(&policy));
     out.extend(decision_cases(&policy, &dir));
     out.extend(audit_cases(&dir));

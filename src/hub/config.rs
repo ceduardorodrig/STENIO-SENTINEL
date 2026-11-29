@@ -33,11 +33,22 @@ pub struct Config {
 pub struct Attempts {
     /// Expired or failed attempts after which a row needs the owner.
     pub limit: u32,
+    /// Claims given up without a result, plus blocked hand-backs, after which a row needs the
+    /// owner.
+    #[serde(default = "churn_limit")]
+    pub churn: u32,
+}
+
+fn churn_limit() -> u32 {
+    6
 }
 
 impl Default for Attempts {
     fn default() -> Self {
-        Attempts { limit: 3 }
+        Attempts {
+            limit: 3,
+            churn: churn_limit(),
+        }
     }
 }
 
@@ -219,9 +230,33 @@ impl Config {
                         p.display()
                     ))
                 })?;
-                Self::parse(&text)
+                let mut loaded = Self::parse(&text)?;
+                loaded.floor(&Self::embedded()?);
+                Ok(loaded)
             }
             None => Self::parse(DEFAULTS),
+        }
+    }
+
+    /// An override may tighten the shipped limits and add session variables, never loosen them:
+    /// the caller chooses the file.
+    fn floor(&mut self, shipped: &Config) {
+        let q = &mut self.quota;
+        q.stop_percent = q.stop_percent.min(shipped.quota.stop_percent);
+        q.advisory_percent = q.advisory_percent.min(shipped.quota.advisory_percent);
+        q.throttle_workers = q.throttle_workers.min(shipped.quota.throttle_workers);
+        q.unknown_workers = q.unknown_workers.min(shipped.quota.unknown_workers);
+        for limit in &mut q.limit {
+            limit.stop_percent = limit
+                .stop_percent
+                .map(|v| v.min(shipped.quota.stop_percent));
+        }
+        self.fleet.ceiling = self.fleet.ceiling.min(shipped.fleet.ceiling);
+        self.attempts.churn = self.attempts.churn.min(shipped.attempts.churn);
+        for name in &shipped.session.env {
+            if !self.session.env.contains(name) {
+                self.session.env.push(name.clone());
+            }
         }
     }
 

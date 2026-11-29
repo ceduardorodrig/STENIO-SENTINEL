@@ -21,8 +21,17 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use crate::hub::{config, hooks};
-use judge::{Finding, Judge, PUBLISH, UNREAD};
+use judge::{Finding, Judge, MERGE, PUBLISH, UNREAD};
 pub use selftest::self_test_cases;
+
+/// A decision only a person at a terminal may take, outside any harness session.
+pub fn confirm_owner(word: &str) -> Result<(), String> {
+    let session = config::Config::load()
+        .map_err(|e| e.to_string())?
+        .session
+        .env;
+    grant::confirm_owner(word, &session)
+}
 
 /// A write tool carries the file content, so the gate reads more than the ledger hooks do.
 const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
@@ -112,6 +121,16 @@ fn action_of(payload: &Value) -> Action {
     action
 }
 
+/// Adds the standing exclusions to the list; an unusable source is reported like a host file.
+fn exclude(policy: &mut policy::Policy, host: &mut policy::Host) {
+    let loaded = crate::hub::exclusions::load();
+    if let Some(problem) = loaded.problem {
+        eprintln!("stenio gate: {problem}");
+        host.problems.push(problem);
+    }
+    policy.exclusions = loaded.list;
+}
+
 fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Finding> {
     let mut judge = Judge::new(policy, home, &action.cwd);
     if let Some(command) = &action.command {
@@ -129,6 +148,16 @@ fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Fin
     for file in &action.reads {
         judge.tool_read(file);
     }
+    // A forge tool a harness calls directly carries no command text.
+    if action.tool.contains("merge_pull_request") {
+        judge.found.push(Finding {
+            repo: None,
+            rule: MERGE,
+            detail: format!("the tool {}", action.tool),
+            segment: action.tool.clone(),
+            cwd: action.cwd.clone(),
+        });
+    }
     judge.found
 }
 
@@ -141,12 +170,13 @@ struct Decision {
     notes: Vec<String>,
 }
 
-/// Applies the lease exemption and the owner's overrides to what the list matched.
+/// Applies the lease exemption and the owner's overrides to what the list matched. A lease has
+/// to name the denied command, or the directory it runs in and its remotes.
 fn decide(
     policy: &policy::Policy,
     found: Vec<Finding>,
     state: &Path,
-    lease: impl FnOnce() -> Result<bool, String>,
+    lease: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Decision {
     let rules: Vec<&'static str> = {
         let mut r: Vec<&'static str> = found.iter().map(|f| f.rule).collect();
@@ -156,25 +186,44 @@ fn decide(
     };
     let needs_lease = |rule: &str| policy.rules.iter().any(|r| r.id == rule && r.lease);
     let mut notes = Vec::new();
-    let leased = found.iter().any(|f| needs_lease(f.rule)) && {
-        match lease() {
-            Ok(held) => {
-                if held {
-                    notes.push("allowed under a held release or deploy lease".to_string());
-                }
-                held
-            }
-            Err(why) => {
-                notes.push(format!("the lease could not be checked: {why}"));
-                false
-            }
-        }
+    let held: Vec<String> = if found.iter().any(|f| needs_lease(f.rule)) {
+        lease().unwrap_or_else(|why| {
+            notes.push(format!("the lease could not be checked: {why}"));
+            Vec::new()
+        })
+    } else {
+        Vec::new()
     };
+    let covers = |f: &Finding| {
+        needs_lease(f.rule)
+            && held.iter().any(|claim| {
+                if f.rule == MERGE {
+                    // Only a release claim, and only by the repository's own name.
+                    claim.starts_with("release:")
+                        && f.repo
+                            .as_deref()
+                            .and_then(|r| r.rsplit('/').next())
+                            .is_some_and(|name| names_target(claim, name))
+                } else {
+                    names_target(claim, &format!("{} {}", f.segment, place_of(&f.cwd)))
+                }
+            })
+    };
+    let leased = found.iter().any(&covers);
+    if leased {
+        notes.push("allowed under a held release or deploy lease".to_string());
+    }
+    if !held.is_empty() && found.iter().any(|f| needs_lease(f.rule) && !covers(f)) {
+        notes.push(format!(
+            "held {} names neither the command, the directory nor its remote",
+            held.join(", ")
+        ));
+    }
     let now = crate::hub::now_ms();
     let mut overridden = false;
     let denied: Vec<Finding> = found
         .into_iter()
-        .filter(|f| !(leased && needs_lease(f.rule)))
+        .filter(|f| !covers(f))
         .filter(|f| match grant::covering(state, f.rule, &f.segment, now) {
             Some(g) => {
                 overridden = true;
@@ -201,6 +250,58 @@ fn decide(
     }
 }
 
+/// Whether the claim `release:<name>` or `deploy:<name>` names this target: every part of the
+/// name is a word of it. A part of five or more letters may also begin a word, as an
+/// organisation named after its product does.
+fn names_target(claim: &str, target: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let Some((_, name)) = claim.split_once(':') else {
+        return false;
+    };
+    let (named, there) = (words(name), words(target));
+    !named.is_empty()
+        && named.iter().all(|n| {
+            there
+                .iter()
+                .any(|w| w == n || (n.len() >= 5 && w.starts_with(n.as_str())))
+        })
+}
+
+/// The directory of the action and the repository paths of its Git remotes (never the server
+/// name, which would let a claim such as `release:github` name everything).
+fn place_of(cwd: &Path) -> String {
+    let mut place = cwd.display().to_string();
+    let Some(root) = cwd.ancestors().find(|d| d.join(".git").exists()) else {
+        return place;
+    };
+    let mut git = root.join(".git");
+    // A linked work tree names its Git directory in a file; the configuration is shared.
+    if let Ok(text) = std::fs::read_to_string(&git)
+        && let Some(dir) = text.trim().strip_prefix("gitdir:")
+    {
+        git = root.join(dir.trim());
+        if let Ok(common) = std::fs::read_to_string(git.join("commondir")) {
+            git = git.join(common.trim());
+        }
+    }
+    let config = std::fs::read_to_string(git.join("config")).unwrap_or_default();
+    for url in config
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("url = "))
+    {
+        let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let path = url.split_once(['/', ':']).map_or("", |(_, path)| path);
+        place.push(' ');
+        place.push_str(path);
+    }
+    place
+}
+
 fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
     let mut lines: Vec<String> = decision
         .denied
@@ -211,8 +312,14 @@ fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
     lines.dedup();
     lines.extend(decision.notes.iter().cloned());
     let first = decision.denied.first().map_or(PUBLISH, |f| f.rule);
-    let way = if first == PUBLISH {
-        "claim the lease first (stenio hub claim --worker <id> release:<name>), or ".to_string()
+    let way = if first == MERGE {
+        "open the pull request and merge it with `stenio hub merge --repo <owner/name> --pr <n>` \
+         (it checks the tests and records who merged); if it refuses, leave it open and report, or "
+            .to_string()
+    } else if first == PUBLISH {
+        "claim the lease of this target first (stenio hub claim --worker <id> release:<name>, \
+         the name being a word of the command, the directory or its remote), or "
+            .to_string()
     } else {
         String::new()
     };
@@ -420,8 +527,10 @@ fn hook() -> i32 {
         0
     };
     if payload.is_null() {
-        eprintln!("stenio gate: no readable payload; nothing judged");
-        return allow();
+        // The payload could not be read, so nothing was judged. Allowing it is how a hook that is
+        // supposed to fail closed reports green (GB-470); the finding below denies it through the
+        // ordinary path, and the decision names the reason.
+        eprintln!("stenio gate: the hook payload is not readable JSON; judged as unreadable");
     }
     let policy = match policy::Policy::embedded() {
         Ok(p) => p,
@@ -430,23 +539,35 @@ fn hook() -> i32 {
             return allow();
         }
     };
-    let host = policy::host();
-    let policy = policy.with_host(&host);
+    let mut host = policy::host();
+    let mut policy = policy.with_host(&host);
+    exclude(&mut policy, &mut host);
     let home = std::env::var("HOME").unwrap_or_default();
     let action = action_of(&payload);
     let mut found = judge_action(&policy, &home, &action);
+    if payload.is_null() {
+        found.push(Finding {
+            repo: None,
+            rule: UNREAD,
+            detail: "the hook payload is not readable JSON, so the call was not judged".to_string(),
+            segment: String::new(),
+            cwd: PathBuf::from(&action.cwd),
+        });
+    }
     if oversized {
         found.push(Finding {
+            repo: None,
             rule: UNREAD,
             detail: format!(
                 "the tool call is larger than {} MiB and was not judged",
                 INPUT_LIMIT / (1024 * 1024)
             ),
             segment: String::new(),
+            cwd: PathBuf::from(&action.cwd),
         });
     }
     let mut decision = decide(&policy, found, &state_dir(), || {
-        hooks::holds_publish_lease(&payload)
+        hooks::publish_leases(&payload)
     });
     decision.notes.extend(host.problems.iter().cloned());
     let changes = action.command.is_some()
@@ -460,6 +581,16 @@ fn hook() -> i32 {
         return allow();
     }
     let reason = refusal(&policy, &decision);
+    if payload.is_null() {
+        // The harness is unknown: one that reads the decision gets the JSON, one that reads the
+        // exit code gets the block. Neither is allowed (GB-470).
+        println!(
+            "{}",
+            json!({"decision": "deny", "reason": format!("Blocked by stenio gate: {reason}")})
+        );
+        eprintln!("Blocked by stenio gate: {reason}");
+        return 2;
+    }
     if antigravity {
         println!(
             "{}",
@@ -551,8 +682,9 @@ fn seconds(text: &str) -> Result<i64, String> {
 }
 
 fn check(action: &Action) -> Result<i32, String> {
-    let host = policy::host();
-    let policy = policy::Policy::embedded()?.with_host(&host);
+    let mut host = policy::host();
+    let mut policy = policy::Policy::embedded()?.with_host(&host);
+    exclude(&mut policy, &mut host);
     let home = std::env::var("HOME").unwrap_or_default();
     let found = judge_action(&policy, &home, action);
     if found.is_empty() {

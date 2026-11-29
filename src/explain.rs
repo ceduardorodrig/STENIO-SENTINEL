@@ -334,6 +334,17 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
         remediation: "Make both sides point at each other: fix the `Ref` to an existing document, add the matching `pending: [ID]` to that document's frontmatter, and open any ID a document declares in mnemocine/backlog.md.",
     },
     RuleExplanation {
+        id: "DOC-BACKLOG-OUTSIDE-ENGINE",
+        name: "Queue File Changed Outside the Engine",
+        severity: "ERROR",
+        tag: "doc",
+        summary: "The archive of a queue differs from the last write the engine recorded in the ledger (ERROR), or the active file does (WARN). A path the engine never wrote is not judged until `stenio backlog adopt` records it, and a host without a ledger judges nothing. `stenio backlog close` refuses while the archive differs.",
+        rationale: "On 2026-11-28 an unattended agent moved two rows to the archive with an inline script, with no receipt and with proof counts that were wrong. The close command and its receipt check were never run.",
+        bad_example: "python3 - <<'PY'\n# moves a row from mnemocine/backlog.md to backlog-archive.md\nPY",
+        good_example: "stenio hub receipt --worker <id> --row HB-140 --tree <clone> -- ./test.sh\nstenio backlog close --worker <id> HB-140 --note 'proof'",
+        remediation: "Restore the file and use the engine commands; only the owner may accept the change, at a terminal: stenio backlog adopt.",
+    },
+    RuleExplanation {
         id: "DOC-BACKLOG-QUEUE-PARITY",
         name: "Queue Registry / Method Doc Parity",
         severity: "ERROR",

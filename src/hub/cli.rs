@@ -8,11 +8,24 @@ use std::path::PathBuf;
 use super::config::{self, Config, WORKER_ENV};
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, hooks, ledger, quota, receipt, remote, server, view,
+    HubError, HubResult, audit, backup, hooks, ledger, merge, quota, receipt, remote, server,
+    skill, view,
 };
 
 /// The one-page instructions for workers draining a queue.
-pub const GUIDE: &str = include_str!("queue-drain.md");
+pub const GUIDE: &str = include_str!("operator-guide.md");
+
+/// The one operator guide: how to answer the owner, the worker rules and the host exclusions.
+pub fn guide() -> String {
+    format!(
+        "{GUIDE}\n{}{}",
+        include_str!("queue-drain.md"),
+        super::exclusions::load().section()
+    ) + &skill::drift_here()
+        .iter()
+        .map(|d| format!("Installed skill drift (tell the owner): {d}\n"))
+        .collect::<String>()
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -297,6 +310,27 @@ enum Cmd {
         #[arg(long)]
         row: String,
     },
+    /// Merge a pull request after the engine verified it; the only merge path for agents
+    Merge {
+        #[command(flatten)]
+        who: Who,
+        #[arg(long, help = "owner/name")]
+        repo: String,
+        #[arg(long)]
+        pr: u64,
+        #[arg(long, help = "Backlog row the work belongs to")]
+        row: Option<String>,
+    },
+    /// What was merged and by whom, in plain language
+    Merges {
+        #[arg(long, help = "Only this owner/name")]
+        repo: Option<String>,
+    },
+    /// Print the harness skill that points to the guide, or check the installed copies
+    Skill {
+        #[arg(long, help = "Exit 1 when an installed copy is missing or differs")]
+        check: bool,
+    },
     /// Questions waiting for the owner
     Questions {
         #[arg(long, help = "Include answered ones")]
@@ -439,11 +473,37 @@ fn execute(command: Cmd) -> HubResult<Value> {
             Ok(json!({"ok": true}))
         }
         Cmd::Token { client, out } => server::mint(&client, &out),
-        Cmd::Guide => Ok(Value::String(GUIDE.to_string())),
-        other => match remote::declared()? {
-            Some(server) => execute_remote(&server, other),
-            None => execute_local(other),
-        },
+        Cmd::Merge { who, repo, pr, row } => merge::run(
+            &mut merge::Ledger::declared()?,
+            &merge::Gh,
+            &who.id()?,
+            &repo,
+            pr,
+            row.as_deref(),
+        ),
+        Cmd::Merges { repo } => merge::Ledger::declared()?.history(repo.as_deref()),
+        Cmd::Skill { check: false } => Ok(Value::String(skill::SKILL.to_string())),
+        Cmd::Skill { check: true } => {
+            let found = skill::drift_here();
+            Ok(json!({"ok": found.is_empty(), "drift": found}))
+        }
+        Cmd::Guide => Ok(Value::String(guide())),
+        other => {
+            let joining = matches!(other, Cmd::Join { .. });
+            match remote::declared()? {
+                Some(server) => execute_remote(&server, other).map(|mut value| {
+                    // The caller's own list is the one its gate enforces.
+                    if joining {
+                        let standing = super::exclusions::load();
+                        value["exclusions"] = json!(standing.lines());
+                        value["exclusions_source"] =
+                            json!(standing.problem.unwrap_or(standing.source));
+                    }
+                    value
+                }),
+                None => execute_local(other),
+            }
+        }
     }
 }
 
@@ -666,6 +726,9 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Backup { .. } => Err(HubError::Usage(
             "the ledger is served by a server: back it up and check it there".to_string(),
         )),
+        Cmd::Merge { .. } | Cmd::Merges { .. } | Cmd::Skill { .. } => Err(HubError::Usage(
+            "handled before the ledger is chosen".to_string(),
+        )),
         Cmd::Guard | Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide => Err(HubError::Usage(
             "this command runs only on this machine".to_string(),
         )),
@@ -697,6 +760,9 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             },
         ),
         Cmd::Guard => Err(HubError::Usage("guard runs as a hook".to_string())),
+        Cmd::Merge { .. } | Cmd::Merges { .. } | Cmd::Skill { .. } => Err(HubError::Usage(
+            "handled before the ledger is chosen".to_string(),
+        )),
         Cmd::Backup {
             out,
             keep,
@@ -824,7 +890,16 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             };
             ledger::ask(&mut open()?, &request)
         }
-        Cmd::Answer { id, text, via } => ledger::answer(&mut open()?, id, &text, &via),
+        Cmd::Answer { id, text, via } => {
+            if !std::io::stdin().is_terminal() {
+                return Err(HubError::refused(
+                    "owner_only",
+                    "an answer is the owner's and needs an interactive terminal",
+                    "ask the owner (stenio hub ask)",
+                ));
+            }
+            ledger::answer(&mut open()?, id, &text, &via)
+        }
         Cmd::Receipt {
             who,
             row,
