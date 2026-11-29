@@ -151,7 +151,8 @@ guard_files = [
     "**/scripts/agent-hooks/**", "**/scripts/agent-hooks", "**/scripts/agent-harness/**",
     "**/scripts/agent-harness", "~/.config/stenio/**", "~/.config/stenio",
     "~/.local/state/stenio/**", "~/.local/state/stenio", "~/.cargo/bin/stenio",
-    "~/.local/bin/stenio", "/usr/local/lib/stenio-hub/**", "/etc/stenio/**", "**/.gate-audit/**",
+    "~/.local/bin/stenio", "/usr/local/lib/stenio-hub/**", "/etc/stenio/**", "/etc/stenio-hub/owner-signers.toml",
+    "**/.gate-audit/**",
     "**/.gate-audit",
 ]
 # Test areas: guard-file names found here are copies, not the live configuration.

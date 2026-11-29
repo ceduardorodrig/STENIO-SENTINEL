@@ -2,7 +2,7 @@
 //! on a real host.
 
 use super::broker::{Context, branch_ok, publish_blocked, self_contained, vet};
-use super::plan::{Limits, Mask, Net, Plan};
+use super::plan::{Limits, Mask, Net, PROFILES, Plan};
 use super::proxy::{allowed, target};
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,7 @@ fn plan(net: Net) -> Vec<String> {
         writable: Vec::new(),
         masks: vec![Mask::Blank(PathBuf::from("/srv/ref/.env"))],
         env: Vec::new(),
+        provided: vec![("/srv/state/skill.md".into(), "/home/x/skill.md".into())],
         command: strings(&["agent"]),
     }
     .bwrap_args()
@@ -153,10 +154,16 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
         worker: Some("w-1".to_string()),
         repo: Some("o/r".to_string()),
         work: PathBuf::from("/srv/task/work"),
+        queues: PathBuf::from("/srv/vault"),
         state: PathBuf::from("/srv/state"),
     };
     let ok = |a: &[&str]| vet(&strings(a), &ctx).is_ok();
     vec![
+        (
+            "isolate-broker-queues",
+            vet(&strings(&["backlog", "--query", "x"]), &ctx)
+                == Ok(strings(&["backlog", "--query", "x", "--path=/srv/vault"])),
+        ),
         (
             "isolate-broker-own-identity",
             vet(&strings(&["beat", "--worker", "other", "--worker=x"]), &ctx)
@@ -232,6 +239,7 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
         worker: Some("w-1".to_string()),
         repo: None,
         work: root.clone(),
+        queues: root.clone(),
         state: root.clone(),
     };
     let outside = std::os::unix::fs::symlink("/", root.join("out")).map(|()| {
@@ -250,6 +258,20 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
     ]
 }
 
+/// Every harness profile has a place for the operator skill, and the plan mounts it read-only.
+fn provided_cases() -> Vec<(&'static str, bool)> {
+    let mounted = plan(Net::Proxy)
+        .windows(3)
+        .any(|w| w == ["--ro-bind", "/srv/state/skill.md", "/home/x/skill.md"]);
+    vec![(
+        "isolate-operator-skill-provided",
+        mounted
+            && PROFILES
+                .iter()
+                .all(|p| p.name == "none" || p.skills.is_some()),
+    )]
+}
+
 pub fn self_test_cases() -> Vec<(String, bool)> {
     [
         grant_cases(),
@@ -257,6 +279,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         proxy_cases(),
         broker_cases(),
         tree_cases(),
+        provided_cases(),
     ]
     .concat()
     .into_iter()

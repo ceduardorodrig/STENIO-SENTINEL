@@ -18,9 +18,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::approve;
 use super::config::Config;
+use super::grant;
 use super::merge;
 use super::resource::{self, Resource};
+use super::signers::Trust;
 use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
 use super::{
     HubError, HubResult, audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt, view,
@@ -574,6 +577,13 @@ pub fn dispatch(
                 true,
             );
         }
+        _ if op.starts_with("grant_") => {
+            if op == "grant_request" {
+                own_worker(&mut store, client, &required(&args, "worker")?)?;
+                args.insert("client".to_string(), json!(client.name));
+            }
+            return grant::operate(&mut store, op, &args);
+        }
         "audit" => {
             let final_only = args.get("require_final") == Some(&json!(true));
             return audit::audit(&mut store, text(&args, "run").as_deref(), final_only);
@@ -636,7 +646,7 @@ struct Server {
 }
 
 /// The `Host` header without its port, keeping the brackets of an IPv6 literal.
-fn host_name(value: &str) -> &str {
+pub(super) fn host_name(value: &str) -> &str {
     if value.starts_with('[') {
         return value.find(']').map_or(value, |end| &value[..=end]);
     }
@@ -736,6 +746,8 @@ pub fn serve(
             IpAddr::V6(v6) => format!("[{v6}]"),
         });
     }
+    // The approval page answers only when the signer file declares it.
+    let page = approve::Page::new(db.clone(), allowed.clone(), Trust::system());
     let server = Arc::new(Server {
         db,
         clients,
@@ -744,7 +756,8 @@ pub fn serve(
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/op", post(operate))
-        .with_state(server);
+        .with_state(server)
+        .merge(approve::routes(page));
     let failed = |e: std::io::Error| HubError::Store(format!("cannot serve: {e}"));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

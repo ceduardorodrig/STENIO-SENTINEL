@@ -29,6 +29,14 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | which model or harness should do this | `stenio hub route --size <s, m, l> --risk <low, medium, high>`: cheapest adequate, the Claude account spared, unknown quota said as unknown. A recommendation only. (`hub_route`) |
 | how do I use this | Summarise this table in the owner's language. |
 
+## Inside `stenio run`
+
+A sandboxed session is already joined (`hub join` returns its worker). It sees one task checkout
+and reaches the ledger through the supervisor: `status`, `backlog --query <text>`, `questions`,
+`claim`, `beat`, `event`, `handback`, `ask`, `release`, `merges`, `merge` and `stenio run publish`.
+It cannot write queues or close rows. Work only a row this checkout and these limits allow; hand
+back or ask for anything else.
+
 ## Join (once per session, keep the worker id)
 
 | Harness | Command (or MCP `hub_join`) |
@@ -94,6 +102,12 @@ Tell the owner in plain words what is needed, why, and the one line to paste. Ne
 | Lift one gate rule for a while | `stenio gate override --rule GATE-... --for 1h --reason "<why>"` |
 | Accept a queue file changed outside the engine | `stenio backlog adopt` |
 | Consent to a harness hook, permission modes, gate and permission files, secrets, passwords, 2FA, money, legal text, reboots, deleting data | Their own screens; ask, do not prepare a workaround. |
+
+**Signed grants** (off until the owner enrolls a signer; `stenio hub grant signers` says whether
+they are on). When on, ask with `stenio hub grant request --act <act> --reason <why>` (answer, quota,
+attempts, gate override, release without claim), give the owner the grant id or link, and read
+`stenio hub grant status`. When `required` is true the lines above no longer work. Steps and flags:
+`stenio hub grant guide`. A request is not a permission; never sign for the owner.
 
 ## Rules that always hold
 

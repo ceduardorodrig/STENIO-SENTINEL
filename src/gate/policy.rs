@@ -51,6 +51,9 @@ pub struct Policy {
     /// The host file was not fully read: a protected place may be missing.
     #[serde(skip)]
     pub incomplete: bool,
+    /// Where the owner signer file is looked for; set by the hook, empty otherwise.
+    #[serde(skip)]
+    pub trust: crate::hub::signers::Trust,
     /// The standing exclusions the gate enforces.
     #[serde(skip)]
     pub exclusions: Vec<Exclusion>,

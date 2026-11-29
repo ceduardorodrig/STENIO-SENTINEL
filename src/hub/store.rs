@@ -64,6 +64,8 @@ const UNIQUE_CLAIM: &str = "CREATE UNIQUE INDEX IF NOT EXISTS claims_one_holder 
 pub struct Store {
     conn: Connection,
     pub faults: Faults,
+    /// Where the owner signer file is looked for; set only by code, like `faults`.
+    pub trust: super::signers::Trust,
 }
 
 /// One event of the chain, as stored.
@@ -144,10 +146,12 @@ pub fn append(conn: &Connection, new: NewEvent<'_>) -> HubResult<i64> {
     // Every write that stores text records an event, and the transaction rolls back with it.
     super::hygiene::check(&new.payload)?;
     let mut new = new;
-    // Nothing proves a person yet, so an owner act records who ran it as unverified.
+    // An owner act records who ran it, and as verified only when a signed grant carried it
+    // (only the engine writes the `grant` key of these payloads).
     if matches!(new.kind, "quota_override" | "attempts_reset" | "answer") {
+        let signed = new.payload.get("grant").is_some_and(Value::is_string);
         new.payload["actor"] = actor();
-        new.payload["verified"] = serde_json::Value::Bool(false);
+        new.payload["verified"] = Value::Bool(signed);
     }
     let seq = next_counter(conn, "head_seq")?;
     let prev_hash = meta(conn, "head_hash")?.unwrap_or_else(|| GENESIS.to_string());
@@ -334,7 +338,12 @@ impl Store {
             retry_busy(|| conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())))?;
         }
         conn.pragma_update(None, "synchronous", "FULL")?;
-        let mut store = Store { conn, faults };
+        let trust = super::signers::Trust::system();
+        let mut store = Store {
+            conn,
+            faults,
+            trust,
+        };
         store.prepare_schema()?;
         Ok(store)
     }

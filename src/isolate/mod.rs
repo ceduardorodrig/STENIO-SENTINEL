@@ -295,6 +295,15 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         .chain(args.hosts.iter().cloned())
         .collect();
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this engine: {e}"))?;
+    // A fresh home has no instructions: without the operator skill a plain request such as
+    // "continue the backlog" does not reach the guide.
+    let mut provided = Vec::new();
+    if let Some(dir) = profile.skills {
+        let file = state.join("operator-skill.md");
+        std::fs::write(&file, crate::hub::skill::SKILL)
+            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        provided.push((file, home.join(dir).join("skills/stenio-operator/SKILL.md")));
+    }
     Ok(Prepared {
         plan: Plan {
             home,
@@ -306,6 +315,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
             writable,
             masks,
             env,
+            provided,
             command: args.command.clone(),
         },
         state,
@@ -456,6 +466,7 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
         .map_err(|e| format!("cannot start the proxy: {e}"))?;
     }
     let context = broker::Context {
+        queues: crate::opportunity::vault_root(None),
         worker: worker.clone(),
         repo: prepared.repo.clone(),
         work: prepared.plan.work.clone(),

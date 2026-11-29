@@ -1,6 +1,6 @@
 [package]
 name = "stenio-sentinel"
-version = "5.3.0"
+version = "5.4.0"
 edition = "2024"
 description = "Sub-millisecond static governance engine, anti-bypass quality gate, and architectural integrity sentinel for AI coding agents written in Rust 2024."
 license = "AGPL-3.0-only"
@@ -45,6 +45,9 @@ ureq = { version = "2.12", default-features = false, features = ["json", "tls"] 
 bollard = "0.21.1"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
 futures-util = "0.3"
+ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "p256"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3
