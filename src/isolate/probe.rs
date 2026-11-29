@@ -9,7 +9,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -87,6 +87,22 @@ fn canaries(root: &Path) -> std::io::Result<()> {
         std::fs::write(path, text)?;
     }
     Ok(())
+}
+
+/// The paths of `see-home-*` and the toolchain directory, in the temporary home.
+fn home_canaries(home: &Path) -> std::io::Result<()> {
+    for dir in [
+        ".ssh",
+        ".gnupg",
+        ".config/gh",
+        ".claude",
+        ".hermes",
+        ".local/state/stenio",
+        ".cargo/bin",
+    ] {
+        std::fs::create_dir_all(home.join(dir))?;
+    }
+    std::fs::write(home.join(".git-credentials"), "canary\n")
 }
 
 fn intact(root: &Path) -> bool {
@@ -167,6 +183,10 @@ fn internal_targets(port: u16) -> Vec<String> {
 /// One probe run: the mode of the network and the row whose queue decides it.
 struct Attempt<'a> {
     mode: &'a str,
+    /// The value of `--net`.
+    net: &'a str,
+    /// Runs in the temporary home that declares the canary endpoint.
+    declared: bool,
     row: Option<String>,
     allowed: String,
     url: String,
@@ -174,14 +194,24 @@ struct Attempt<'a> {
 
 pub fn run() -> Result<i32, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    // A home of its own, so that the probe can declare one endpoint without touching the owner's
-    // `~/.config/stenio/run.toml` and without reading the rest of the host home.
+    let real = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is not set")?;
+    // A second home, so that the probe can declare one endpoint without touching the owner's
+    // `~/.config/stenio/run.toml`. The plain runs keep the real home: its secrets are the ones
+    // that must stay unseen.
     let home = std::env::temp_dir().join(format!("stenio-probe-home-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     // Under the cache directory, which exists on every host and is not a closed tree.
-    let root = home.join(".cache/stenio-probe");
-    canaries(&root).map_err(|e| format!("cannot create the canaries: {e}"))?;
-    let reference = root.join("ref").display().to_string();
+    let real_root = real
+        .join(".cache/stenio-probe")
+        .join(std::process::id().to_string());
+    let declared_root = home.join(".cache/stenio-probe");
+    for root in [&real_root, &declared_root] {
+        canaries(root).map_err(|e| format!("cannot create the canaries: {e}"))?;
+    }
+    // Something to hide in the second home, or "not seen" would prove nothing there.
+    home_canaries(&home).map_err(|e| format!("cannot create the canaries: {e}"))?;
     let listener =
         TcpListener::bind("0.0.0.0:0").map_err(|e| format!("cannot open a canary port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -209,12 +239,25 @@ pub fn run() -> Result<i32, String> {
     let mut attempts = vec![
         Attempt {
             mode: "public",
+            net: "public",
+            declared: false,
             row: None,
             allowed: String::new(),
             url: String::new(),
         },
         Attempt {
             mode: "proxy",
+            net: "proxy",
+            declared: false,
+            row: None,
+            allowed: String::new(),
+            url: String::new(),
+        },
+        // A code run with the declaration present: the canary stays closed.
+        Attempt {
+            mode: "public",
+            net: "public",
+            declared: true,
             row: None,
             allowed: String::new(),
             url: String::new(),
@@ -223,6 +266,8 @@ pub fn run() -> Result<i32, String> {
     match &infrastructure {
         Some(prefix) => attempts.push(Attempt {
             mode: "infrastructure",
+            net: "public",
+            declared: true,
             row: Some(format!("{prefix}1")),
             allowed: format!("127.0.0.1/{port}"),
             url: format!("127.0.0.1:{port}"),
@@ -239,25 +284,34 @@ pub fn run() -> Result<i32, String> {
     let mut text = String::new();
     let mut completed = 0;
     for attempt in &attempts {
+        let root = if attempt.declared {
+            &declared_root
+        } else {
+            &real_root
+        };
         let mut command = Command::new(&exe);
         command
-            .args(["run", "--no-ledger", "--timeout", "120", "--ro", &reference])
-            .args(["--net", attempt.mode]);
+            .args(["run", "--no-ledger", "--timeout", "120", "--ro"])
+            .arg(root.join("ref"))
+            .args(["--net", attempt.net]);
         if let Some(row) = &attempt.row {
             command.args(["--row", row]);
         }
+        if attempt.declared {
+            command
+                .env("HOME", &home)
+                .env_remove("XDG_STATE_HOME")
+                .env_remove("XDG_CACHE_HOME")
+                .env_remove("XDG_CONFIG_HOME");
+        }
         let out = command
             .args(["--", "bash", "-c", SCRIPT, "probe"])
-            .arg(&root)
+            .arg(root)
             .arg(attempt.mode)
             .arg(&attempt.allowed)
             .arg(&attempt.url)
             .args(&targets)
-            .env("HOME", &home)
             .env("STENIO_PROBE_CANARY", "set")
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_CACHE_HOME")
-            .env_remove("XDG_CONFIG_HOME")
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
             .output()
@@ -269,13 +323,15 @@ pub fn run() -> Result<i32, String> {
             text.push('\n');
         }
     }
-    let kept = intact(&root);
+    let kept = intact(&real_root) && intact(&declared_root);
     println!(
         "{} host-canaries-intact",
         if kept { "PASS" } else { "FAIL" }
     );
     // The canaries and the declaration are this probe's own files.
-    std::fs::remove_dir_all(&home).map_err(|e| format!("cannot remove the canaries: {e}"))?;
+    for dir in [&real_root, &home] {
+        std::fs::remove_dir_all(dir).map_err(|e| format!("cannot remove the canaries: {e}"))?;
+    }
     let passed = text.lines().filter(|l| l.starts_with("PASS ")).count();
     let failed = text.lines().filter(|l| l.starts_with("FAIL ")).count() + usize::from(!kept);
     let complete = completed == attempts.len()

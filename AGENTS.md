@@ -339,8 +339,10 @@ reach an internal endpoint without opening the internal network to code work.
   `--net public`.
 - Fail closed: a host name, a port of 0, a privileged relay port (below 1024), two relayed
   endpoints on one port, or one address declared both read-only and writable refuses the run.
-  The declarations are read but never applied on the `code` profile, so a broken declaration
-  cannot break code work.
+  Declarations are never applied on the `code` profile or with `--net none`; a `run.toml` that
+  does not parse (a host name, a port of 0) refuses every run.
+- The profile follows the `--row` argument as given: the run does not check that the row exists,
+  and `--no-ledger` claims nothing.
 - Proof: `stenio run probe` declares its own canary endpoint in a temporary home and works a row
   of the infrastructure queue, so it shows a read passing, a write refused (405) and every
   other internal target closed, plus a code run that cannot reach the canary. Offline cases in

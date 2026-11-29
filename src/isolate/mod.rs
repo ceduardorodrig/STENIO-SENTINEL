@@ -354,7 +354,13 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     let reach = if net == Net::Host {
         net::Reach::default()
     } else {
-        net::reach(network, &endpoints, &declared.internal)?
+        // `--net none` asks for no network: the infrastructure declarations stay inert.
+        let applied = if net == Net::None {
+            crate::backlog::NetworkProfile::Code
+        } else {
+            network
+        };
+        net::reach(applied, &endpoints, &declared.internal)?
     };
     let hosts = profile
         .hosts
@@ -371,7 +377,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     if net != Net::Proxy && !args.hosts.is_empty() {
         eprintln!("stenio run: --allow-host applies to --net proxy only");
     }
-    if matches!(net, Net::Proxy | Net::None)
+    if net == Net::Proxy
         && network == crate::backlog::NetworkProfile::Infrastructure
         && declared
             .internal
@@ -485,7 +491,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         // The declared endpoints are named for the run: the owner wrote them, and the agent has
         // to know which loopback port of its own sandbox reaches each one.
         let mut reachable = Vec::new();
-        if network == crate::backlog::NetworkProfile::Infrastructure {
+        if net != Net::None && network == crate::backlog::NetworkProfile::Infrastructure {
             for e in &declared.internal {
                 let endpoint = SocketAddr::new(e.host, e.port);
                 reachable.push(match (e.read_only, e.host.is_loopback()) {

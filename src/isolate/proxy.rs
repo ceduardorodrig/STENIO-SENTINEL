@@ -146,6 +146,13 @@ pub fn relay(socket: &Path, endpoint: SocketAddr) -> io::Result<()> {
 /// body, or a protocol upgrade (which would turn the connection into a channel this filter no
 /// longer sees).
 pub fn read_request(head: &str) -> Option<&str> {
+    // A server may end a line at a bare LF or CR: a second request would hide inside a header.
+    if head
+        .split("\r\n")
+        .any(|line| line.chars().any(|c| c.is_control() && c != '\t'))
+    {
+        return None;
+    }
     let mut first = head.split("\r\n").next()?.split(' ');
     let method = first.next()?;
     let target = first.next()?;
@@ -161,7 +168,16 @@ pub fn read_request(head: &str) -> Option<&str> {
             break;
         }
         let (name, value) = line.split_once(':')?;
-        match name.to_ascii_lowercase().as_str() {
+        // A name with a space or a folded line is read differently by different servers.
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let name = name.to_ascii_lowercase();
+        // Frameworks let these headers turn a read into another method.
+        if name.contains("method-override") || name == "x-http-method" {
+            return None;
+        }
+        match name.as_str() {
             "content-length" if value.trim() != "0" => return None,
             "transfer-encoding" | "upgrade" => return None,
             _ => {}
@@ -291,6 +307,24 @@ mod tests {
         let mut buffer = [0u8; 128];
         let read = stream.read(&mut buffer)?;
         Ok(String::from_utf8_lossy(&buffer[..read]).to_string())
+    }
+
+    #[test]
+    fn a_read_request_cannot_hide_a_write() {
+        assert_eq!(
+            read_request("GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+            Some("GET")
+        );
+        for head in [
+            "GET / HTTP/1.1\r\nX-A: y\n\nPOST /reset HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-A: y\r\rPOST /reset HTTP/1.1\r\n\r\n",
+            "GET / HTTP/1.1\r\nContent-Length : 5\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-A: y\r\n Content-Length: 5\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-HTTP-Method-Override: DELETE\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-HTTP-Method: DELETE\r\n\r\n",
+        ] {
+            assert_eq!(read_request(head), None, "{head:?}");
+        }
     }
 
     /// The endpoint behind a read-only relay sees one read and no write: the filter closes the

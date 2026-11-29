@@ -270,6 +270,11 @@ pub fn reach(
                 continue;
             }
             declared.push((endpoint, e.read_only));
+            if e.read_only && found.accept.contains(&endpoint) {
+                return Err(format!(
+                    "{endpoint} is a model endpoint (writable) and declared read-only: keep one"
+                ));
+            }
             // A loopback endpoint of the host is not the loopback of the sandbox: it is always
             // offered through the supervisor, as the model endpoints already are.
             if e.read_only || endpoint.ip().is_loopback() {
