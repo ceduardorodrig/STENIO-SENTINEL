@@ -15,8 +15,12 @@ const SOCKET: &str = "broker.sock";
 const REQUEST_LIMIT: u64 = 64 * 1024;
 const BRANCH_PREFIX: &str = "agent/";
 
-#[derive(Debug, Clone)]
+/// Runs a command on a task tree inside a sandbox and returns the receipt of that run.
+pub type Receipts = Arc<dyn Fn(&Path, &[String]) -> Result<Value, String> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct Context {
+    pub receipts: Option<Receipts>,
     /// The ledger identity of this run; absent when the run did not join.
     pub worker: Option<String>,
     /// `owner/name` of the task repository.
@@ -90,6 +94,65 @@ pub fn vet(args: &[String], ctx: &Context) -> Result<Vec<String>, String> {
         rest.insert(1, "--json".to_string());
     }
     Ok(rest)
+}
+
+/// Row, tree and command of a `hub receipt` request; the tree is inside the task directory.
+pub fn receipt_request(
+    args: &[String],
+    ctx: &Context,
+) -> Result<(String, PathBuf, Vec<String>), String> {
+    let split = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("give the command after `--`")?;
+    let (options, command) = (&args[1..split], args[split + 1..].to_vec());
+    let (mut row, mut tree) = (None, None);
+    let mut iter = options.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--row" => row = iter.next().cloned(),
+            "--tree" => tree = iter.next().cloned(),
+            "--worker" => {
+                iter.next();
+            }
+            "--json" => {}
+            a if a.starts_with("--row=") => row = Some(a[6..].to_string()),
+            a if a.starts_with("--tree=") => tree = Some(a[7..].to_string()),
+            a if a.starts_with("--worker=") => {}
+            other => return Err(format!("`{other}` is not an option of a receipt here")),
+        }
+    }
+    let row = row.ok_or("give --row")?;
+    let tree = tree.ok_or("give --tree")?;
+    let tree = if tree == "." {
+        ctx.work.clone()
+    } else {
+        PathBuf::from(tree)
+    };
+    let work = ctx.work.canonicalize().unwrap_or_else(|_| ctx.work.clone());
+    let outside = !tree.starts_with(&ctx.work)
+        || tree.components().any(|c| c.as_os_str() == "..")
+        || tree
+            .canonicalize()
+            .is_ok_and(|real| !real.starts_with(work));
+    if outside {
+        return Err("a receipt covers the task directory of this run".to_string());
+    }
+    if command.is_empty() {
+        return Err("give the command after `--`".to_string());
+    }
+    Ok((row, tree, command))
+}
+
+fn receipt(args: &[String], ctx: &Context) -> Result<Value, String> {
+    let (row, tree, command) = receipt_request(args, ctx)?;
+    let worker = ctx
+        .worker
+        .as_deref()
+        .ok_or("this run did not join the ledger")?;
+    let execute = ctx.receipts.as_ref().ok_or("no receipts in this run")?;
+    crate::hub::receipt::run_with(worker, &row, &tree, &command, || execute(&tree, &command))
+        .map_err(|e| e.to_string())
 }
 
 fn vet_claim(args: &[String], ctx: &Context) -> Result<(), String> {
@@ -287,6 +350,16 @@ fn handle(request: &Value, ctx: &Context) -> Value {
         return match &ctx.worker {
             Some(w) => answer(0, &format!("{}\n", json!({"ok": true, "worker": w})), ""),
             None => answer(1, "", "refused: this run did not join the ledger\n"),
+        };
+    }
+    if args.first().map(String::as_str) == Some("receipt") {
+        return match receipt(&args, ctx) {
+            Ok(done) => answer(
+                i32::from(done["ok"] != json!(true)),
+                &format!("{done}\n"),
+                "",
+            ),
+            Err(e) => answer(1, "", &format!("refused: {e}\n")),
         };
     }
     let argv = match vet(&args, ctx) {

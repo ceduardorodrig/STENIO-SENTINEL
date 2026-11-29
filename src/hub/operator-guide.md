@@ -13,7 +13,7 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | who is doing what | `stenio hub status` (claims: worker, row, expiry). For one run: `stenio hub run show --run <id>`, `stenio hub export --run <id>`. (`hub_status`) |
 | pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. For "stop everything" also run `stenio dispatch stop`. |
 | resume, you can go on | Same as continue: the takeover returns the last checkpoint (written, or the automatic one). |
-| run it unattended, run it safely, in a sandbox | `stenio run probe` first (must end `0 failed, complete: true`), then `stenio run --harness <h> --repo <checkout> --row <ID> --account <a> --with-credential --timeout <s> -- <harness command>`. Say that the agent can read that provider credential. Never run an unattended session on real queues outside it. |
+| run it unattended, run it safely, in a sandbox | `stenio run probe` first (must end `0 failed, complete: true`), then `stenio run --harness <h> --repo <checkout> --row <ID> --account <a> --with-credential --timeout <s> -- <harness command>`. Say that the agent can read that provider credential and can reach the public internet (localhost, LAN and tailnet are refused; `--net proxy` keeps it to the model hosts). Antigravity has no credential file: the owner logs in once with `stenio run --harness antigravity --stdin -- agy`. Never run an unattended session on real queues outside it. |
 | which machines, services, ports, versions or backups exist; where something runs | Read only: `stenio sentinel facts <question>` (MCP `stenio_hosts`, `stenio_services`, `stenio_where` and the others). What it did not observe is unknown, not absent; say so. |
 | send me a summary, what happened today | `stenio digest --lang pt-BR` (reads only). `--send` publishes it to the owner's phone: only when asked. |
 | stop the automatic sessions, stop the dispatcher | `stenio dispatch stop` (ends running dispatched sessions; `resume` is the owner's). `stenio dispatch status` says what it would start. |
@@ -33,9 +33,18 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 
 A sandboxed session is already joined (`hub join` returns its worker). It sees one task checkout
 and reaches the ledger through the supervisor: `status`, `backlog --query <text>`, `questions`,
-`claim`, `beat`, `event`, `handback`, `ask`, `release`, `merges`, `merge` and `stenio run publish`.
+`claim`, `beat`, `event`, `handback`, `ask`, `release`, `merges`, `merge`, `receipt --row <ID>
+--tree . -- <command>` (take it before `handback done`) and `stenio run publish` (the only way to
+publish). `stenio dispatch`, `digest` and `gate report` read the host: say their state is unknown.
 It cannot write queues or close rows. Work only a row this checkout and these limits allow; hand
 back or ask for anything else.
+
+Network: the public internet works (registries, GitHub, model APIs, documentation); localhost
+services, the LAN, the tailnet and metadata addresses do not, and that is not a fault to work
+around. Dependency caches persist between runs and are never the host's. A model endpoint on an
+internal address must be declared by the owner in `~/.config/stenio/run.toml`
+(`local_endpoints = ["127.0.0.1:8080"]`). Permission settings of a sandboxed harness come only from
+`~/.config/stenio/run/<harness>.json` (`hermes.yaml`), written by the owner; never write it.
 
 ## Join (once per session, keep the worker id)
 

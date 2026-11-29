@@ -236,8 +236,12 @@ impl Runner for IsolationRunner {
             .args(["run", "--harness", &harness.name, "--repo"])
             .arg(session.repo)
             .args(["--row", session.row, "--account", &harness.account])
-            .args(["--net", "proxy", "--timeout"])
+            .arg("--timeout")
             .arg((session.timeout_secs + BACKSTOP_SECS).to_string());
+        // A harness with listed hosts is kept to them; otherwise the public network.
+        if !harness.allow_hosts.is_empty() {
+            command.args(["--net", "proxy"]);
+        }
         for host in &harness.allow_hosts {
             command.args(["--allow-host", host]);
         }

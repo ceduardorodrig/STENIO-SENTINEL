@@ -199,35 +199,78 @@ pub fn run(
     let dir = dir
         .canonicalize()
         .map_err(|e| HubError::Usage(format!("--tree {}: {e}", dir.display())))?;
+    if command.is_empty() {
+        return Err(HubError::Usage("give a command after `--`".to_string()));
+    }
+    // A command that must not be stored is refused before it runs.
+    super::hygiene::check(&json!({"command": command}))?;
+    let payload = measure(&dir, command)?;
+    finish(book, worker, &name, payload)
+}
+
+fn finish(book: &mut Ledger<'_>, worker: &str, name: &str, payload: Value) -> HubResult<Value> {
+    book.put(worker, name, &payload)?;
+    let ok = payload["authoritative"] == json!(true) && payload["exit"] == json!(0);
+    let mut answer = payload;
+    answer["ok"] = json!(ok);
+    answer["row"] = json!(name);
+    Ok(answer)
+}
+
+/// A receipt whose command ran in a sandbox: the same holder rule, the measurement done by
+/// `execute` where the tree's own configuration cannot reach the host.
+pub fn run_with(
+    worker: &str,
+    row: &str,
+    dir: &Path,
+    command: &[String],
+    execute: impl FnOnce() -> Result<Value, String>,
+) -> HubResult<Value> {
+    let name = row_name(row)?;
+    let server = remote::declared()?;
+    let mut store;
+    let mut book = match &server {
+        Some(server) => Ledger::Served(server),
+        None => {
+            store = Store::open(&config::db_path()?)?;
+            Ledger::Local(&mut store)
+        }
+    };
+    book.check_holder(worker, &name)?;
+    super::hygiene::check(&json!({"command": command}))?;
+    let mut payload = execute().map_err(HubError::Usage)?;
+    check_shape(&payload)?;
+    // The supervisor names the tree and the command; the sandbox only reports the results.
+    payload["clone"] = json!(dir.display().to_string());
+    payload["command"] = json!(command);
+    payload["sandboxed"] = json!(true);
+    finish(&mut book, worker, &name, payload)
+}
+
+/// Runs `command` in `dir` between two fingerprints of the tree.
+pub fn measure(dir: &Path, command: &[String]) -> HubResult<Value> {
     let Some((program, args)) = command.split_first() else {
         return Err(HubError::Usage("give a command after `--`".to_string()));
     };
-    // A command that must not be stored is refused before it runs.
-    super::hygiene::check(&json!({"command": command}))?;
-    let before = snapshot(&dir)?;
+    let before = snapshot(dir)?;
     let out = Command::new(program)
         .args(args)
-        .current_dir(&dir)
+        .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| HubError::Usage(format!("cannot run {program}: {e}")))?;
-    let after = snapshot(&dir)?;
+    let after = snapshot(dir)?;
     let mut output = Sha256::new();
     output.update(out.stdout.len().to_le_bytes());
     output.update(&out.stdout);
     output.update(&out.stderr);
     let exit = out.status.code().unwrap_or(-1);
     let authoritative = before == after;
-    let payload = json!({
+    Ok(json!({
         "clone": dir.display().to_string(), "commit": after.commit, "tree_hash": after.tree,
         "hash_before": before.tree, "command": command, "exit": exit,
         "output_sha256": hex(&output.finalize()), "authoritative": authoritative,
-    });
-    book.put(worker, &name, &payload)?;
-    let mut answer = payload;
-    answer["ok"] = json!(authoritative && exit == 0);
-    answer["row"] = json!(name);
-    Ok(answer)
+    }))
 }
 
 fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
@@ -300,7 +343,13 @@ fn judge(receipt: &Value) -> HubResult<()> {
             again,
         ));
     }
-    let now = snapshot(Path::new(&text("clone")))?;
+    let clone = text("clone");
+    let now = if receipt["sandboxed"] == json!(true) {
+        // Git is not run on the host in a task directory: its configuration is the agent's.
+        crate::isolate::tree_of(Path::new(&clone)).map_err(HubError::Usage)?
+    } else {
+        snapshot(Path::new(&clone))?
+    };
     if now.commit != text("commit") || now.tree != text("tree_hash") {
         let what = if now.commit == text("commit") {
             "the working tree changed"
