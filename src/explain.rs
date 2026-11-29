@@ -1769,6 +1769,7 @@ fn all_explanations() -> impl Iterator<Item = &'static RuleExplanation> {
         .chain(crate::release_file_gate::EXPLANATIONS)
         .chain(crate::frappe_perm::explanations())
         .chain(crate::frappe::desk::explanations())
+        .chain(crate::sentinel::explain::EXPLANATIONS)
 }
 
 pub fn format_explanation_cli(exp: &RuleExplanation) -> String {
