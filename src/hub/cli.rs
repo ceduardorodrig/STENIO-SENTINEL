@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use super::config::{self, Config, WORKER_ENV};
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, hooks, ledger, merge, quota, receipt, remote, server,
-    skill, view,
+    HubError, HubResult, audit, backup, hooks, ledger, memory, merge, quota, receipt, remote,
+    route, server, skill, view,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -25,6 +25,13 @@ pub fn guide() -> String {
         .iter()
         .map(|d| format!("Installed skill drift (tell the owner): {d}\n"))
         .collect::<String>()
+        + &memory::section()
+}
+
+/// What a join also tells this machine's worker.
+fn delivered(mut joined: Value, harness: &str) -> Value {
+    joined["memory"] = json!(memory::digest(Some(harness)));
+    joined
 }
 
 #[derive(Parser, Debug)]
@@ -41,13 +48,13 @@ struct HubArgs {
 }
 
 #[derive(Args, Debug)]
-struct Who {
+pub struct Who {
     #[arg(long, help = "Worker id from `hub join` (or $STENIO_HUB_WORKER)")]
     worker: Option<String>,
 }
 
 impl Who {
-    fn id(&self) -> HubResult<String> {
+    pub(super) fn id(&self) -> HubResult<String> {
         if let Some(given) = config::worker_or_env(self.worker.as_deref()) {
             return Ok(given);
         }
@@ -390,6 +397,13 @@ enum Cmd {
     },
     /// The worker instructions
     Guide,
+    /// Shared memory: decisions, owner instructions and lessons for every harness
+    Memory {
+        #[command(subcommand)]
+        command: memory::Cmd,
+    },
+    /// Recommend a harness and model by size, risk, cost and quota (recommendation only)
+    Route(route::Request),
 }
 
 /// Seconds from `90`, `90s`, `20m` or `2h`.
@@ -488,12 +502,17 @@ fn execute(command: Cmd) -> HubResult<Value> {
             Ok(json!({"ok": found.is_empty(), "drift": found}))
         }
         Cmd::Guide => Ok(Value::String(guide())),
+        Cmd::Memory { command } => memory::run(command),
+        Cmd::Route(request) => route::run(&request),
         other => {
-            let joining = matches!(other, Cmd::Join { .. });
-            match remote::declared()? {
+            let joining = match &other {
+                Cmd::Join { harness, .. } => Some(harness.trim().to_lowercase()),
+                _ => None,
+            };
+            let answer = match remote::declared()? {
                 Some(server) => execute_remote(&server, other).map(|mut value| {
                     // The caller's own list is the one its gate enforces.
-                    if joining {
+                    if joining.is_some() {
                         let standing = super::exclusions::load();
                         value["exclusions"] = json!(standing.lines());
                         value["exclusions_source"] =
@@ -502,6 +521,10 @@ fn execute(command: Cmd) -> HubResult<Value> {
                     value
                 }),
                 None => execute_local(other),
+            };
+            match joining {
+                Some(harness) => answer.map(|value| delivered(value, &harness)),
+                None => answer,
             }
         }
     }
@@ -726,7 +749,11 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Backup { .. } => Err(HubError::Usage(
             "the ledger is served by a server: back it up and check it there".to_string(),
         )),
-        Cmd::Merge { .. } | Cmd::Merges { .. } | Cmd::Skill { .. } => Err(HubError::Usage(
+        Cmd::Merge { .. }
+        | Cmd::Merges { .. }
+        | Cmd::Skill { .. }
+        | Cmd::Memory { .. }
+        | Cmd::Route(_) => Err(HubError::Usage(
             "handled before the ledger is chosen".to_string(),
         )),
         Cmd::Guard | Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide => Err(HubError::Usage(
@@ -760,7 +787,11 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             },
         ),
         Cmd::Guard => Err(HubError::Usage("guard runs as a hook".to_string())),
-        Cmd::Merge { .. } | Cmd::Merges { .. } | Cmd::Skill { .. } => Err(HubError::Usage(
+        Cmd::Merge { .. }
+        | Cmd::Merges { .. }
+        | Cmd::Skill { .. }
+        | Cmd::Memory { .. }
+        | Cmd::Route(_) => Err(HubError::Usage(
             "handled before the ledger is chosen".to_string(),
         )),
         Cmd::Backup {

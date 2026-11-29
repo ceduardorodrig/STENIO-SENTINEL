@@ -1,0 +1,75 @@
+# Central declaration of model routing (`stenio hub route`). This copy is embedded in the engine;
+# a host overrides it with the file named by STENIO_ROUTING_CONFIG, or with
+# $XDG_CONFIG_HOME/stenio/routing.toml (default ~/.config/stenio/routing.toml). An override
+# replaces the whole file. The answer is a recommendation and grants nothing.
+
+# Accounts that are used only when no other adequate candidate exists (owner, 2026-11-29: spare
+# the Claude account).
+spare_accounts = ["anthropic"]
+
+# A live model catalogue, relative to the vault: the lines between
+# `<!-- BEGIN GENERATED:<marker> -->` and `<!-- END GENERATED:<marker> -->`. A candidate of
+# `account` that is not listed there is excluded; listed models without a candidate are reported.
+[catalogue]
+account = "opencode-go"
+file = "governance/opencode-models.md"
+marker = "opencode-go-catalog"
+
+# `level`: the hardest work the model is trusted with (1 small or low risk, 2 medium, 3 large or
+# high risk). A task needs the higher of its size level and its risk level. `cost`: relative price,
+# lower is cheaper (output price per million tokens where the catalogue publishes one).
+[[candidate]]
+harness = "opencode"
+account = "opencode-go"
+model = "mimo-v2.6-flash"
+level = 1
+cost = 0.3
+
+[[candidate]]
+harness = "opencode"
+account = "opencode-go"
+model = "deepseek-v4.1-flash"
+level = 1
+cost = 0.7
+
+[[candidate]]
+harness = "opencode"
+account = "opencode-go"
+model = "deepseek-v4-pro"
+level = 2
+cost = 2.0
+
+[[candidate]]
+harness = "opencode"
+account = "opencode-go"
+model = "glm-5.3"
+level = 3
+cost = 4.4
+
+[[candidate]]
+harness = "antigravity"
+account = "antigravity"
+model = "default"
+level = 2
+cost = 3.0
+
+[[candidate]]
+harness = "claude-code"
+account = "anthropic"
+model = "haiku"
+level = 1
+cost = 5.0
+
+[[candidate]]
+harness = "claude-code"
+account = "anthropic"
+model = "sonnet"
+level = 2
+cost = 15.0
+
+[[candidate]]
+harness = "claude-code"
+account = "anthropic"
+model = "opus"
+level = 3
+cost = 25.0
