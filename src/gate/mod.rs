@@ -313,8 +313,8 @@ fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
     lines.extend(decision.notes.iter().cloned());
     let first = decision.denied.first().map_or(PUBLISH, |f| f.rule);
     let way = if first == MERGE {
-        "open the pull request, leave it open and report it (a declared release flow holds the \
-         release: claim of the repository), or "
+        "open the pull request and merge it with `stenio hub merge --repo <owner/name> --pr <n>` \
+         (it checks the tests and records who merged); if it refuses, leave it open and report, or "
             .to_string()
     } else if first == PUBLISH {
         "claim the lease of this target first (stenio hub claim --worker <id> release:<name>, \

@@ -289,7 +289,7 @@ fn renew_served(
     let agent = agent_of(cfg, payload);
     let said = join_report(payload);
     // A join is reported once, so it is never throttled; each sub-agent has its own interval.
-    let edits = !edited_files(&payload).is_empty();
+    let edits = !edited_files(payload).is_empty();
     if !beat_due(cfg, &format!("{key}{agent}")) && said.is_none() && !edits {
         return Ok(());
     }
@@ -302,8 +302,8 @@ fn renew_served(
         if let Err(e) = server.call("hub_beat", request) {
             eprintln!("stenio hub beat ({worker}): {e}");
         }
-        if snapshot_due(cfg, &payload, &worker)
-            && let Err(e) = snapshot_served(&server, &payload, &worker)
+        if snapshot_due(cfg, payload, &worker)
+            && let Err(e) = snapshot_served(&server, payload, &worker)
         {
             eprintln!("stenio hub beat ({worker}): {e}");
         }
@@ -337,7 +337,13 @@ const DIRTY_LIMIT: usize = 100;
 fn tree_state(clone: &str) -> Option<Value> {
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
-            .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", clone])
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                clone,
+            ])
             .args(args)
             .stdin(std::process::Stdio::null())
             .output()
@@ -349,10 +355,12 @@ fn tree_state(clone: &str) -> Option<Value> {
     let status = git(&["status", "--porcelain"])?;
     let line = |args: &[&str]| git(args).map(|s| s.trim().to_string());
     let dirty: Vec<&str> = status.lines().collect();
-    Some(json!({"clone": clone, "branch": line(&["branch", "--show-current"]),
+    Some(
+        json!({"clone": clone, "branch": line(&["branch", "--show-current"]),
         "head": line(&["rev-parse", "--verify", "--quiet", "HEAD"]),
         "dirty": dirty.iter().take(DIRTY_LIMIT).collect::<Vec<_>>(),
-        "dirty_total": dirty.len()}))
+        "dirty_total": dirty.len()}),
+    )
 }
 
 /// The automatic checkpoint of the claimed trees. Only the tool name of the call is kept: its

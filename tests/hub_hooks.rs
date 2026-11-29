@@ -475,13 +475,28 @@ fn an_expired_lease_hands_the_successor_what_the_hook_saw() -> Fallible {
     let f = Fixture::new("auto")?;
     let clone = f.0.join("clone");
     fs::create_dir_all(&clone)?;
-    let git = |args: &[&str]| Command::new("git").arg("-C").arg(&clone).args(args).status();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(args)
+            .status()
+    };
     assert!(git(&["init", "-q", "-b", "wave/x"])?.success());
     let tree = format!("tree:{}", clone.display());
     let dead = f.join("agy-dead")?;
     assert_eq!(
         f.run(
-            &["hub", "claim", "--worker", &dead, "row:GB-001", &tree, "--ttl", "3s"],
+            &[
+                "hub",
+                "claim",
+                "--worker",
+                &dead,
+                "row:GB-001",
+                &tree,
+                "--ttl",
+                "3s"
+            ],
             ""
         )?
         .code,
@@ -494,7 +509,16 @@ fn an_expired_lease_hands_the_successor_what_the_hook_saw() -> Fallible {
     std::thread::sleep(Duration::from_millis(3200));
     let next = f.join("s-next")?;
     let taken = f.run(
-        &["hub", "claim", "--worker", &next, "row:GB-001", "--ttl", "3s", "--json"],
+        &[
+            "hub",
+            "claim",
+            "--worker",
+            &next,
+            "row:GB-001",
+            "--ttl",
+            "3s",
+            "--json",
+        ],
         "",
     )?;
     let said: Value = serde_json::from_str(taken.out.trim())?;
@@ -526,14 +550,24 @@ fn a_written_checkpoint_stays_ahead_of_the_automatic_one() -> Fallible {
     let tree = format!("tree:{}", clone.display());
     let first = f.join("s-first")?;
     let claimed = f.run(
-        &["hub", "claim", "--worker", &first, &tree, "--ttl", "3s", "--json"],
+        &[
+            "hub", "claim", "--worker", &first, &tree, "--ttl", "3s", "--json",
+        ],
         "",
     )?;
     let fence = serde_json::from_str::<Value>(claimed.out.trim())?["fence"].to_string();
     let written = f.run(
         &[
-            "hub", "event", "--worker", &first, "--type", "checkpoint", "--fence", &fence,
-            "--next-step", "run the tests",
+            "hub",
+            "event",
+            "--worker",
+            &first,
+            "--type",
+            "checkpoint",
+            "--fence",
+            &fence,
+            "--next-step",
+            "run the tests",
         ],
         "",
     )?;
@@ -545,12 +579,18 @@ fn a_written_checkpoint_stays_ahead_of_the_automatic_one() -> Fallible {
     std::thread::sleep(Duration::from_millis(3200));
     let next = f.join("s-next")?;
     let taken = f.run(
-        &["hub", "claim", "--worker", &next, &tree, "--ttl", "3s", "--json"],
+        &[
+            "hub", "claim", "--worker", &next, &tree, "--ttl", "3s", "--json",
+        ],
         "",
     )?;
     let said: Value = serde_json::from_str(taken.out.trim())?;
     let told = &said["takeover"][0];
-    assert_eq!(told["checkpoint"]["next_step"], "run the tests", "{}", taken.out);
+    assert_eq!(
+        told["checkpoint"]["next_step"], "run the tests",
+        "{}",
+        taken.out
+    );
     assert_eq!(told["automatic_checkpoint"]["automatic"], true);
     Ok(())
 }

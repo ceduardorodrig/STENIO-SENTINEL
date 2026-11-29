@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::config::Config;
+use super::merge;
 use super::resource::{self, Resource};
 use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
 use super::{
@@ -348,6 +349,24 @@ pub fn dispatch(
                 Ok(json!({"ok": true}))
             });
         }
+        "merge_context" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            return merge::context(&mut store, &worker, &required(&args, "repo")?);
+        }
+        "merge_record" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            let body = args.get("body").cloned().unwrap_or(Value::Null);
+            return merge::record(
+                &mut store,
+                &worker,
+                &required(&args, "repo")?,
+                &required(&args, "kind")?,
+                &body,
+            );
+        }
+        "merges" => return merge::history(&mut store, text(&args, "repo").as_deref()),
         "held_trees" => {
             let worker = required(&args, "worker")?;
             own_worker(&mut store, client, &worker)?;
