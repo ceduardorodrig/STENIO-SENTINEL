@@ -169,6 +169,28 @@ fn a_named_missing_ledger_does_not_free_the_queue() -> Fallible {
 }
 
 #[test]
+fn a_host_without_a_ledger_does_not_release() -> Fallible {
+    let f = Fixture::new("norelease", &shipped())?;
+    let repo = f.0.join("repo");
+    fs::create_dir_all(&repo)?;
+    let out = f
+        .command()
+        .arg("release-engine")
+        .args(["--tag", "v0.0.1", "--repo"])
+        .arg(&repo)
+        .output()?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("FAIL lease"), "{said}");
+    assert!(said.contains("no ledger"), "{said}");
+    Ok(())
+}
+
+#[test]
 fn a_hidden_change_and_a_finished_row_are_refused() -> Fallible {
     let f = Fixture::new("receipt", &shipped())?;
     let w = f.join()?;
