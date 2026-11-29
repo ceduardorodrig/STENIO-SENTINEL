@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use super::config::{Attempts, Config};
 use super::resource::{self, Resource};
 use super::store::{NewEvent, Store, append, next_counter};
-use super::{HubError, HubResult, iso, now_ms, quota};
+use super::{HubError, HubResult, grant, iso, now_ms, quota};
 use crate::backlog::queue_index::{present_queues, row_line};
 
 pub const VERDICTS: [&str; 5] = ["done", "partial", "blocked", "needs-owner", "failed"];
@@ -1089,21 +1089,37 @@ pub fn reset_attempts(store: &mut Store, row: &str, reason: &str, owner: bool) -
         return Err(HubError::Usage("--reason must not be empty".to_string()));
     }
     let row = resource::row_id(row)?;
+    grant::unsigned_allowed(store, grant::RESET)?;
     sweep_now(store)?;
-    store.write(|tx| {
-        let before = row_attempts(tx, &row)?;
-        append(
-            tx,
-            NewEvent {
-                worker: "",
-                run: None,
-                kind: "attempts_reset",
-                resource: &format!("row:{row}"),
-                payload: json!({"reason": reason, "attempts": before}),
-            },
-        )?;
-        Ok(json!({"ok": true, "row": row, "attempts_cleared": before}))
-    })
+    let before = store.write(|tx| reset_tx(tx, &row, reason, None))?;
+    grant::notice_unsigned(store, &format!("Attempts of {row} reset"));
+    Ok(json!({"ok": true, "row": row, "attempts_cleared": before}))
+}
+
+/// Resets inside the caller's transaction and returns the attempts it cleared; `signed` names
+/// the grant that carries the act.
+pub(super) fn reset_tx(
+    tx: &Connection,
+    row: &str,
+    reason: &str,
+    signed: Option<&str>,
+) -> HubResult<u32> {
+    let before = row_attempts(tx, row)?;
+    let mut payload = json!({"reason": reason, "attempts": before});
+    if let Some(id) = signed {
+        payload["grant"] = json!(id);
+    }
+    append(
+        tx,
+        NewEvent {
+            worker: "",
+            run: None,
+            kind: "attempts_reset",
+            resource: &format!("row:{row}"),
+            payload,
+        },
+    )?;
+    Ok(before)
 }
 
 fn stale_fence(resource: &str, latest: Option<&Claim>, fence: i64) -> HubError {
@@ -1686,44 +1702,60 @@ pub fn answer(store: &mut Store, id: i64, text: &str, via: &str) -> HubResult<Va
     if text.trim().is_empty() {
         return Err(HubError::Usage("--text must not be empty".to_string()));
     }
-    store.write(|tx| {
-        let found: Option<(String, Option<String>, Option<String>)> = tx
-            .query_row(
-                "SELECT state, row, run FROM questions WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((state, row, run)) = found else {
-            return Err(HubError::refused(
-                "unknown_question",
-                format!("question {id} does not exist"),
-                "stenio hub questions",
-            ));
-        };
-        if state != "waiting" {
-            return Err(HubError::refused(
-                "answered",
-                format!("question {id} is already {state}"),
-                "stenio hub questions",
-            ));
-        }
-        tx.execute(
-            "UPDATE questions SET state = 'answered', answer = ?1, answered_via = ?2, \
-             answered = ?3 WHERE id = ?4",
-            params![text, via, now_ms(), id],
-        )?;
-        let name = row.map(|r| format!("row:{r}")).unwrap_or_default();
-        append(
-            tx,
-            NewEvent {
-                worker: "",
-                run: run.as_deref(),
-                kind: "answer",
-                resource: &name,
-                payload: json!({"id": id, "answer": text, "via": via}),
-            },
-        )?;
-        Ok(json!({"ok": true, "question": id, "state": "answered"}))
-    })
+    grant::unsigned_allowed(store, grant::ANSWER)?;
+    store.write(|tx| answer_tx(tx, id, text, via, None))?;
+    grant::notice_unsigned(store, &format!("Question {id} answered"));
+    Ok(json!({"ok": true, "question": id, "state": "answered"}))
+}
+
+/// Records an answer inside the caller's transaction; `signed` names the grant that carries it.
+pub(super) fn answer_tx(
+    tx: &Connection,
+    id: i64,
+    text: &str,
+    via: &str,
+    signed: Option<&str>,
+) -> HubResult<()> {
+    let found: Option<(String, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT state, row, run FROM questions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((state, row, run)) = found else {
+        return Err(HubError::refused(
+            "unknown_question",
+            format!("question {id} does not exist"),
+            "stenio hub questions",
+        ));
+    };
+    if state != "waiting" {
+        return Err(HubError::refused(
+            "answered",
+            format!("question {id} is already {state}"),
+            "stenio hub questions",
+        ));
+    }
+    tx.execute(
+        "UPDATE questions SET state = 'answered', answer = ?1, answered_via = ?2, \
+         answered = ?3 WHERE id = ?4",
+        params![text, via, now_ms(), id],
+    )?;
+    let name = row.map(|r| format!("row:{r}")).unwrap_or_default();
+    let mut payload = json!({"id": id, "answer": text, "via": via});
+    if let Some(grant) = signed {
+        payload["grant"] = json!(grant);
+    }
+    append(
+        tx,
+        NewEvent {
+            worker: "",
+            run: run.as_deref(),
+            kind: "answer",
+            resource: &name,
+            payload,
+        },
+    )?;
+    Ok(())
 }

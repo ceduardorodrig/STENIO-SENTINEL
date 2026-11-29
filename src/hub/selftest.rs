@@ -138,6 +138,8 @@ fn budget(dir: &Path, faults: Faults) -> HubResult<bool> {
     if !matches!(over, Err(e) if e.code() == "attempts") {
         return Ok(false);
     }
+    // The self-test judges the engine, not the signer file of this host.
+    store.trust = Default::default();
     ledger::reset_attempts(&mut store, "GB-001", "self-test", true)?;
     Ok(claim_row(&mut store, &cfg, &worker, 60).is_ok())
 }
@@ -209,4 +211,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             case("chain", tamper_evident),
         ),
     ]
+    .into_iter()
+    .chain(super::grant_fixture::self_test_cases())
+    .collect()
 }

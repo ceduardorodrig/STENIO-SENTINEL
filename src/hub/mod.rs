@@ -10,6 +10,7 @@
 //! process of the same Unix user can open the file, so the chain detects edits, it does not
 //! prevent them.
 
+pub mod approve;
 pub mod audit;
 pub mod backup;
 pub mod cli;
@@ -17,6 +18,11 @@ pub mod config;
 pub mod digest;
 pub mod dispatch;
 pub mod exclusions;
+pub mod grant;
+pub mod grant_cli;
+mod grant_fixture;
+#[cfg(test)]
+mod grant_test;
 pub mod guard;
 pub mod hooks;
 pub mod hygiene;
@@ -24,6 +30,7 @@ pub mod ledger;
 pub mod mcp;
 pub mod memory;
 pub mod merge;
+mod notify;
 pub mod quota;
 pub mod receipt;
 pub mod remote;
@@ -31,6 +38,7 @@ pub mod resource;
 pub mod route;
 mod selftest;
 pub mod server;
+pub mod signers;
 pub mod skill;
 pub mod store;
 pub mod view;
@@ -128,6 +136,8 @@ impl std::fmt::Display for HubError {
         }
     }
 }
+
+impl std::error::Error for HubError {}
 
 impl From<rusqlite::Error> for HubError {
     fn from(e: rusqlite::Error) -> Self {

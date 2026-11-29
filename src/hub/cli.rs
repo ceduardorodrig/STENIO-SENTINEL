@@ -6,10 +6,11 @@ use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use super::config::{self, Config, WORKER_ENV};
+use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, hooks, ledger, memory, merge, quota, receipt, remote,
-    route, server, skill, view,
+    HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, quota, receipt,
+    remote, route, server, skill, view,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -284,6 +285,11 @@ enum Cmd {
         options: Vec<String>,
         #[arg(long)]
         recommend: Option<String>,
+    },
+    /// Signed owner grants: off until the owner enrolls a signer (`grant guide`)
+    Grant {
+        #[command(subcommand)]
+        command: GrantCmd,
     },
     /// Owner only, at a terminal: give a row a new attempt budget
     ResetAttempts {
@@ -658,6 +664,7 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             send("attempts_reset", json!({"row": row, "reason": reason}))
         }
         Cmd::Questions { all, cursor } => send("questions", json!({"all": all, "cursor": cursor})),
+        Cmd::Grant { command } => command.run(send),
         local @ Cmd::Backlog { .. } => execute_local(local),
         Cmd::Receipt {
             who,
@@ -948,6 +955,11 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             ledger::reset_attempts(&mut open()?, &row, &reason, std::io::stdin().is_terminal())
         }
         Cmd::Questions { all, cursor } => view::questions_view(&mut open()?, all, cursor),
+        Cmd::Grant { command } => command.run(|op, args| {
+            let args = args.as_object().cloned().unwrap_or_default();
+            let args = args.into_iter().filter(|(_, v)| !v.is_null()).collect();
+            grant::operate(&mut open()?, op, &args)
+        }),
         Cmd::Backlog {
             id,
             query,

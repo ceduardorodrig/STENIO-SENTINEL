@@ -893,6 +893,27 @@ pub fn audit_stenio_integrity(stenio_src_dir: &Path) -> GuardianReport {
             ],
         ),
         (
+            "hub/signers.rs",
+            &[
+                "/etc/stenio-hub/owner-signers.toml",
+                "grant@stenio",
+                "require_flags(flags)?",
+                "is not owned by uid",
+                "writable by group or others",
+            ],
+        ),
+        (
+            "hub/grant.rs",
+            &[
+                "WHERE id = ?5 AND state = 'pending'",
+                "WHERE id = ?2 AND state = 'approved'",
+                "owner_grant_required",
+                "GATE-SECRET",
+            ],
+        ),
+        ("hub/quota.rs", &["grant::unsigned_allowed"]),
+        ("hub/ledger.rs", &["grant::unsigned_allowed"]),
+        (
             "secrets_guard.rs",
             &[
                 "credential_shaped_name",

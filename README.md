@@ -308,6 +308,15 @@ remote = "forge.example/owner/repo"
 reason = "deployment source"
 ```
 
+### Signed owner grants (`stenio hub grant`)
+
+Off until the owner enrolls a signer in a root-owned `owner-signers.toml`; then an agent can ask for
+one owner act (quota override, answer, attempt reset, gate override, release without claim) and the
+owner signs the exact bytes with an SSH key or a passkey. A grant has a scope, expires, is used once
+and is verified again by `hub audit`. With `enforce = true` a terminal or the owner client role no
+longer suffices. It does not stop whoever can become root on the verifying host. Steps:
+`stenio hub grant guide` (source `src/hub/owner-grants.md`).
+
 ## 🔍 Built-in Rule Catalog & Scopes
 
 | Rule ID | Category | Severity | Description |

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use super::store::{self, Event, GENESIS, Store};
-use super::{HubResult, ledger, view};
+use super::{HubResult, grant, ledger, view};
 
 /// Longest list of problems returned; the count is always complete.
 const SHOWN: usize = 20;
@@ -305,6 +305,7 @@ fn compare_meta(conn: &Connection, events: &[Event], replay: &Replay) -> HubResu
 /// Verifies the ledger. `ok` is false on any integrity problem and, with `require_final`, while
 /// a row of the run has no final state.
 pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubResult<Value> {
+    let trust = store.trust.clone();
     store.read(|conn| {
         let events = store::events(conn)?;
         let head = store::meta(conn, "head_seq")?.zip(store::meta(conn, "head_hash")?);
@@ -322,6 +323,7 @@ pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubRe
         problems.extend(compare_results(conn, &replay)?);
         problems.extend(compare_questions(conn, &replay)?);
         problems.extend(compare_meta(conn, &events, &replay)?);
+        problems.extend(grant::audit(conn, &trust)?);
         let mut rows = Vec::new();
         if let Some(run) = run {
             for row in ledger::run_rows(conn, run)? {
