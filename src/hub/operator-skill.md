@@ -1,6 +1,6 @@
 ---
 name: stenio-operator
-description: Use for any plain-language request about agent work, in Portuguese or English - continue ("continue o backlog", "segue a fila"), status ("what is happening", "o que está acontecendo", "quem está fazendo o quê"), pause or stop ("pare", "para tudo", "stop"), resume, "what needs me" ("o que precisa de mim"), explain a block, answer or decide, merge or publish, undo ("desfaz"). Points to the Stenio operator guide.
+description: Use for any plain-language request about agent work, in any language (the owner writes Portuguese or English) - continue the backlog, what is happening, who is doing what, pause or stop, resume, what needs me, explain a block, answer or decide, merge or publish, undo. Points to the Stenio operator guide.
 ---
 
 # Stenio operator

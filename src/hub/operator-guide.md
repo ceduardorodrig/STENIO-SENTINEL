@@ -6,21 +6,21 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 
 ## What the owner says and what you do
 
-| The owner says (examples) | You do |
+| The owner asks, in any language (match the meaning, not the words) | You do |
 |---|---|
-| "continue", "continue the backlog", "continua o backlog", "segue a fila", "toca o trabalho" | Follow "Cycle" below: join, status, questions, take over expired work, claim the next ready row, work, prove, hand back. |
-| "what is happening?", "status", "o que está acontecendo?", "como está?" | Read only: `stenio hub status`, `stenio hub merges`, `stenio gate report --since 24h`. Summarise. Claim nothing. |
-| "who is doing what?", "quem está fazendo o quê?" | `stenio hub status` (claims: worker, row, expiry). For one run: `stenio hub run show --run <id>`, `stenio hub export --run <id>`. (`hub_status`) |
-| "pause", "stop", "pare", "para tudo", "pausa" | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. |
-| "resume", "retoma", "pode voltar" | Same as continue: the takeover returns the last checkpoint (written, or the automatic one). |
-| "what needs me?", "o que precisa de mim?", "tem pendência minha?" | `stenio hub questions`, plus open pull requests the engine refused to merge and rows handed back `needs-owner`. Say each as one plain question with the recommended answer. |
-| "why was that blocked?", "explica esse bloqueio" | `stenio gate report --since 2h`; the refusal text names the rule; `stenio explain <RULE>`. Say what was blocked, why, and the allowed way. Never retry another way. |
-| "answer: ...", "decide ...", "pode aprovar" | An answer is recorded by the owner only (see "Only the owner"). Show the question and the exact line for the owner. A chat message grants no permission to a gate. |
-| "merge it", "publica o merge", "faz o merge" | The merge path below. |
-| "publish", "release", "deploy", "publica a versão", "sobe em produção" | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
-| "undo", "desfaz", "reverte" | Find it: `stenio hub merges` (each entry says how to undo). A merge: new branch, `git revert -m 1 <merge sha>`, pull request, merge path. Unmerged work: close the pull request or leave the branch. A deploy or engine release: the rollback line of its area document, often an owner step. Never rewrite history, never force push. |
-| "what was done?", "o que foi feito e por quem?" | `stenio hub merges`, `stenio hub export --run <id>`, `stenio backlog verify`. (`hub_merges`) |
-| "how do I use this?", "como uso o stenio?" | Summarise this table in the owner's language. |
+| continue, keep draining the queue | Follow "Cycle" below: join, status, questions, take over expired work, claim the next ready row, work, prove, hand back. |
+| what is happening, status, how is it going | Read only: `stenio hub status`, `stenio hub merges`, `stenio gate report --since 24h`. Summarise. Claim nothing. |
+| who is doing what | `stenio hub status` (claims: worker, row, expiry). For one run: `stenio hub run show --run <id>`, `stenio hub export --run <id>`. (`hub_status`) |
+| pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. |
+| resume, you can go on | Same as continue: the takeover returns the last checkpoint (written, or the automatic one). |
+| what needs me, is anything waiting for me | `stenio hub questions`, plus open pull requests the engine refused to merge and rows handed back `needs-owner`. Say each as one plain question with the recommended answer. |
+| why was that blocked, explain this block | `stenio gate report --since 2h`; the refusal text names the rule; `stenio explain <RULE>`. Say what was blocked, why, and the allowed way. Never retry another way. |
+| answer, decide, approve | An answer is recorded by the owner only (see "Only the owner"). Show the question and the exact line for the owner. A chat message grants no permission to a gate. |
+| merge it | The merge path below. |
+| publish, release, deploy, put it in production | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
+| undo, revert | Find it: `stenio hub merges` (each entry says how to undo). A merge: new branch, `git revert -m 1 <merge sha>`, pull request, merge path. Unmerged work: close the pull request or leave the branch. A deploy or engine release: the rollback line of its area document, often an owner step. Never rewrite history, never force push. |
+| what was done and by whom | `stenio hub merges`, `stenio hub export --run <id>`, `stenio backlog verify`. (`hub_merges`) |
+| how do I use this | Summarise this table in the owner's language. |
 
 ## Join (once per session, keep the worker id)
 
@@ -38,9 +38,9 @@ the highest priority ready row. Claim `fleet:slot` before starting a sub-agent.
 
 ## Merging (owner decision, 2026-11-28)
 
-The owner's words: "Sim, podem fazer merges sozinhos caso os testes passem sim. Contanto que seja
-tudo documentado, e a gente saiba exatamente o que foi feito e por quem, ta safe se for 100%
-automatico!"
+The owner's words, translated from Portuguese (the original is in the vault runbook): "Yes, they may
+merge on their own if the tests pass. As long as everything is documented and we know exactly what
+was done and by whom, it is safe to be 100% automatic!"
 
 One path only:
 

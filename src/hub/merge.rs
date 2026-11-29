@@ -1,8 +1,8 @@
 //! The one sanctioned way for an agent to merge (`stenio hub merge`).
 //!
-//! Owner decision, 2026-11-28, verbatim: "Sim, podem fazer merges sozinhos caso os testes passem
-//! sim. Contanto que seja tudo documentado, e a gente saiba exatamente o que foi feito e por quem,
-//! ta safe se for 100% automatico!"
+//! Owner decision, 2026-11-28 (translated): "Yes, they may merge on their own if the tests pass.
+//! As long as everything is documented and we know exactly what was done and by whom, it is safe
+//! to be 100% automatic!"
 //!
 //! The engine verifies the facts itself, refuses on anything it cannot read, pins the merge to the
 //! verified head, and records who merged what. Merging is not deploying. Raw merges stay denied by
