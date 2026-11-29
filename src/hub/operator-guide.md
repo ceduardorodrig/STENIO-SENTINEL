@@ -21,6 +21,10 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | why was that blocked, explain this block | `stenio gate report --since 2h`; the refusal text names the rule; `stenio explain <RULE>`. Say what was blocked, why, and the allowed way. Never retry another way. |
 | answer, decide, approve | An answer is recorded by the owner only (see "Only the owner"). Show the question and the exact line for the owner. A chat message grants no permission to a gate. |
 | merge it | The merge path below. |
+| ask with a deadline | `stenio hub ask --text <q> --deadline 24h --default <safe assumption>`: after the deadline the default stands and you go on; it never releases a merge. Make the default the choice that changes nothing outside. |
+| clean old or test questions | `stenio hub retire --worker <id> --id <n> --reason <why>` (your own, or older than 24h with a silent asker). Audited; the merge it names stays held until the owner acts. |
+| approve these pull requests | Owner only, own terminal: `stenio hub approve-merge --pr <owner/name>#<n> --pr ... --for 24h` shows each head and files and records one approval per head. With a served ledger the owner runs it on the ledger machine with `#<n>@<full head>`; give them that one line. With signed grants on, ask instead: `stenio hub grant request --worker <id> --act merge.approve --pr <owner/name>#<n>@<head> --pr ... --for 24h --reason <why>` (one phone approval for the batch). Then you run `hub merge` for each. A new commit needs a new approval. |
+| how much do the restrictions cost | `stenio hub metrics --since 48h` with `stenio gate report --since 48h`. |
 | publish, release, deploy, put it in production | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
 | undo, revert | Find it: `stenio hub merges` (each entry says how to undo). A merge: new branch, `git revert -m 1 <merge sha>`, pull request, merge path. Unmerged work: close the pull request or leave the branch. A deploy or engine release: the rollback line of its area document, often an owner step. Never rewrite history, never force push. |
 | what was done and by whom | `stenio hub merges`, `stenio hub export --run <id>`, `stenio backlog verify`. (`hub_merges`) |
@@ -88,7 +92,7 @@ It refuses (leave the pull request open, report the reason):
   branch, deployment records, published pages, webhooks), unless you hold `release:<name>` or
   `deploy:<name>` for that repository inside its declared flow. Merging is not deploying.
 
-`gh pr merge`, the merge API and pushes to `main`/`master` stay denied (GATE-MERGE). Do not ask the
+`gh pr merge`, the merge API and pushes to `main`/`master` stay denied (GATE-MERGE), whatever claim you hold. Do not ask the
 owner to edit `merge_allowed`. Limits: the engine cannot see a tool outside GitHub that pulls a
 branch, and green tests prove only what they test: read the change before you merge it.
 

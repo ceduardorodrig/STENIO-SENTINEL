@@ -172,6 +172,7 @@ pub fn sweep(conn: &Connection) -> HubResult<usize> {
     for claim in &due {
         end_claim(conn, claim, EXPIRED, None)?;
     }
+    super::owner::apply_defaults(conn, now_ms())?;
     Ok(due.len())
 }
 
@@ -217,6 +218,24 @@ pub fn bind_agent(conn: &Connection, worker: &str, agent: &str) -> HubResult<()>
 /// Whether a worker joined with a harness session.
 pub fn session_bound(conn: &Connection, worker: &str) -> HubResult<bool> {
     Ok(super::store::meta(conn, &session_key(worker))?.is_some())
+}
+
+/// Workers (and their recorded session) that joined at or after `since` and that no hook has
+/// bound to a sub-agent yet.
+pub fn unseen_joins(conn: &Connection, since: i64) -> HubResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT w.id, s.value FROM workers w \
+         JOIN meta s ON s.key = 'session:' || w.id \
+         WHERE w.joined >= ?1 AND NOT EXISTS \
+           (SELECT 1 FROM meta a WHERE a.key = 'agent:' || w.id)",
+    )?;
+    let rows = stmt.query_map([since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Replaces the session of a worker by the one its harness reports in the hook payload.
+pub fn bind_session(conn: &Connection, worker: &str, session: &str) -> HubResult<()> {
+    super::store::set_meta(conn, &session_key(worker), session)
 }
 
 /// The workers bound to a harness session.
@@ -1647,6 +1666,9 @@ pub struct Question {
     pub text: String,
     pub options: Vec<String>,
     pub recommendation: Option<String>,
+    /// Seconds until `fallback` is assumed; given together with it or not at all.
+    pub deadline_secs: Option<u64>,
+    pub fallback: Option<String>,
 }
 
 pub fn ask(store: &mut Store, request: &Question) -> HubResult<Value> {
@@ -1654,6 +1676,18 @@ pub fn ask(store: &mut Store, request: &Question) -> HubResult<Value> {
         return Err(HubError::Usage("--text must not be empty".to_string()));
     }
     let row = request.row.as_deref().map(resource::row_id).transpose()?;
+    let terms = match (request.deadline_secs, request.fallback.as_deref()) {
+        (None, None) => None,
+        (Some(secs @ 60..=2_592_000), Some(fallback)) if !fallback.trim().is_empty() => {
+            Some((now_ms() + (secs as i64) * 1000, fallback))
+        }
+        _ => {
+            return Err(HubError::Usage(
+                "give --deadline (60s to 720h) together with --default <what you will assume>"
+                    .to_string(),
+            ));
+        }
+    };
     store.write(|tx| {
         let who = worker(tx, &request.worker)?;
         let run = match &row {
@@ -1678,6 +1712,9 @@ pub fn ask(store: &mut Store, request: &Question) -> HubResult<Value> {
             ],
         )?;
         let id = tx.last_insert_rowid();
+        if let Some((deadline, fallback)) = terms {
+            super::owner::set_terms(tx, id, deadline, fallback)?;
+        }
         let name = row.as_ref().map(|r| format!("row:{r}")).unwrap_or_default();
         append(
             tx,
@@ -1687,7 +1724,8 @@ pub fn ask(store: &mut Store, request: &Question) -> HubResult<Value> {
                 kind: "question",
                 resource: &name,
                 payload: json!({"id": id, "text": request.text, "options": request.options,
-                    "recommendation": request.recommendation}),
+                    "recommendation": request.recommendation,
+                    "deadline": terms.map(|t| super::iso(t.0)), "default": request.fallback}),
             },
         )?;
         touch(tx, &who.id)?;

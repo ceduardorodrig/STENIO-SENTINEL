@@ -31,6 +31,7 @@ pub mod mcp;
 pub mod memory;
 pub mod merge;
 mod notify;
+pub mod owner;
 pub mod quota;
 pub mod receipt;
 pub mod remote;

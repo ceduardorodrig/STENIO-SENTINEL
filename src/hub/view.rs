@@ -393,6 +393,7 @@ pub fn quota_view(store: &mut Store, cfg: &Config, cursor: usize) -> HubResult<V
 }
 
 pub fn questions_view(store: &mut Store, all: bool, cursor: usize) -> HubResult<Value> {
+    ledger::sweep_now(store)?;
     let found = store.read(|conn| questions(conn, !all))?;
     let (page, next) = paginate(found, cursor);
     Ok(json!({"ok": true, "items": page, "next_cursor": next}))

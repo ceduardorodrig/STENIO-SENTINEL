@@ -50,6 +50,7 @@ fn ask(f: &Fixture, store: &mut Store) -> HubResult<i64> {
             text: "merge it?".to_string(),
             options: vec!["yes".to_string(), "no".to_string()],
             recommendation: Some("no".to_string()),
+            ..Default::default()
         },
     )?;
     reply["question"]

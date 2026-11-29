@@ -216,7 +216,13 @@ pub fn tree_refusal(conn: &Connection, path: &str, mine: &[String]) -> HubResult
                     claim.holder,
                     super::iso(claim.expires)
                 ),
-                "work in your own tree, or wait or ask the holder (stenio hub status)",
+                format!(
+                    "if {0} is you (you made that claim), your join named another session: run \
+                     `stenio hub release --worker {0} --fence {1}`, `stenio hub join --harness \
+                     <h> --session \"$CLAUDE_CODE_SESSION_ID\"` (your harness's variable), then \
+                     claim again; else work in your own tree (stenio hub status)",
+                    claim.holder, claim.fence
+                ),
             )
             .with("resource", claim.resource.clone())
             .with("holder", claim.holder.clone())
