@@ -827,6 +827,16 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                     told["checkpoint_by"] = json!(by.id);
                     told["checkpoint_host"] = json!(by.host);
                 }
+                // GB-480: what the heartbeat hook saw. A written checkpoint stays first.
+                if let Some((seen, by)) = last_automatic(tx, &name)? {
+                    if told["checkpoint"].is_null() {
+                        told["checkpoint"] = seen;
+                        told["checkpoint_by"] = json!(by.id);
+                        told["checkpoint_host"] = json!(by.host);
+                    } else {
+                        told["automatic_checkpoint"] = seen;
+                    }
+                }
                 takeovers.push(told);
             }
             append(
@@ -873,6 +883,105 @@ fn last_checkpoint(conn: &Connection, resource: &str) -> HubResult<Option<(Value
         }
     }
     Ok(None)
+}
+
+/// Event of the checkpoint the heartbeat hook records by itself (GB-480).
+const AUTOMATIC: &str = "auto_checkpoint";
+
+/// The newest automatic checkpoint of `resource` since the last claim that ended with a result.
+fn last_automatic(conn: &Connection, resource: &str) -> HubResult<Option<(Value, Worker)>> {
+    let history = claims(
+        conn,
+        "WHERE resource = ?1 AND released IS NOT NULL",
+        [resource],
+    )?;
+    let done = history
+        .iter()
+        .filter(|c| c.reason.as_deref() == Some(HANDBACK))
+        .map(|c| c.fence)
+        .max()
+        .unwrap_or_default();
+    let found: Option<(String, String)> = conn
+        .query_row(
+            "SELECT worker, payload FROM events WHERE resource = ?1 AND type = ?2 \
+             ORDER BY seq DESC LIMIT 1",
+            params![resource, AUTOMATIC],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((holder, payload)) = found else {
+        return Ok(None);
+    };
+    let body: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    if body["fence"].as_i64().is_none_or(|fence| fence <= done) {
+        return Ok(None);
+    }
+    Ok(Some((body, worker(conn, &holder)?)))
+}
+
+/// The directories of the live `tree:` claims of a worker, as paths of its own machine.
+pub fn held_trees(conn: &Connection, worker_id: &str) -> HubResult<Vec<String>> {
+    Ok(
+        claims(conn, "WHERE released IS NULL AND holder = ?1", [worker_id])?
+            .iter()
+            .filter_map(|c| c.resource.strip_prefix("tree:"))
+            .map(|path| match path.strip_prefix("/@") {
+                Some(owned) => owned
+                    .find('/')
+                    .map_or_else(String::new, |at| owned[at..].to_string()),
+                None => path.to_string(),
+            })
+            .filter(|path| !path.is_empty())
+            .collect(),
+    )
+}
+
+/// Records what the hook saw in the trees of a worker on each of its live claims. `seen` holds
+/// `trees` and `last_tool`; the same content is recorded once.
+pub fn auto_checkpoint(store: &mut Store, worker_id: &str, seen: &Value) -> HubResult<Value> {
+    let trees = seen["trees"].as_array().cloned().unwrap_or_default();
+    let Some(first) = trees.first().cloned() else {
+        return Ok(json!({"ok": true, "recorded": 0}));
+    };
+    store.write(|tx| {
+        let who = worker(tx, worker_id)?;
+        let last: Option<Value> = tx
+            .query_row(
+                "SELECT type, resource, seq FROM events WHERE worker = ?1 \
+                 AND type NOT IN ('beat', ?2) ORDER BY seq DESC LIMIT 1",
+                params![who.id, AUTOMATIC],
+                |r| {
+                    Ok(json!({"type": r.get::<_, String>(0)?,
+                        "resource": r.get::<_, String>(1)?, "seq": r.get::<_, i64>(2)?}))
+                },
+            )
+            .optional()?;
+        let mut recorded = 0;
+        for claim in claims(tx, "WHERE released IS NULL AND holder = ?1", [&who.id])? {
+            let body = json!({"automatic": true, "fence": claim.fence,
+                "clone": first["clone"], "branch": first["branch"], "head": first["head"],
+                "dirty": first["dirty"], "dirty_total": first["dirty_total"],
+                "trees": trees, "last_event": last, "last_tool": seen["last_tool"]});
+            if let Some((old, _)) = last_automatic(tx, &claim.resource)?
+                && old["fence"] == body["fence"]
+                && old["trees"] == body["trees"]
+            {
+                continue;
+            }
+            append(
+                tx,
+                NewEvent {
+                    worker: &who.id,
+                    run: claim.run.as_deref(),
+                    kind: AUTOMATIC,
+                    resource: &claim.resource,
+                    payload: body,
+                },
+            )?;
+            recorded += 1;
+        }
+        Ok(json!({"ok": true, "recorded": recorded}))
+    })
 }
 
 fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<()> {

@@ -348,6 +348,18 @@ pub fn dispatch(
                 Ok(json!({"ok": true}))
             });
         }
+        "held_trees" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            let trees = store.read(|c| ledger::held_trees(c, &worker))?;
+            return Ok(json!({"ok": true, "trees": trees}));
+        }
+        "auto_checkpoint" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            let seen = args.get("seen").cloned().unwrap_or(Value::Null);
+            return ledger::auto_checkpoint(&mut store, &worker, &seen);
+        }
         "session_workers" => {
             let session = required(&args, "session")?;
             // Without `agent` every worker of the session; with it, those the sub-agent that
