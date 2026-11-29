@@ -17,6 +17,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     "pre-release",
     "preflight",
     "release-engine",
+    "run",
     "secrets-guard",
     "sweep",
     "verify-host",

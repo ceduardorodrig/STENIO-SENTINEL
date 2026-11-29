@@ -245,6 +245,32 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 - `stenio hub <command> [--json]`: the shared work ledger (v4.46.0), a local SQLite file written only by the engine (`$STENIO_HUB_DB`, else `$XDG_STATE_HOME/stenio/hub.db`; refused on network filesystems and synchronised folders). Commands: `join`, `run start|show|close`, `claim` (all or nothing, one fence per call, leases with expiry and takeover), `beat` (`--from-hook` for harness hooks), `release`, `status`, `event` (checkpoint handed to the successor), `handback` (refused for a stale fence; recorded, not replayed), `ask`/`answer`/`questions`, `backlog`, `quota refresh|put|show` (a source that cannot be read is `unknown`, never 0%), `audit` (hash chain plus state tables), `export` (JSON lines), `guide`. Exit codes: 0 done, 1 refused, 2 usage, 3 ledger unavailable. `backlog close` and `opportunity add` lock the queue directories and refuse to write while another worker holds `backlog:<prefix>:write` (`claim --path <root>` binds the claim to one queue directory). `handback` without `--row` returns a fence that holds no row. A claim of a row or slot reads the account's declared quota source when no fresh sample exists. Policy and quota sources are declared in `src/hub/defaults.toml` (override: `$STENIO_HUB_CONFIG` or `~/.config/stenio/hub.toml`). Since v4.51.0 the harness hook `guard` also refuses a file edit (every path argument and every file of a patch) inside the live `tree:` claim of another worker; `join` binds the declared session variable of its harness (`[session.harness]`) and warns when the worker is not bound; a row left to expire or handed back `failed` three times (`[attempts]`) is refused until the owner runs `reset-attempts`. Limits: one ledger per server or host and one Unix user, so edits are detected, not prevented.
 - MCP over **stdio** also offers `hub_join`, `hub_status`, `hub_claim`, `hub_beat`, `hub_release`, `hub_event`, `hub_handback`, `hub_ask`, `stenio_quota` and `stenio_backlog` (`structuredContent`, `isError`, paged); the HTTP server does not. Every tool result now carries `isError`: a rejected gate, a scan with errors, a missing path, invalid arguments, an unknown tool or a failed subcommand.
 
+### Isolated runs for unattended agents (`stenio run`)
+
+A text gate judges commands it can read. `stenio run` limits what a process can do at all, with
+[bubblewrap](https://github.com/containers/bubblewrap) and no privilege:
+
+```bash
+stenio run probe                      # harmless attempts on this host; every one must fail
+stenio run --harness opencode --repo ./project --row GB-1 -- opencode run --auto "<task>"
+stenio run publish --branch agent/<name> --title "<title>"   # typed inside the sandbox
+```
+
+- The sandbox sees `/usr`, a few files of `/etc`, an empty home directory and one task clone.
+  No sudo, no service manager, no container socket, no secret store, backup tree or harness file.
+- `--ro` and `--rw` add paths; dangerous ones are refused, secrets inside them are masked, and each
+  writable path is copied first (undo). The source checkout is never written: delete the clone.
+- Network: by default only the model API of the harness, through the supervisor's CONNECT proxy
+  (`--allow-host`); `--net none` or `--net host` (unrestricted).
+- The ledger, `stenio hub merge` and publication (branch `agent/...`, no CI changes) run in the
+  supervisor, which keeps every credential. Release, deploy and queue claims are refused.
+- Audit: `~/.local/state/stenio/runs/<id>/audit.jsonl`, outside the sandbox.
+
+Limits: it is only as strong as the kernel and the arguments; `--with-credential` lets the agent
+read that credential; an allowed host can receive data; never run `git` or build tools in a task
+directory on the host (its hooks and configuration are the agent's). No CPU, memory or disk quota.
+Linux only; Ubuntu 24.04 needs an AppArmor profile that lets `bwrap` create user namespaces.
+
 ## 🔍 Built-in Rule Catalog & Scopes
 
 | Rule ID | Category | Severity | Description |
