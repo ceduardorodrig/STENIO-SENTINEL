@@ -527,8 +527,10 @@ fn hook() -> i32 {
         0
     };
     if payload.is_null() {
-        eprintln!("stenio gate: no readable payload; nothing judged");
-        return allow();
+        // The payload could not be read, so nothing was judged. Allowing it is how a hook that is
+        // supposed to fail closed reports green (GB-470); the finding below denies it through the
+        // ordinary path, and the decision names the reason.
+        eprintln!("stenio gate: the hook payload is not readable JSON; judged as unreadable");
     }
     let policy = match policy::Policy::embedded() {
         Ok(p) => p,
@@ -543,6 +545,15 @@ fn hook() -> i32 {
     let home = std::env::var("HOME").unwrap_or_default();
     let action = action_of(&payload);
     let mut found = judge_action(&policy, &home, &action);
+    if payload.is_null() {
+        found.push(Finding {
+            repo: None,
+            rule: UNREAD,
+            detail: "the hook payload is not readable JSON, so the call was not judged".to_string(),
+            segment: String::new(),
+            cwd: PathBuf::from(&action.cwd),
+        });
+    }
     if oversized {
         found.push(Finding {
             repo: None,
@@ -570,6 +581,16 @@ fn hook() -> i32 {
         return allow();
     }
     let reason = refusal(&policy, &decision);
+    if payload.is_null() {
+        // The harness is unknown: one that reads the decision gets the JSON, one that reads the
+        // exit code gets the block. Neither is allowed (GB-470).
+        println!(
+            "{}",
+            json!({"decision": "deny", "reason": format!("Blocked by stenio gate: {reason}")})
+        );
+        eprintln!("Blocked by stenio gate: {reason}");
+        return 2;
+    }
     if antigravity {
         println!(
             "{}",

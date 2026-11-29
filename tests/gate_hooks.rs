@@ -64,6 +64,28 @@ fn deny_exits_two_and_ordinary_work_is_silent() {
 }
 
 #[test]
+fn a_payload_that_is_not_json_is_denied_not_ignored() {
+    let home = Home::new("unreadable");
+    let out = home.hook("{this is not json");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("GATE-UNREAD"), "{said}");
+    let decision = String::from_utf8_lossy(&out.stdout);
+    assert!(decision.contains("\"deny\""), "{decision}");
+    let plain = home.hook(PLAIN);
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "an ordinary call stays allowed"
+    );
+}
+
+#[test]
 fn antigravity_gets_deny_or_ask_never_allow() {
     let home = Home::new("agy");
     let call = |command: &str| {
@@ -87,7 +109,9 @@ fn an_unusable_ledger_keeps_the_list_and_never_locks_out_work() {
     assert_eq!(run(FORCE), Some(2));
     assert_eq!(run(DEPLOY), Some(2));
     assert_eq!(run(PLAIN), Some(0));
-    assert_eq!(run("not json"), Some(0));
+    // GB-470: an unreadable payload was the one gap in "an unusable ledger never locks work out":
+    // the list still applies, and the payload that cannot be read is judged, not ignored.
+    assert_eq!(run("not json"), Some(2));
 }
 
 #[test]
