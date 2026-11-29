@@ -125,14 +125,15 @@ fn a_worker_opens_a_pull_request_but_cannot_merge_it() {
     }
     let push = "git checkout main && git merge --no-ff queue/HB-140 && git push origin main";
     assert_eq!(home.hook(push, &repo).0, 2);
-    // The declared release flow holds the release claim that names the repository.
+    // Not even the release claim that names the repository: the claim is self-taken.
     assert_eq!(
         home.said(&["hub", "claim", "--worker", &worker, "release:ops-tools"])
             .0,
         0
     );
-    assert_eq!(home.hook(merge, &repo).0, 0);
-    assert_eq!(home.hook(push, &repo).0, 0);
+    let (code, why) = home.hook(merge, &repo);
+    assert!(code == 2 && why.contains("stenio hub merge"), "{why}");
+    assert_eq!(home.hook(push, &repo).0, 2);
 }
 
 #[test]

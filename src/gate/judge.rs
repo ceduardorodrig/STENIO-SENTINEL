@@ -336,6 +336,17 @@ fn pattern_matches(pattern: &str, program: &str, args: &[String]) -> bool {
     true
 }
 
+/// `jq keys <file>`: the key names of a document, never a value. Only this exact program, with
+/// output flags only, so that nothing can load a second file or print one.
+fn names_only(args: &[String]) -> bool {
+    let (flags, rest): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with('-'));
+    flags
+        .iter()
+        .all(|f| ["-r", "-c", "-M", "-S"].contains(&f.as_str()))
+        && rest.len() > 1
+        && ["keys", "keys[]", "keys_unsorted", "keys_unsorted[]"].contains(&rest[0].as_str())
+}
+
 fn secret_name(name: &str) -> bool {
     hit(
         re!(r"(?i)(TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_?KEY|_KEY|CREDENTIALS?)(_B64)?$"),
@@ -1566,7 +1577,7 @@ impl<'a> Judge<'a> {
                 "sd" => 2,
                 _ => 0,
             };
-            if !quiet {
+            if !quiet && !(program == "jq" && names_only(&args)) {
                 let search = matches!(program.as_str(), "rg" | "grep");
                 // `-n` takes a value for `head` and `tail` only.
                 let valued: &[&str] = if search {
@@ -1574,7 +1585,10 @@ impl<'a> Judge<'a> {
                 } else {
                     &["-e", "-f", "-n", "-c"]
                 };
-                let skip = if search && has_flag(&args, "-e") {
+                // With its program in a file, every operand of `jq` is an input.
+                let from_file =
+                    program == "jq" && (has_flag(&args, "-f") || has_flag(&args, "--from-file"));
+                let skip = if (search && has_flag(&args, "-e")) || from_file {
                     0
                 } else {
                     skip

@@ -12,8 +12,8 @@ const GUIDE: &str = include_str!("owner-grants.md");
 
 #[derive(Args, Debug)]
 pub struct RequestArgs {
-    /// quota.override, question.answer, row.reset_attempts, gate.override or
-    /// release.without_lease
+    /// quota.override, question.answer, row.reset_attempts, gate.override,
+    /// release.without_lease or merge.approve
     #[arg(long)]
     act: String,
     /// Why, shown to the owner as text written by an agent
@@ -24,8 +24,13 @@ pub struct RequestArgs {
     #[arg(long, help = "quota.override: the account")]
     account: Option<String>,
     #[arg(
+        long = "pr",
+        help = "merge.approve: owner/name#number@<full head>, repeatable"
+    )]
+    pulls: Vec<String>,
+    #[arg(
         long = "for",
-        help = "quota.override (at most 24h) and gate.override (at most 1h): such as 30m"
+        help = "quota.override (24h at most), gate.override (1h), merge.approve (168h): such as 30m"
     )]
     duration: Option<String>,
     #[arg(long, help = "question.answer: the question id")]
@@ -106,6 +111,7 @@ impl GrantCmd {
                     release,
                     tag,
                     commit,
+                    pulls,
                 } = *request;
                 let worker = config::worker_or_env(worker.as_deref())
                     .ok_or_else(|| usage("give --worker".to_string()))?;
@@ -117,7 +123,8 @@ impl GrantCmd {
                     json!({"worker": worker, "act": act, "reason": reason, "account": account,
                         "for_secs": for_secs, "question": question, "answer": answer,
                         "row": row, "rule": rule, "match": matching, "host": host,
-                        "release": release, "tag": tag, "commit": commit}),
+                        "release": release, "tag": tag, "commit": commit,
+                        "pulls": (!pulls.is_empty()).then_some(pulls)}),
                 )
             }
             GrantCmd::Status { id } => send("grant_status", json!({"id": id})),

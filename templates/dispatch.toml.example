@@ -14,7 +14,7 @@ account = "opencode-go"
 command = ["opencode", "run", "--auto", "--standalone", "-m", "opencode-go/deepseek-v4.1-flash", "{prompt}"]
 # The session reads this harness's own provider credential only because this says so.
 with_credential = true
-# allow_hosts = ["api.example.com"]   # besides the hosts of the runner's harness profile
+# allow_hosts = ["api.example.com"]   # only these and the profile's hosts; without it the public network
 
 # Quota of this account cannot be read, so it has to say that it starts anyway.
 # [[harness]]

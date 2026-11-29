@@ -1,8 +1,10 @@
 //! What a sandboxed run may see: the harness profiles, the refusal of dangerous grants, the masks
 //! inside granted trees and the bubblewrap arguments. Pure apart from reading the filesystem.
 
+use super::net;
 use crate::gate::{paths as gate_paths, policy};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 /// Where the sandbox finds this engine and the sockets of its supervisor.
 pub const BIN: &str = "/stenio/bin/stenio";
@@ -16,6 +18,15 @@ pub struct Profile {
     pub programs: &'static [&'static str],
     /// Where the harness reads skills, below the home directory: the operator skill goes there.
     pub skills: Option<&'static str>,
+    /// Dependency environments the harness writes to: writes are discarded after the run.
+    pub scratch: &'static [&'static str],
+    /// Directories kept between runs in a private home of this harness (its login and sessions),
+    /// never those of the host.
+    pub persist: &'static [&'static str],
+    /// Where the harness reads the permission settings the owner declared for sandboxed runs.
+    pub settings: Option<&'static str>,
+    /// The file the harness reads as standing instructions: a pointer to the guide goes there.
+    pub instructions: Option<&'static str>,
     /// Model API hosts the proxy lets through. A leading dot allows the subdomains.
     pub hosts: &'static [&'static str],
     /// The harness's own provider credential, mounted only with `--with-credential`.
@@ -25,6 +36,10 @@ pub struct Profile {
 pub const PROFILES: &[Profile] = &[
     Profile {
         name: "none",
+        instructions: None,
+        persist: &[],
+        settings: None,
+        scratch: &[],
         skills: None,
         programs: &[],
         hosts: &[],
@@ -32,6 +47,10 @@ pub const PROFILES: &[Profile] = &[
     },
     Profile {
         name: "opencode",
+        instructions: Some(".config/opencode/AGENTS.md"),
+        persist: &[],
+        settings: Some(".config/opencode/opencode.json"),
+        scratch: &[],
         skills: Some(".config/opencode"),
         programs: &[".opencode/bin"],
         hosts: &[".opencode.ai", "models.dev"],
@@ -39,6 +58,10 @@ pub const PROFILES: &[Profile] = &[
     },
     Profile {
         name: "claude-code",
+        instructions: Some(".claude/CLAUDE.md"),
+        persist: &[],
+        settings: Some(".claude/settings.json"),
+        scratch: &[],
         skills: Some(".claude"),
         programs: &[".local/share/claude", ".local/bin"],
         hosts: &["api.anthropic.com"],
@@ -46,6 +69,10 @@ pub const PROFILES: &[Profile] = &[
     },
     Profile {
         name: "antigravity",
+        instructions: Some(".gemini/GEMINI.md"),
+        persist: &[".gemini/antigravity-cli"],
+        settings: Some(".gemini/antigravity-cli/settings.json"),
+        scratch: &[],
         skills: Some(".gemini/config"),
         programs: &[".local/bin"],
         hosts: &[".googleapis.com"],
@@ -53,6 +80,10 @@ pub const PROFILES: &[Profile] = &[
     },
     Profile {
         name: "hermes",
+        instructions: Some(".hermes/SOUL.md"),
+        persist: &[],
+        settings: Some(".hermes/config.yaml"),
+        scratch: &[".hermes/installs"],
         skills: Some(".hermes"),
         programs: &[
             ".hermes/hermes-agent",
@@ -64,6 +95,66 @@ pub const PROFILES: &[Profile] = &[
         credentials: &[".hermes/auth.json"],
     },
 ];
+
+/// Toolchains of the user, offered to every harness: read-only, or with discarded writes.
+pub const TOOL_PROGRAMS: &[&str] = &[".cargo/bin"];
+pub const TOOL_SCRATCH: &[&str] = &[".rustup"];
+
+/// Where dependency caches of sandboxed runs persist, below the home directory. The host's own
+/// caches are never mounted: what a run writes is read by later runs only.
+pub const CACHE_ROOT: &str = ".cache/stenio-run-cache";
+/// Cache name and the place, below the home directory, where the sandbox sees it. Each is a
+/// separate mount of a direct child of the root, so a run cannot swap one for a link.
+pub const CACHES: &[(&str, &str)] = &[
+    ("cargo-registry", ".cargo/registry"),
+    ("cargo-git", ".cargo/git"),
+    ("npm", ".npm"),
+    ("pnpm-store", ".local/share/pnpm/store"),
+    ("pnpm-cache", ".cache/pnpm"),
+    ("yarn", ".cache/yarn"),
+    ("corepack", ".cache/node/corepack"),
+    ("uv", ".cache/uv"),
+    ("pip", ".cache/pip"),
+    ("go-mod", "go/pkg/mod"),
+    ("go-build", ".cache/go-build"),
+];
+/// The private persistent directories of the harness profiles, below the home directory.
+pub const HOME_ROOT: &str = ".local/share/stenio-run-homes";
+/// What the owner declares for sandboxed runs, one file per harness, below the home directory.
+/// The directory is closed to the sandbox and protected by the gate.
+pub const SETTINGS_ROOT: &str = ".config/stenio/run";
+
+/// The file of the owner for a harness: `<harness>` with the extension its settings use.
+pub fn owner_settings(profile: &Profile) -> Option<(String, &'static str)> {
+    let inside = profile.settings?;
+    let kind = inside.rsplit_once('.').map_or("json", |(_, e)| e);
+    Some((format!("{SETTINGS_ROOT}/{}.{kind}", profile.name), inside))
+}
+
+/// No link on the way from a persistent directory to a place a file is mounted on: an earlier run
+/// could have planted one to move the mount.
+pub fn plain_below(root: &Path, inside: &Path) -> bool {
+    let Ok(tail) = inside.strip_prefix(root) else {
+        return true;
+    };
+    let mut path = root.to_path_buf();
+    tail.components().all(|c| {
+        path.push(c);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) => !m.is_symlink(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    })
+}
+
+/// Intermediate cargo output, one cache per repository.
+pub const CARGO_BUILD: &str = ".cache/cargo-build";
+
+/// Delivered to every harness, so that a plain request works in any checkout.
+pub const INSTRUCTIONS: &str = "You run inside `stenio run`, a sandbox on the owner's machine.\n\
+Before acting on any request about work (continue, status, stop, publish, undo and the like), run\n\
+`stenio hub guide` and follow it. Publish only with `stenio run publish`. The public internet\n\
+works; localhost services, the LAN and the tailnet are closed on purpose.\n";
 
 pub fn profile(name: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.name == name)
@@ -91,6 +182,8 @@ const HOME_STORES: &[&str] = &[
     ".gemini",
     ".config/opencode",
     ".local/share/opencode",
+    CACHE_ROOT,
+    HOME_ROOT,
 ];
 const SYSTEM_TREES: &[&str] = &[
     "/boot", "/dev", "/etc", "/proc", "/root", "/run", "/sys", "/usr", "/var/run", "/var/lib",
@@ -198,6 +291,10 @@ impl Limits {
                 root.display()
             ));
         }
+        // A single granted file was judged by the grant itself.
+        if root.is_file() {
+            return Ok(found);
+        }
         let mut pending = vec![root.to_path_buf()];
         let mut seen = 0usize;
         while let Some(dir) = pending.pop() {
@@ -262,6 +359,8 @@ pub enum Mask {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Net {
+    /// The public internet, with every internal destination refused.
+    Public,
     /// No network except the allow-listing proxy of the supervisor.
     Proxy,
     /// No network at all.
@@ -278,11 +377,20 @@ pub struct Plan {
     pub net: Net,
     pub read_only: Vec<PathBuf>,
     pub writable: Vec<PathBuf>,
+    /// Read from the host, written to memory only.
+    pub scratch: Vec<PathBuf>,
+    /// Persistent sandbox caches: host directory and place inside.
+    pub caches: Vec<(PathBuf, PathBuf)>,
+    /// The ids of the user, restored inside the network namespace of a public run.
+    pub ids: (u32, u32),
+    /// Loopback ports of the host that are declared local endpoints.
+    pub relays: Vec<u16>,
     pub masks: Vec<Mask>,
+    /// The whole environment of the sandbox. It is given to the process, never written on a
+    /// command line, where any user of the host could read a credential.
     pub env: Vec<(String, String)>,
     /// Files the supervisor made and where the sandbox reads them.
     pub provided: Vec<(PathBuf, PathBuf)>,
-    pub command: Vec<String>,
 }
 
 /// The files of `/etc` a program needs to resolve names and trust certificates; nothing else.
@@ -313,8 +421,31 @@ fn text(path: &Path) -> String {
 }
 
 impl Plan {
+    /// The process that starts the sandbox for `command`: bubblewrap, behind the filtered
+    /// network namespace for a public run, with the sandbox environment and nothing of the
+    /// supervisor's.
+    pub fn launcher(&self, filter: &Path, command: &[String]) -> Command {
+        let mut launcher = if self.net == Net::Public {
+            let mut c = Command::new("pasta");
+            c.args(net::PASTA)
+                .arg("--")
+                .arg(&self.exe)
+                .args(["run", "netns"])
+                .arg(filter)
+                .args(["--", "bwrap"]);
+            c
+        } else {
+            Command::new("bwrap")
+        };
+        launcher
+            .args(self.bwrap_args(command))
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k, v)));
+        launcher
+    }
+
     /// The bubblewrap arguments. Later mounts cover earlier ones, so the order matters.
-    pub fn bwrap_args(&self) -> Vec<String> {
+    pub fn bwrap_args(&self, command: &[String]) -> Vec<String> {
         let mut a = Vec::new();
         push(
             &mut a,
@@ -326,11 +457,15 @@ impl Plan {
                 "--new-session",
                 "--cap-drop",
                 "ALL",
-                "--clearenv",
             ],
         );
-        if self.net == Net::Host {
+        // A public run shares the filtered namespace it was started in, not the host's.
+        if matches!(self.net, Net::Host | Net::Public) {
             push(&mut a, &["--share-net"]);
+        }
+        if self.net == Net::Public {
+            let (uid, gid) = (self.ids.0.to_string(), self.ids.1.to_string());
+            push(&mut a, &["--uid", &uid, "--gid", &gid]);
         }
         push(&mut a, &["--ro-bind", "/usr", "/usr"]);
         push(&mut a, &["--ro-bind-try", "/opt", "/opt"]);
@@ -341,6 +476,10 @@ impl Plan {
             }
         }
         for name in ETC {
+            // A public run is given its own resolver file.
+            if self.net == Net::Public && *name == "resolv.conf" {
+                continue;
+            }
             let path = format!("/etc/{name}");
             push(&mut a, &["--ro-bind-try", &path, &path]);
         }
@@ -357,8 +496,17 @@ impl Plan {
         for path in &self.read_only {
             push(&mut a, &["--ro-bind", &text(path), &text(path)]);
         }
+        for path in &self.scratch {
+            push(
+                &mut a,
+                &["--overlay-src", &text(path), "--tmp-overlay", &text(path)],
+            );
+        }
         for path in self.writable.iter().chain([&self.work]) {
             push(&mut a, &["--bind", &text(path), &text(path)]);
+        }
+        for (host, inside) in &self.caches {
+            push(&mut a, &["--bind", &text(host), &text(inside)]);
         }
         for mask in &self.masks {
             match mask {
@@ -373,14 +521,18 @@ impl Plan {
         push(&mut a, &["--ro-bind", &text(&self.exe), BIN]);
         push(&mut a, &["--ro-bind", &text(&self.ipc), IPC]);
         push(&mut a, &["--remount-ro", "/", "--chdir", &text(&self.work)]);
-        for (key, value) in &self.env {
-            push(&mut a, &["--setenv", key, value]);
-        }
         push(&mut a, &["--"]);
-        if self.net == Net::Proxy {
-            push(&mut a, &[BIN, "run", "inner", "--"]);
+        if self.net == Net::Proxy || !self.relays.is_empty() {
+            push(&mut a, &[BIN, "run", "inner"]);
+            if self.net == Net::Proxy {
+                push(&mut a, &["--proxy"]);
+            }
+            for port in &self.relays {
+                push(&mut a, &["--relay", &port.to_string()]);
+            }
+            push(&mut a, &["--"]);
         }
-        a.extend(self.command.iter().cloned());
+        a.extend(command.iter().cloned());
         a
     }
 }

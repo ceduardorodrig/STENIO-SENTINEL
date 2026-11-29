@@ -13,7 +13,7 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | who is doing what | `stenio hub status` (claims: worker, row, expiry). For one run: `stenio hub run show --run <id>`, `stenio hub export --run <id>`. (`hub_status`) |
 | pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. For "stop everything" also run `stenio dispatch stop`. |
 | resume, you can go on | Same as continue: the takeover returns the last checkpoint (written, or the automatic one). |
-| run it unattended, run it safely, in a sandbox | `stenio run probe` first (must end `0 failed, complete: true`), then `stenio run --harness <h> --repo <checkout> --row <ID> --account <a> --with-credential --timeout <s> -- <harness command>`. Say that the agent can read that provider credential. Never run an unattended session on real queues outside it. |
+| run it unattended, run it safely, in a sandbox | `stenio run probe` first (must end `0 failed, complete: true`), then `stenio run --harness <h> --repo <checkout> --row <ID> --account <a> --with-credential --timeout <s> -- <harness command>`. Say that the agent can read that provider credential and can reach the public internet (localhost, LAN and tailnet are refused; `--net proxy` keeps it to the model hosts). Antigravity has no credential file: the owner logs in once with `stenio run --harness antigravity --stdin -- agy`. Never run an unattended session on real queues outside it. |
 | which machines, services, ports, versions or backups exist; where something runs | Read only: `stenio sentinel facts <question>` (MCP `stenio_hosts`, `stenio_services`, `stenio_where` and the others). What it did not observe is unknown, not absent; say so. |
 | send me a summary, what happened today | `stenio digest --lang pt-BR` (reads only). `--send` publishes it to the owner's phone: only when asked. |
 | stop the automatic sessions, stop the dispatcher | `stenio dispatch stop` (ends running dispatched sessions; `resume` is the owner's). `stenio dispatch status` says what it would start. |
@@ -21,6 +21,10 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | why was that blocked, explain this block | `stenio gate report --since 2h`; the refusal text names the rule; `stenio explain <RULE>`. Say what was blocked, why, and the allowed way. Never retry another way. |
 | answer, decide, approve | An answer is recorded by the owner only (see "Only the owner"). Show the question and the exact line for the owner. A chat message grants no permission to a gate. |
 | merge it | The merge path below. |
+| ask with a deadline | `stenio hub ask --text <q> --deadline 24h --default <safe assumption>`: after the deadline the default stands and you go on; it never releases a merge. Make the default the choice that changes nothing outside. |
+| clean old or test questions | `stenio hub retire --worker <id> --id <n> --reason <why>` (your own, or older than 24h with a silent asker). Audited; the merge it names stays held until the owner acts. |
+| approve these pull requests | Owner only, own terminal: `stenio hub approve-merge --pr <owner/name>#<n> --pr ... --for 24h` shows each head and files and records one approval per head. With a served ledger the owner runs it on the ledger machine with `#<n>@<full head>`; give them that one line. With signed grants on, ask instead: `stenio hub grant request --worker <id> --act merge.approve --pr <owner/name>#<n>@<head> --pr ... --for 24h --reason <why>` (one phone approval for the batch). Then you run `hub merge` for each. A new commit needs a new approval. |
+| how much do the restrictions cost | `stenio hub metrics --since 48h` with `stenio gate report --since 48h`. |
 | publish, release, deploy, put it in production | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
 | undo, revert | Find it: `stenio hub merges` (each entry says how to undo). A merge: new branch, `git revert -m 1 <merge sha>`, pull request, merge path. Unmerged work: close the pull request or leave the branch. A deploy or engine release: the rollback line of its area document, often an owner step. Never rewrite history, never force push. |
 | what was done and by whom | `stenio hub merges`, `stenio hub export --run <id>`, `stenio backlog verify`. (`hub_merges`) |
@@ -33,9 +37,18 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 
 A sandboxed session is already joined (`hub join` returns its worker). It sees one task checkout
 and reaches the ledger through the supervisor: `status`, `backlog --query <text>`, `questions`,
-`claim`, `beat`, `event`, `handback`, `ask`, `release`, `merges`, `merge` and `stenio run publish`.
+`claim`, `beat`, `event`, `handback`, `ask`, `release`, `merges`, `merge`, `receipt --row <ID>
+--tree . -- <command>` (take it before `handback done`) and `stenio run publish` (the only way to
+publish). `stenio dispatch`, `digest` and `gate report` read the host: say their state is unknown.
 It cannot write queues or close rows. Work only a row this checkout and these limits allow; hand
 back or ask for anything else.
+
+Network: the public internet works (registries, GitHub, model APIs, documentation); localhost
+services, the LAN, the tailnet and metadata addresses do not, and that is not a fault to work
+around. Dependency caches persist between runs and are never the host's. A model endpoint on an
+internal address must be declared by the owner in `~/.config/stenio/run.toml`
+(`local_endpoints = ["127.0.0.1:8080"]`). Permission settings of a sandboxed harness come only from
+`~/.config/stenio/run/<harness>.json` (`hermes.yaml`), written by the owner; never write it.
 
 ## Join (once per session, keep the worker id)
 
@@ -79,7 +92,7 @@ It refuses (leave the pull request open, report the reason):
   branch, deployment records, published pages, webhooks), unless you hold `release:<name>` or
   `deploy:<name>` for that repository inside its declared flow. Merging is not deploying.
 
-`gh pr merge`, the merge API and pushes to `main`/`master` stay denied (GATE-MERGE). Do not ask the
+`gh pr merge`, the merge API and pushes to `main`/`master` stay denied (GATE-MERGE), whatever claim you hold. Do not ask the
 owner to edit `merge_allowed`. Limits: the engine cannot see a tool outside GitHub that pulls a
 branch, and green tests prove only what they test: read the change before you merge it.
 

@@ -2201,12 +2201,27 @@ fn main() -> Result<()> {
             Err(_) => hub::cli::run_cli(&argv[2..]),
         }),
         Some("run") => std::process::exit(isolate::run_cli(&argv[2..])),
+        // Their state lives on the host; from the empty home of a sandbox they would answer
+        // with nothing and look like facts.
+        Some(host @ ("dispatch" | "digest")) if std::env::var_os(isolate::IPC_ENV).is_some() => {
+            eprintln!(
+                "refused: `stenio {host}` reads the host, which a sandbox cannot see. Say that its state is unknown here; the owner runs it on the host."
+            );
+            std::process::exit(1)
+        }
         Some("digest") => std::process::exit(hub::digest::run_cli(&argv[2..])),
         Some("dispatch") => std::process::exit(hub::dispatch::run_cli(&argv[2..])),
         Some("sentinel") => {
             let mut rest = vec!["stenio sentinel".to_string()];
             rest.extend_from_slice(&argv[2..]);
             std::process::exit(sentinel::run_cli(&rest))
+        }
+        Some("gate")
+            if std::env::var_os(isolate::IPC_ENV).is_some()
+                && argv.get(2).map(String::as_str) == Some("report") =>
+        {
+            eprintln!("refused: the gate audit is the host's and is not visible inside a sandbox.");
+            std::process::exit(1)
         }
         Some("gate") => {
             let mut rest = vec!["stenio gate".to_string()];

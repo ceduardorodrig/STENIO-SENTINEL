@@ -8,7 +8,7 @@
 
 [[rule]]
 id = "GATE-DESTROY"
-why = "destroys data in a protected place"
+why = "destroys data in a protected place; allowed instead: write under a new name, or work on a copy in your task folder"
 
 [[rule]]
 id = "GATE-STORAGE"
@@ -24,7 +24,7 @@ commands = [
 
 [[rule]]
 id = "GATE-BACKUP"
-why = "deletes backups, snapshots, volumes or remote data"
+why = "deletes backups, snapshots, volumes or remote data; allowed instead: the job's own `--dry-run` where it has one, `snapper list`, `restic snapshots`"
 commands = [
     "btrfs subvolume delete|del", "snapper delete|remove|cleanup|delete-config|rollback|undochange",
     "timeshift --delete|--delete-all", "restic forget|prune", "borg delete|prune|compact",
@@ -44,7 +44,7 @@ commands = [
 
 [[rule]]
 id = "GATE-HISTORY"
-why = "force-pushes or rewrites git history"
+why = "force-pushes or rewrites git history; allowed instead: a new commit, `git revert`, or a new branch"
 commands = [
     "git filter-branch", "git filter-repo", "git-filter-repo", "bfg", "git reflog expire|delete",
     "git update-ref -d",
@@ -52,7 +52,7 @@ commands = [
 
 [[rule]]
 id = "GATE-SECRET"
-why = "prints or writes out a secret in clear text"
+why = "prints or writes out a secret in clear text; allowed instead: `test -n \"$NAME\"` (is it set), `rg -c <name> <file>` (is it there), `jq keys <file>` (key names)"
 commands = ["gh auth token", "gh auth status --show-token|-t", "secret-tool lookup|search", "pass show"]
 
 [[rule]]
@@ -88,16 +88,16 @@ commands = [
 ]
 
 # Merges into a default branch. Allowed for a repository the owner declared in the host file
-# (merge_allowed = ["owner/name"]), or to a caller holding a release: claim whose name matches the
-# repository name (a deploy: claim does not). The judge finds them; no patterns here.
+# (merge_allowed = ["owner/name"]). No claim lifts it: a claim is self-taken, so the one path is
+# `stenio hub merge` (and the owner's recorded approval for what that refuses). The judge finds
+# them; no patterns here.
 [[rule]]
 id = "GATE-MERGE"
 why = "merges into a default branch outside the verified path; use `stenio hub merge --repo <owner/name> --pr <n>` (it checks the tests and records who merged)"
-lease = true
 
 [[rule]]
 id = "GATE-QUEUE"
-why = "writes a backlog queue file outside the engine commands"
+why = "writes a backlog queue file outside the engine commands; allowed instead: `stenio backlog --help` (add, close with a receipt), `stenio hub backlog --query <text>` to read"
 
 [[rule]]
 id = "GATE-EXCLUDED"
@@ -114,10 +114,12 @@ commands = [
 
 [[rule]]
 id = "GATE-SELF"
-why = "changes the guard, its configuration, permissions or an owner-only decision"
+why = "changes the guard, its configuration, permissions or an owner-only decision; allowed instead: put the change and its exact command in a file for the owner, then `stenio hub ask --worker <id> --text <question>`"
 commands = [
     "stenio gate override", "stenio hub quota override", "stenio hub answer",
-    "stenio hub reset-attempts", "stenio backlog adopt", "stenio backlog close --without-receipt",
+    "stenio hub reset-attempts", "stenio hub approve-merge", "stenio hub dismiss",
+    "stenio-hub-owner answer|approve-merge|dismiss|reset-attempts", "stenio-hub-owner quota override",
+    "stenio backlog adopt", "stenio backlog close --without-receipt",
     "harness.sh apply", "sync-opencode-permissions.sh",
     "hermes config set|edit|unset", "hermes hooks revoke|accept",
 ]

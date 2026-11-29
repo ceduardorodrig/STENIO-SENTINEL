@@ -32,6 +32,7 @@ pub mod memory;
 pub mod merge;
 pub mod metrics;
 mod notify;
+pub mod owner;
 pub mod quota;
 pub mod receipt;
 pub mod remote;

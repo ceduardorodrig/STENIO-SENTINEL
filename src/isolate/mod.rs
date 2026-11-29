@@ -4,12 +4,15 @@
 //! The supervisor keeps the credentials and audits the run.
 
 mod broker;
+mod net;
 mod plan;
 mod probe;
 mod proxy;
+mod receipt;
 mod selftest;
 
 pub use broker::ENV as IPC_ENV;
+pub use receipt::tree_of;
 pub use selftest::self_test_cases;
 
 use clap::{Args, Parser, ValueEnum};
@@ -17,9 +20,11 @@ use plan::{Limits, Mask, Net, Plan};
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -27,6 +32,8 @@ const BEAT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum NetArg {
+    /// The public internet; localhost, LAN, tailnet, link-local and metadata are refused
+    Public,
     /// Only the allow-listed hosts, through the supervisor's proxy
     Proxy,
     /// No network
@@ -54,7 +61,7 @@ struct RunArgs {
     writable: Vec<PathBuf>,
     #[arg(long = "ro", help = "Also readable")]
     read_only: Vec<PathBuf>,
-    #[arg(long, value_enum, default_value_t = NetArg::Proxy)]
+    #[arg(long, value_enum, default_value_t = NetArg::Public)]
     net: NetArg,
     #[arg(long = "allow-host", help = "host, .domain or host:port for the proxy")]
     hosts: Vec<String>,
@@ -68,6 +75,13 @@ struct RunArgs {
         help = "Variable of this shell to hand to the agent"
     )]
     pass_env: Vec<String>,
+    #[arg(
+        long,
+        help = "Pass this terminal's input to the run (for the first login of a harness)"
+    )]
+    stdin: bool,
+    #[arg(long, help = "Do not mount the persistent dependency caches")]
+    no_cache: bool,
     #[command(flatten)]
     ledger: LedgerArgs,
     #[arg(long, help = "Kill the run after this many seconds")]
@@ -92,6 +106,10 @@ struct Prepared {
     branch: Option<String>,
     repo: Option<String>,
     hosts: Vec<String>,
+    endpoints: Vec<SocketAddr>,
+    settings: Option<PathBuf>,
+    /// Held for the whole run: one run at a time uses a persistent home.
+    _home_lock: Option<std::fs::File>,
 }
 
 fn env_dir(name: &str, home: &Path, fallback: &str) -> PathBuf {
@@ -176,26 +194,54 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         masks.extend(limits.masks(p)?);
     }
     // Program trees and the credential come from the built-in profile, not from the caller.
-    for p in profile.programs {
-        let path = home.join(p);
-        if path.is_dir() {
-            masks.extend(
-                limits
-                    .masks(&path)?
-                    .into_iter()
-                    .filter(|m| matches!(m, Mask::Blank(_))),
-            );
+    let mut scratch = Vec::new();
+    for (list, written) in [(profile.programs, false), (profile.scratch, true)] {
+        for p in list {
+            let path = home.join(p);
+            if path.is_dir() {
+                masks.extend(
+                    limits
+                        .masks(&path)?
+                        .into_iter()
+                        .filter(|m| matches!(m, Mask::Blank(_))),
+                );
+                if written {
+                    scratch.push(path);
+                } else {
+                    read_only.push(path);
+                }
+            }
+        }
+    }
+    // Compilers, not secrets: too many files to inspect one by one.
+    let present = |list: &[&str]| -> Vec<PathBuf> {
+        list.iter()
+            .map(|p| home.join(p))
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    for path in present(plan::TOOL_PROGRAMS) {
+        if !read_only.contains(&path) {
             read_only.push(path);
         }
     }
+    scratch.extend(present(plan::TOOL_SCRATCH));
+    let declared = net::declared(&home)?;
+    let mut credential_env = Vec::new();
     if args.with_credential {
+        if let Some(wanted) = declared.credential_env.get(profile.name) {
+            let file = home.join(wanted.file.trim_start_matches("~/"));
+            let text = std::fs::read_to_string(&file)
+                .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+            credential_env = net::pick(&text, &wanted.names)?;
+        }
         let found: Vec<PathBuf> = profile
             .credentials
             .iter()
             .map(|c| home.join(c))
             .filter(|c| c.is_file())
             .collect();
-        if found.is_empty() {
+        if found.is_empty() && credential_env.is_empty() {
             return Err(format!(
                 "no credential file is known for '{}'",
                 profile.name
@@ -244,6 +290,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     }
 
     let net = match args.net {
+        NetArg::Public => Net::Public,
         NetArg::Proxy => Net::Proxy,
         NetArg::None => Net::None,
         NetArg::Host => Net::Host,
@@ -253,7 +300,9 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         ("HOME", home_text.clone()),
         (
             "PATH",
-            format!("/stenio/bin:{home_text}/.local/bin:{home_text}/.opencode/bin:/usr/bin:/bin"),
+            format!(
+                "/stenio/bin:{home_text}/.local/bin:{home_text}/.opencode/bin:{home_text}/.cargo/bin:/usr/bin:/bin"
+            ),
         ),
         ("TERM", "dumb".to_string()),
         ("LANG", "C.UTF-8".to_string()),
@@ -284,25 +333,141 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
             env.push((key.to_string(), "localhost,127.0.0.1".to_string()));
         }
     }
+    env.append(&mut credential_env);
     for key in &args.pass_env {
         let value = std::env::var(key).map_err(|_| format!("{key} is not set"))?;
         env.push((key.clone(), value));
     }
+    let endpoints = declared.endpoints;
     let hosts = profile
         .hosts
         .iter()
         .map(|h| h.to_string())
         .chain(args.hosts.iter().cloned())
+        .chain(
+            endpoints
+                .iter()
+                .filter(|e| !e.ip().is_loopback())
+                .map(|e| format!("{}:{}", e.ip(), e.port())),
+        )
         .collect();
+    if net != Net::Proxy && !args.hosts.is_empty() {
+        eprintln!("stenio run: --allow-host applies to --net proxy only");
+    }
+    let relays = endpoints
+        .iter()
+        .filter(|e| e.ip().is_loopback() && net != Net::Host)
+        .map(SocketAddr::port)
+        .collect();
+    let mut caches = Vec::new();
+    if !args.no_cache {
+        let root = home.join(plan::CACHE_ROOT);
+        let slug: String = repo
+            .as_deref()
+            .unwrap_or("no-repository")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let build = (format!("cargo-build-{slug}"), plan::CARGO_BUILD);
+        for (name, inside) in plan::CACHES
+            .iter()
+            .map(|(n, p)| (n.to_string(), *p))
+            .chain([build])
+        {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                return Err(format!("{} is not a plain directory", dir.display()));
+            }
+            caches.push((dir, home.join(inside)));
+        }
+        let place = |p: &str| format!("{home_text}/{p}");
+        for (key, value) in [
+            ("CARGO_BUILD_BUILD_DIR", place(plan::CARGO_BUILD)),
+            ("npm_config_store_dir", place(".local/share/pnpm/store")),
+            ("pnpm_config_store_dir", place(".local/share/pnpm/store")),
+            ("COREPACK_HOME", place(".cache/node/corepack")),
+            ("UV_LINK_MODE", "copy".to_string()),
+        ] {
+            env.push((key.to_string(), value));
+        }
+    }
+    // The persistent home of the harness: its own mounts, never anything of the host's home.
+    let mut home_lock = None;
+    let mut kept = Vec::new();
+    if !profile.persist.is_empty() {
+        let root = home.join(plan::HOME_ROOT).join(profile.name);
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+        let lock = std::fs::File::create(root.join("lock"))
+            .map_err(|e| format!("cannot open the lock of {}: {e}", root.display()))?;
+        lock.try_lock().map_err(|_| {
+            format!(
+                "another run is using the persistent home of {}",
+                profile.name
+            )
+        })?;
+        home_lock = Some(lock);
+        for inside in profile.persist {
+            let dir = root.join(inside.replace('/', "_"));
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                return Err(format!("{} is not a plain directory", dir.display()));
+            }
+            kept.push((dir, home.join(inside)));
+        }
+    }
+    caches.append(&mut kept.clone());
+    let mut ids = (0, 0);
+    if net == Net::Public {
+        let id = |flag| {
+            command_output("id", &[flag])?
+                .parse::<u32>()
+                .map_err(|e| format!("unreadable user id: {e}"))
+        };
+        ids = (id("-u")?, id("-g")?);
+        net::prepare(&state.join("filter.nft"), &endpoints)?;
+    }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this engine: {e}"))?;
     // A fresh home has no instructions: without the operator skill a plain request such as
     // "continue the backlog" does not reach the guide.
     let mut provided = Vec::new();
+    if net == Net::Public {
+        let file = state.join("resolv.conf");
+        std::fs::write(&file, format!("nameserver {}\n", net::DNS))
+            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        provided.push((file, PathBuf::from("/etc/resolv.conf")));
+    }
     if let Some(dir) = profile.skills {
         let file = state.join("operator-skill.md");
         std::fs::write(&file, crate::hub::skill::SKILL)
             .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
         provided.push((file, home.join(dir).join("skills/stenio-operator/SKILL.md")));
+    }
+    if let Some(inside) = profile.instructions {
+        let file = state.join("instructions.md");
+        std::fs::write(&file, plan::INSTRUCTIONS)
+            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        provided.push((file, home.join(inside)));
+    }
+    let mut settings = None;
+    if let Some((from, inside)) = plan::owner_settings(profile) {
+        let (from, to) = (home.join(from), home.join(inside));
+        if std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+            if !kept.iter().all(|(dir, mounted)| {
+                to.strip_prefix(mounted)
+                    .map_or(true, |tail| plan::plain_below(dir, &dir.join(tail)))
+            }) {
+                return Err(format!(
+                    "{} is reached through a link inside the persistent home: remove that link",
+                    to.display()
+                ));
+            }
+            settings = Some(from.clone());
+            provided.push((from, to));
+        }
     }
     Ok(Prepared {
         plan: Plan {
@@ -313,15 +478,21 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
             net,
             read_only,
             writable,
+            scratch,
+            caches,
+            ids,
+            relays,
             masks,
             env,
             provided,
-            command: args.command.clone(),
         },
         state,
         branch,
         repo,
         hosts,
+        endpoints,
+        settings,
+        _home_lock: home_lock,
     })
 }
 
@@ -383,10 +554,31 @@ fn join(args: &RunArgs, id: &str, work: &Path) -> Result<(String, i64), String> 
     Ok((worker, fence))
 }
 
+/// Set by the signals that ask the supervisor to stop: it then ends the run and hands back.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop_asked(_: libc::c_int) {
+    // An atomic store is safe inside a signal handler.
+    STOP.store(true, Ordering::SeqCst);
+}
+
+fn watch_signals() {
+    let handler = stop_asked as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores into an atomic.
+        unsafe { libc::signal(signal, handler) };
+    }
+}
+
 fn supervise(prepared: &Prepared, args: &RunArgs, worker: Option<&str>) -> Result<i32, String> {
-    let mut child = Command::new("bwrap")
-        .args(prepared.plan.bwrap_args())
-        .stdin(Stdio::null())
+    let mut child = prepared
+        .plan
+        .launcher(&prepared.state.join("filter.nft"), &args.command)
+        .stdin(if args.stdin {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(|e| format!("cannot start bubblewrap (is it installed?): {e}"))?;
     let (stop, stopped) = sync_channel::<()>(1);
@@ -404,16 +596,17 @@ fn supervise(prepared: &Prepared, args: &RunArgs, worker: Option<&str>) -> Resul
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status.code().unwrap_or(1);
         }
-        if args
+        let late = args
             .timeout
-            .is_some_and(|t| started.elapsed() >= Duration::from_secs(t))
-        {
+            .is_some_and(|t| started.elapsed() >= Duration::from_secs(t));
+        let asked = STOP.load(Ordering::SeqCst);
+        if late || asked {
             // The sandbox dies with bubblewrap (--die-with-parent).
             child
                 .kill()
                 .map_err(|e| format!("cannot stop the run: {e}"))?;
             child.wait().map_err(|e| e.to_string())?;
-            break 124;
+            break if asked { 130 } else { 124 };
         }
         std::thread::sleep(Duration::from_millis(200));
     };
@@ -447,7 +640,9 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
             "work": prepared.plan.work, "branch": prepared.branch, "repo": prepared.repo,
             "writable": prepared.plan.writable, "read_only": prepared.plan.read_only,
             "masked": prepared.plan.masks.len(), "net": format!("{:?}", prepared.plan.net),
-            "hosts": prepared.hosts, "credential": args.with_credential,
+            "hosts": prepared.hosts, "local_endpoints": prepared.endpoints,
+            "caches": prepared.plan.caches.len(), "owner_settings": prepared.settings,
+            "credential": args.with_credential,
             "passed_env": args.pass_env, "worker": worker}),
     );
     let ipc = prepared.plan.ipc.clone();
@@ -465,12 +660,28 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
         )
         .map_err(|e| format!("cannot start the proxy: {e}"))?;
     }
+    for e in prepared.endpoints.iter().filter(|e| e.ip().is_loopback()) {
+        if prepared.plan.relays.contains(&e.port()) {
+            proxy::relay(&ipc.join(format!("local-{}.sock", e.port())), *e)
+                .map_err(|x| format!("cannot offer the local endpoint {e}: {x}"))?;
+        }
+    }
+    let prepared = Arc::new(prepared);
+    let receipts = prepared.clone();
     let context = broker::Context {
         queues: crate::opportunity::vault_root(None),
         worker: worker.clone(),
         repo: prepared.repo.clone(),
         work: prepared.plan.work.clone(),
         state: state.clone(),
+        receipts: Some(Arc::new(move |dir, command| {
+            receipt::execute(
+                &receipts.plan,
+                &receipts.state.join("filter.nft"),
+                dir,
+                command,
+            )
+        })),
     };
     let log = state.join("audit.jsonl");
     broker::serve(
@@ -489,7 +700,10 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
         prepared.plan.work.display(),
         manifest.display()
     );
+    watch_signals();
     let code = supervise(&prepared, args, worker.as_deref())?;
+    // A signal may have ended the child before the loop saw it.
+    let stopped = STOP.load(Ordering::SeqCst);
     append(&manifest, json!({"event": "end", "exit": code}));
     if let Some((worker, fence)) = &claim {
         let fence = fence.to_string();
@@ -512,9 +726,17 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
             event.extend(["--branch", branch]);
         }
         // The agent may have handed the work back, which ends the claim.
-        if let Err(e) = hub(&event) {
+        let recorded = hub(&event);
+        if let Err(e) = &recorded
+            && !e.contains("stale_fence")
+        {
             eprintln!("stenio run: no final checkpoint ({e})");
-        } else if args.ledger.row.is_none()
+        }
+        if stopped {
+            // The owner stopped the run: nothing stays claimed in its name.
+            release_all(worker);
+        } else if recorded.is_ok()
+            && args.ledger.row.is_none()
             && let Err(e) = hub(&["release", "--worker", worker, "--fence", &fence])
         {
             eprintln!("stenio run: {e}");
@@ -523,10 +745,77 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     Ok(code)
 }
 
-/// First process of a sandbox with a proxy: offers it on loopback, then runs the command.
-fn inner(command: &[String]) -> Result<i32, String> {
-    let socket = Path::new(plan::IPC).join("proxy.sock");
-    proxy::forward(plan::PROXY_ADDR, socket).map_err(|e| format!("no loopback proxy: {e}"))?;
+/// The fences a worker still holds, from the pages of `hub status`.
+fn held_fences(page: &Value, worker: &str) -> Vec<i64> {
+    let mut fences: Vec<i64> = page["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["kind"] == "claim" && i["holder"] == worker)
+        .filter_map(|i| i["fence"].as_i64())
+        .collect();
+    fences.dedup();
+    fences
+}
+
+fn release_all(worker: &str) {
+    let mut fences = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let from = cursor.to_string();
+        let page = match hub(&["status", "--cursor", &from]) {
+            Ok(page) => page,
+            Err(e) => {
+                eprintln!("stenio run: cannot list the claims to release: {e}");
+                break;
+            }
+        };
+        fences.extend(held_fences(&page, worker));
+        match page["next_cursor"].as_u64() {
+            Some(next) if next > cursor => cursor = next,
+            _ => break,
+        }
+    }
+    fences.sort_unstable();
+    fences.dedup();
+    for fence in fences {
+        let fence = fence.to_string();
+        if let Err(e) = hub(&[
+            "release",
+            "--worker",
+            worker,
+            "--fence",
+            &fence,
+            "--reason",
+            "run stopped",
+        ]) {
+            eprintln!("stenio run: {e}");
+        }
+    }
+}
+
+/// First process of a sandbox that has something to offer on loopback (the proxy, declared local
+/// endpoints): offers it, then runs the command.
+fn inner(argv: &[String]) -> Result<i32, String> {
+    let ipc = Path::new(plan::IPC);
+    let mut rest = argv.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--proxy" => proxy::forward(plan::PROXY_ADDR, ipc.join("proxy.sock"))
+                .map_err(|e| format!("no loopback proxy: {e}"))?,
+            "--relay" => {
+                let port = rest.next().ok_or("no port")?;
+                proxy::forward(
+                    &format!("127.0.0.1:{port}"),
+                    ipc.join(format!("local-{port}.sock")),
+                )
+                .map_err(|e| format!("no local endpoint on port {port}: {e}"))?;
+            }
+            "--" => break,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    let command: Vec<&String> = rest.collect();
     let (program, rest) = command.split_first().ok_or("no command")?;
     let status = Command::new(program)
         .args(rest)
@@ -548,10 +837,10 @@ struct PublishArgs {
 
 pub fn run_cli(argv: &[String]) -> i32 {
     let done = match argv.first().map(String::as_str) {
-        Some("inner") => {
-            let command = argv.get(2..).unwrap_or_default();
-            inner(command)
-        }
+        Some("inner") => inner(argv.get(1..).unwrap_or_default()),
+        Some("netns") => net::enter(argv.get(1..).unwrap_or_default()),
+        Some("receipt-tree") => receipt::tree_inner(argv.get(1..).unwrap_or_default()),
+        Some("receipt-inner") => receipt::inner(argv.get(1..).unwrap_or_default()),
         Some("probe") => probe::run(),
         Some("publish") => {
             let all =

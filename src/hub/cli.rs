@@ -9,7 +9,7 @@ use super::config::{self, Config, WORKER_ENV};
 use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, quota, receipt,
+    HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, owner, quota, receipt,
     remote, route, server, skill, view,
 };
 
@@ -285,6 +285,37 @@ enum Cmd {
         options: Vec<String>,
         #[arg(long)]
         recommend: Option<String>,
+        #[arg(long, requires = "fallback", help = "When --default applies, e.g. 24h")]
+        deadline: Option<String>,
+        #[arg(
+            long = "default",
+            requires = "deadline",
+            help = "The safe assumption after the deadline; it never releases a merge"
+        )]
+        fallback: Option<String>,
+    },
+    /// Retire your own question, or a stale one of a silent worker (audited; releases no merge)
+    Retire {
+        #[command(flatten)]
+        who: Who,
+        #[arg(long)]
+        id: i64,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Owner only, at a terminal: end a question and release what it holds
+    Dismiss {
+        #[arg(long)]
+        id: i64,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Owner only, at a terminal: approve exact pull request heads the engine refuses to merge
+    ApproveMerge {
+        #[arg(long = "pr", required = true, help = "owner/name#number, repeatable")]
+        pulls: Vec<String>,
+        #[arg(long = "for", default_value = "24h", help = "Up to 168h")]
+        lasting: String,
     },
     /// Signed owner grants: off until the owner enrolls a signer (`grant guide`)
     Grant {
@@ -664,10 +695,12 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             text,
             options,
             recommend,
+            deadline,
+            fallback,
         } => send(
             "hub_ask",
             json!({"worker": who.id()?, "row": row, "text": text, "options": options,
-                "recommendation": recommend}),
+                "recommendation": recommend, "deadline": deadline, "default": fallback}),
         ),
         Cmd::Answer { id, text, via } => {
             send("answer", json!({"id": id, "text": text, "via": via}))
@@ -685,6 +718,9 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Questions { all, cursor } => send("questions", json!({"all": all, "cursor": cursor})),
         Cmd::Grant { command } => command.run(send),
         local @ Cmd::Backlog { .. } => execute_local(local),
+        Cmd::Retire { .. } | Cmd::Dismiss { .. } | Cmd::ApproveMerge { .. } => Err(
+            HubError::Usage("this command runs on the machine that holds the ledger".to_string()),
+        ),
         Cmd::Receipt {
             who,
             row,
@@ -939,8 +975,12 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             text,
             options,
             recommend,
+            deadline,
+            fallback,
         } => {
             let request = ledger::Question {
+                deadline_secs: deadline.as_deref().map(parse_ttl).transpose()?,
+                fallback,
                 worker: who.id()?,
                 row,
                 text,
@@ -958,6 +998,23 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 ));
             }
             ledger::answer(&mut open()?, id, &text, &via)
+        }
+        Cmd::Retire { who, id, reason } => {
+            owner::end_question(&mut open()?, id, Some(&who.id()?), &reason)
+        }
+        Cmd::Dismiss { id, reason } => {
+            owner::at_owner_terminal()?;
+            owner::end_question(&mut open()?, id, None, &reason)
+        }
+        Cmd::ApproveMerge { pulls, lasting } => {
+            owner::at_owner_terminal()?;
+            owner::approve(
+                &mut open()?,
+                &merge::Gh,
+                &pulls,
+                parse_ttl(&lasting)?,
+                owner::typed_yes,
+            )
         }
         Cmd::Receipt {
             who,

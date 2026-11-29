@@ -250,18 +250,9 @@ fn decide(
     };
     let covers = |f: &Finding| {
         needs_lease(f.rule)
-            && held.iter().any(|claim| {
-                if f.rule == MERGE {
-                    // Only a release claim, and only by the repository's own name.
-                    claim.starts_with("release:")
-                        && f.repo
-                            .as_deref()
-                            .and_then(|r| r.rsplit('/').next())
-                            .is_some_and(|name| names_target(claim, name))
-                } else {
-                    names_target(claim, &format!("{} {}", f.segment, place_of(&f.cwd)))
-                }
-            })
+            && held
+                .iter()
+                .any(|claim| names_target(claim, &format!("{} {}", f.segment, place_of(&f.cwd))))
     };
     let leased = found.iter().any(&covers);
     if leased {
@@ -370,7 +361,8 @@ fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
     let first = decision.denied.first().map_or(PUBLISH, |f| f.rule);
     let way = if first == MERGE {
         "open the pull request and merge it with `stenio hub merge --repo <owner/name> --pr <n>` \
-         (it checks the tests and records who merged); if it refuses, leave it open and report, or "
+         (it checks the tests and records who merged); if it refuses, leave it open and report: for \
+         guarded files the owner records `stenio hub approve-merge --pr <owner/name>#<n>`, or "
             .to_string()
     } else if first == PUBLISH {
         "claim the lease of this target first (stenio hub claim --worker <id> release:<name>, \

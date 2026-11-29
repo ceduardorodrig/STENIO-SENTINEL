@@ -1,9 +1,15 @@
 //! Offline fixtures of the sandbox rules (no bubblewrap needed); `stenio run probe` is the proof
 //! on a real host.
 
-use super::broker::{Context, branch_ok, publish_blocked, self_contained, vet};
-use super::plan::{Limits, Mask, Net, PROFILES, Plan};
+use super::broker::{Context, branch_ok, publish_blocked, receipt_request, self_contained, vet};
+use super::held_fences;
+use super::net::{PASTA, host_networks, parse, pick, rules};
+use super::plan::{
+    CACHE_ROOT, HOME_ROOT, Limits, Mask, Net, PROFILES, Plan, SETTINGS_ROOT, owner_settings,
+    plain_below,
+};
 use super::proxy::{allowed, target};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 const HOME: &str = "/home/fixture";
@@ -70,12 +76,18 @@ fn plan(net: Net) -> Vec<String> {
         net,
         read_only: vec![PathBuf::from("/srv/ref")],
         writable: Vec::new(),
+        scratch: vec![PathBuf::from("/home/fixture/.rustup")],
+        caches: vec![(
+            "/home/fixture/.cache/stenio-run-cache/npm".into(),
+            "/home/fixture/.npm".into(),
+        )],
+        ids: (1000, 1001),
+        relays: Vec::new(),
         masks: vec![Mask::Blank(PathBuf::from("/srv/ref/.env"))],
-        env: Vec::new(),
+        env: vec![("KEY".to_string(), "fixture-value".to_string())],
         provided: vec![("/srv/state/skill.md".into(), "/home/x/skill.md".into())],
-        command: strings(&["agent"]),
     }
-    .bwrap_args()
+    .bwrap_args(&strings(&["agent"]))
 }
 
 fn plan_cases() -> Vec<(&'static str, bool)> {
@@ -91,18 +103,24 @@ fn plan_cases() -> Vec<(&'static str, bool)> {
         (
             "isolate-drops-privileges",
             run(&["--cap-drop", "ALL"])
-                && [
-                    "--unshare-all",
-                    "--disable-userns",
-                    "--new-session",
-                    "--clearenv",
-                ]
+                && ["--unshare-all", "--disable-userns", "--new-session"]
+                    .iter()
+                    .all(|f| has(f)),
+        ),
+        (
+            "isolate-env-never-on-command-line",
+            !args
                 .iter()
-                .all(|f| has(f)),
+                .any(|a| a.contains("fixture-value") || a == "--setenv"),
         ),
         (
             "isolate-only-task-writable",
-            writable == ["/srv/task/work"] && run(&["--remount-ro", "/"]),
+            writable
+                == [
+                    "/srv/task/work",
+                    "/home/fixture/.cache/stenio-run-cache/npm",
+                ]
+                && run(&["--remount-ro", "/"]),
         ),
         (
             "isolate-no-host-trees",
@@ -118,7 +136,24 @@ fn plan_cases() -> Vec<(&'static str, bool)> {
         ),
         (
             "isolate-net-only-when-asked",
-            !has("--share-net") && plan(Net::Host).iter().any(|a| a == "--share-net"),
+            !has("--share-net")
+                && !plan(Net::None).iter().any(|a| a == "--share-net")
+                && plan(Net::Host).iter().any(|a| a == "--share-net"),
+        ),
+        (
+            "isolate-public-restores-user",
+            plan(Net::Public)
+                .windows(4)
+                .any(|s| s == ["--uid", "1000", "--gid", "1001"]),
+        ),
+        (
+            "isolate-toolchain-writes-discarded",
+            run(&[
+                "--overlay-src",
+                "/home/fixture/.rustup",
+                "--tmp-overlay",
+                "/home/fixture/.rustup",
+            ]),
         ),
     ]
 }
@@ -156,6 +191,7 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
         work: PathBuf::from("/srv/task/work"),
         queues: PathBuf::from("/srv/vault"),
         state: PathBuf::from("/srv/state"),
+        receipts: None,
     };
     let ok = |a: &[&str]| vet(&strings(a), &ctx).is_ok();
     vec![
@@ -176,6 +212,22 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
                 && !ok(&["token", "--out", "/tmp/x"])
                 && !ok(&["backlog", "--path", "/"])
                 && !ok(&["beat", "--from-hook"]),
+        ),
+        (
+            "isolate-broker-receipt-own-tree",
+            receipt_request(
+                &strings(&[
+                    "receipt", "--worker", "x", "--row", "GB-1", "--tree", ".", "--", "a", "--b",
+                ]),
+                &ctx,
+            ) == Ok(("GB-1".to_string(), ctx.work.clone(), strings(&["a", "--b"])))
+                && receipt_request(
+                    &strings(&["receipt", "--row", "GB-1", "--tree", "/srv", "--", "a"]),
+                    &ctx,
+                )
+                .is_err()
+                && receipt_request(&strings(&["receipt", "--row", "GB-1", "--tree", "."]), &ctx)
+                    .is_err(),
         ),
         (
             "isolate-broker-claims",
@@ -214,6 +266,119 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
     ]
 }
 
+fn net_cases() -> Vec<(&'static str, bool)> {
+    let declared = parse("local_endpoints = [\"100.64.1.2:11434\", \"127.0.0.1:8080\"]");
+    let host = host_networks(
+        &json!([{"addr_info": [{"local": "2001:db8:1::5", "prefixlen": 64}]}]),
+        &json!([{"dst": "203.0.113.0/24"}, {"dst": "default"}, {"dst": "0.0.0.0/1"},
+                {"dst": "198.51.100.7"}, {"dst": "1.2.3.4; flush ruleset"}]),
+    );
+    let text = rules(
+        &host,
+        declared
+            .as_ref()
+            .map_or(&[][..], |d| d.endpoints.as_slice()),
+    );
+    let accept = "ip daddr 100.64.1.2 tcp dport 11434 accept";
+    let pair = |a: &str, b: &str| PASTA.windows(2).any(|w| w == [a, b]);
+    vec![
+        (
+            "isolate-net-refuses-internal",
+            [
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "fc00::/7",
+                "fe80::/10",
+                "::ffff:0:0/96",
+            ]
+            .iter()
+            .all(|r| text.lines().any(|l| l.contains(r) && l.ends_with("reject")))
+                && text.contains("policy accept"),
+        ),
+        (
+            "isolate-net-refuses-host-networks",
+            host == ["198.51.100.7/32", "2001:db8:1::5/64", "203.0.113.0/24"]
+                && text.contains("ip daddr 203.0.113.0/24 reject")
+                && text.contains("ip6 daddr 2001:db8:1::5/64 reject")
+                && !text.contains("flush"),
+        ),
+        (
+            "isolate-net-declared-endpoint-only",
+            text.find(accept)
+                .zip(text.find("reject"))
+                .is_some_and(|(a, r)| a < r)
+                && !text.contains("dport 8080")
+                && parse("local_endpoints = [\"model.lan:1\"]").is_err()
+                && parse("allow_all = true").is_err(),
+        ),
+        (
+            "isolate-credential-only-named",
+            pick("OTHER=x\nexport A=\"fixture\"\n", &strings(&["A"]))
+                == Ok(vec![("A".to_string(), "fixture".to_string())])
+                && pick("A=\n", &strings(&["A"])).is_err(),
+        ),
+        (
+            "isolate-stop-releases-own-fences",
+            held_fences(
+                &json!({"items": [{"kind": "claim", "holder": "w-1", "fence": 4},
+                    {"kind": "claim", "holder": "w-1", "fence": 4},
+                    {"kind": "claim", "holder": "w-2", "fence": 5},
+                    {"kind": "question", "holder": "w-1", "fence": 6}]}),
+                "w-1",
+            ) == [4],
+        ),
+        (
+            "isolate-net-forwards-no-host-port",
+            ["--tcp-ports", "--udp-ports", "--tcp-ns", "--udp-ns"]
+                .iter()
+                .all(|f| pair(f, "none"))
+                && PASTA.contains(&"--no-map-gw"),
+        ),
+        (
+            "isolate-caches-closed-to-grants",
+            Limits::load(Path::new(HOME)).is_ok_and(|l| {
+                l.refusal(&Path::new(HOME).join(CACHE_ROOT).join("npm"))
+                    .is_some()
+            }),
+        ),
+    ]
+}
+
+/// Owner settings come from the closed directory, and the persistent homes are closed to grants.
+fn home_cases() -> Vec<(&'static str, bool)> {
+    let declared = PROFILES
+        .iter()
+        .filter_map(owner_settings)
+        .collect::<Vec<_>>();
+    let closed = Limits::load(Path::new(HOME)).is_ok_and(|l| {
+        [HOME_ROOT, SETTINGS_ROOT]
+            .iter()
+            .all(|d| l.refusal(&Path::new(HOME).join(d).join("x")).is_some())
+    });
+    let root = std::env::temp_dir().join(format!("stenio-isolate-home-{}", std::process::id()));
+    let made = std::fs::create_dir_all(root.join("a"));
+    let plain = plain_below(&root, &root.join("a/settings.json"));
+    let linked = std::os::unix::fs::symlink("/srv/x", root.join("a/settings.json"))
+        .map(|()| !plain_below(&root, &root.join("a/settings.json")));
+    let removed = std::fs::remove_dir_all(&root);
+    vec![
+        (
+            "isolate-owner-settings-from-closed-dir",
+            declared.len() == PROFILES.len() - 1
+                && declared.iter().all(|(f, _)| f.starts_with(SETTINGS_ROOT))
+                && closed,
+        ),
+        (
+            "isolate-persistent-home-no-links",
+            made.is_ok() && plain && linked.is_ok_and(|b| b) && removed.is_ok(),
+        ),
+    ]
+}
+
 /// A temporary checkout skeleton: self-contained until it borrows objects.
 fn tree_cases() -> Vec<(&'static str, bool)> {
     let root = std::env::temp_dir().join(format!("stenio-isolate-{}", std::process::id()));
@@ -241,6 +406,7 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
         work: root.clone(),
         queues: root.clone(),
         state: root.clone(),
+        receipts: None,
     };
     let outside = std::os::unix::fs::symlink("/", root.join("out")).map(|()| {
         let claim = format!("tree:{}", root.join("out").display());
@@ -280,6 +446,8 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         broker_cases(),
         tree_cases(),
         provided_cases(),
+        net_cases(),
+        home_cases(),
     ]
     .concat()
     .into_iter()
