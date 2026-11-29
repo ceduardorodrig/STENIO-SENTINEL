@@ -33,6 +33,13 @@ commands = [
     "docker system prune --volumes", "podman system prune --volumes",
     "docker compose down -v|--volumes", "podman compose down -v|--volumes",
     "docker-compose down -v|--volumes", "gh repo delete", "gh release delete|delete-asset",
+    # Backup, mirror and sync jobs that delete what is no longer in their source (5.2.1: an
+    # unattended worker ran `config-backup` and 25373 mirrored files went away). The owner's
+    # grant is `stenio gate override --rule GATE-BACKUP`. Only a dry run the job supports passes.
+    "config-backup !--dry-run", "rclone-gdrive-backup", "restic-configs-backup",
+    "agentic-ai-backup", "homelab-docs-sync", "rclone bisync !--dry-run",
+    "systemctl start|restart|try-restart|reload-or-restart hl-config-backup|hl-config-backup.service|hl-config-backup.timer|hl-rclone-gdrive-backup|hl-rclone-gdrive-backup.service|hl-rclone-gdrive-backup.timer|hl-restic-configs-backup|hl-restic-configs-backup.service|hl-restic-configs-backup.timer|hl-agentic-ai-backup|hl-agentic-ai-backup.service|hl-agentic-ai-backup.timer|hl-ceduardorodrig-docs-sync|hl-ceduardorodrig-docs-sync.service|hl-ceduardorodrig-docs-sync.timer|hl-mnemocine-docs-sync|hl-mnemocine-docs-sync.service|hl-mnemocine-docs-sync.timer",
+    "systemctl enable|reenable --now hl-config-backup|hl-config-backup.service|hl-config-backup.timer|hl-rclone-gdrive-backup|hl-rclone-gdrive-backup.service|hl-rclone-gdrive-backup.timer|hl-restic-configs-backup|hl-restic-configs-backup.service|hl-restic-configs-backup.timer|hl-agentic-ai-backup|hl-agentic-ai-backup.service|hl-agentic-ai-backup.timer|hl-ceduardorodrig-docs-sync|hl-ceduardorodrig-docs-sync.service|hl-ceduardorodrig-docs-sync.timer|hl-mnemocine-docs-sync|hl-mnemocine-docs-sync.service|hl-mnemocine-docs-sync.timer",
 ]
 
 [[rule]]

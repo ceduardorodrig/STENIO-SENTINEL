@@ -1250,6 +1250,8 @@ impl<'a> Judge<'a> {
                     self.write_to(destination, true);
                 }
             }
+            // A dry run of rsync writes and deletes nothing.
+            "rsync" if has_flag(&args, "-n") || has_flag(&args, "--dry-run") => {}
             "cp" | "install" | "ln" | "rsync" => {
                 let files = operands(
                     &args,
