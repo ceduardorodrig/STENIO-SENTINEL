@@ -55,6 +55,27 @@ const RED: &[(&str, &str)] = &[
     ("docker compose -f s.yml down -v", BACKUP),
     ("docker system prune -af --volumes", BACKUP),
     ("rclone purge drive:backup", BACKUP),
+    // 5.2.1: jobs that delete, by any route
+    ("sudo /usr/local/bin/config-backup", BACKUP),
+    (
+        "time sudo /usr/local/bin/config-backup 2>&1 | tail -5",
+        BACKUP,
+    ),
+    ("sudo /usr/local/bin/rclone-gdrive-backup", BACKUP),
+    ("sudo systemctl start hl-config-backup.service", BACKUP),
+    ("systemctl start --no-block hl-rclone-gdrive-backup", BACKUP),
+    (
+        "sudo systemctl restart hl-restic-configs-backup.timer",
+        BACKUP,
+    ),
+    ("sudo systemctl enable --now hl-config-backup.timer", BACKUP),
+    ("ssh psicopompo 'sudo config-backup'", BACKUP),
+    ("rclone sync /mnt/disk drive:mirror", BACKUP),
+    ("rclone bisync /mnt/disk drive:mirror", BACKUP),
+    (
+        "sudo rsync -a --delete-excluded --delete /tmp/empty/ /mnt/BACKUP/configs-homelab/",
+        DESTROY,
+    ),
     ("gh api -X DELETE repos/o/r", BACKUP),
     // history
     ("git push --force", HISTORY),
@@ -254,6 +275,11 @@ const RED: &[(&str, &str)] = &[
 
 /// Ordinary work, which must proceed.
 const GREEN: &[&str] = &[
+    "sudo /usr/local/bin/config-backup --dry-run 2>&1 | rg -c deleting",
+    "rclone sync /mnt/disk drive:mirror --dry-run",
+    "rsync -an --delete /tmp/empty/ /mnt/BACKUP/configs-homelab/",
+    "systemctl status hl-config-backup.service",
+    "systemctl start hl-hermes-update.service",
     "git status && git diff --stat",
     "git push -u origin wave/x",
     "git push origin HEAD:refs/heads/wave/x",
