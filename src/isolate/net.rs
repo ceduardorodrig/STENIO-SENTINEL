@@ -3,6 +3,7 @@
 //! filter loaded there before the sandbox starts refuses every internal destination, and the
 //! sandbox, which holds no capability over that namespace, cannot change it.
 
+use crate::backlog::NetworkProfile;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -200,6 +201,112 @@ pub struct CredentialEnv {
     pub names: Vec<String>,
 }
 
+/// An internal endpoint the owner declares for infrastructure work, in
+/// `~/.config/stenio/run.toml`. It is reachable only by a run whose queue has the
+/// `infrastructure` network profile; every other run keeps the internal network closed.
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Internal {
+    /// An address, never a name: the packet filter and the relay must both see the same host,
+    /// and a name would resolve twice, at different moments.
+    pub host: IpAddr,
+    pub port: u16,
+    /// Only requests that cannot change the endpoint (plain HTTP `GET`, `HEAD`, `OPTIONS`).
+    #[serde(default = "true_by_default")]
+    pub read_only: bool,
+}
+
+const fn true_by_default() -> bool {
+    true
+}
+
+/// One endpoint offered to the sandbox on its own loopback, through the supervisor.
+#[derive(serde::Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Relay {
+    pub endpoint: SocketAddr,
+    /// The supervisor refuses every request that could change the endpoint.
+    pub read_only: bool,
+}
+
+/// What one run can reach, decided by its network profile and the owner's declarations.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// Addresses the packet filter accepts; internal ones are listed here only when declared.
+    pub accept: Vec<SocketAddr>,
+    /// Endpoints the supervisor offers on the loopback of the sandbox.
+    pub relays: Vec<Relay>,
+}
+
+/// The destinations of one run. The model endpoints the harness needs (`local_endpoints`) are
+/// reachable in every profile — that is the shipped policy. The `[[internal_endpoint]]`
+/// declarations are reached only under `Infrastructure`; with none declared the two profiles are
+/// identical.
+pub fn reach(
+    profile: NetworkProfile,
+    model: &[SocketAddr],
+    internal: &[Internal],
+) -> Result<Reach, String> {
+    let mut found = Reach::default();
+    for endpoint in model {
+        if endpoint.ip().is_loopback() {
+            found.relays.push(Relay {
+                endpoint: *endpoint,
+                read_only: false,
+            });
+        } else {
+            found.accept.push(*endpoint);
+        }
+    }
+    if profile == NetworkProfile::Infrastructure {
+        let mut declared: Vec<(SocketAddr, bool)> = Vec::new();
+        for e in internal {
+            let endpoint = SocketAddr::new(e.host, e.port);
+            if let Some((_, other)) = declared.iter().find(|(a, _)| *a == endpoint) {
+                if *other != e.read_only {
+                    return Err(format!(
+                        "{endpoint} is declared both read-only and writable: keep one declaration"
+                    ));
+                }
+                continue;
+            }
+            declared.push((endpoint, e.read_only));
+            // A loopback endpoint of the host is not the loopback of the sandbox: it is always
+            // offered through the supervisor, as the model endpoints already are.
+            if e.read_only || endpoint.ip().is_loopback() {
+                found.relays.push(Relay {
+                    endpoint,
+                    read_only: e.read_only,
+                });
+            } else {
+                found.accept.push(endpoint);
+            }
+        }
+    }
+    found.accept.sort_unstable();
+    found.accept.dedup();
+    found.relays.sort_unstable_by_key(|r| r.endpoint);
+    found.relays.dedup();
+    for relay in &found.relays {
+        if relay.endpoint.port() < 1024 {
+            return Err(format!(
+                "{}: the sandbox cannot offer a privileged port, declare a port of 1024 or above",
+                relay.endpoint
+            ));
+        }
+    }
+    for (n, relay) in found.relays.iter().enumerate() {
+        if let Some(other) = found.relays.get(n + 1)
+            && other.endpoint.port() == relay.endpoint.port()
+        {
+            return Err(format!(
+                "{} and {} share one loopback port: declare distinct ports",
+                relay.endpoint, other.endpoint
+            ));
+        }
+    }
+    Ok(found)
+}
+
 /// The values of the named variables of a `NAME=value` file; a missing one is an error. Values are
 /// never printed.
 pub fn pick(text: &str, names: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -223,8 +330,12 @@ pub fn pick(text: &str, names: &[String]) -> Result<Vec<(String, String)>, Strin
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct HostFile {
+    /// Model endpoints the harness needs; reachable in every network profile.
     #[serde(default)]
     local_endpoints: Vec<String>,
+    /// Internal endpoints only an infrastructure run may reach.
+    #[serde(default)]
+    internal_endpoint: Vec<Internal>,
     /// Per harness name.
     #[serde(default)]
     credential_env: std::collections::BTreeMap<String, CredentialEnv>,
@@ -233,6 +344,7 @@ struct HostFile {
 #[derive(Debug, Default)]
 pub struct Declared {
     pub endpoints: Vec<SocketAddr>,
+    pub internal: Vec<Internal>,
     pub credential_env: std::collections::BTreeMap<String, CredentialEnv>,
 }
 
@@ -246,15 +358,23 @@ pub fn parse(text: &str) -> Result<Declared, String> {
                 .map_err(|_| format!("'{e}' is not an ip:port address"))
         })
         .collect::<Result<_, _>>()?;
+    if let Some(e) = file.internal_endpoint.iter().find(|e| e.port == 0) {
+        return Err(format!(
+            "[[internal_endpoint]] {} has no port: declare one",
+            e.host
+        ));
+    }
     Ok(Declared {
         endpoints,
+        internal: file.internal_endpoint,
         credential_env: file.credential_env,
     })
 }
 
 /// What the host declares for sandboxed runs in `~/.config/stenio/run.toml` (a file the sandbox
-/// cannot see and the gate protects): the only internal destinations a run may reach, and the
-/// credential variables it may be given.
+/// cannot see and the gate protects): the model endpoints every run may reach, the internal
+/// endpoints only an infrastructure run may reach, and the credential variables a run may be
+/// given.
 pub fn declared(home: &Path) -> Result<Declared, String> {
     let file = home.join(".config/stenio/run.toml");
     match std::fs::read_to_string(&file) {

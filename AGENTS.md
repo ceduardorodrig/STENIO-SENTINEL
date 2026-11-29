@@ -315,3 +315,35 @@ Acceptance tests: `tests/hub_ledger.rs` (design A1 to A18).
 - Known limits: one host and one Unix user (edits are detected, not prevented); no proof replay,
   signed grants, worker sandbox or remote ledger; the HTTP server has no ledger tools; a quota
   sample older than five minutes counts as unknown until `hub quota refresh`.
+
+## Network profile per queue (`stenio run`, 2026-11-29)
+
+A sandboxed run gets its network from the queue of the row it works, so infrastructure work can
+reach an internal endpoint without opening the internal network to code work.
+
+- The registry (`backlog-queues.toml`) carries `network` per queue: `"code"` (default) or
+  `"infrastructure"`. Only the homelab queue (`HB-`) is infrastructure. `src/backlog.rs`
+  answers `network_profile(row)`; the profile follows the row id, and no row (or an id of no
+  queue) is `code`.
+- `~/.config/stenio/run.toml` carries two different declarations and they must not be mixed:
+  `local_endpoints` are the model endpoints the harness needs and every profile reaches (the
+  shipped policy); `[[internal_endpoint]]` is `host` (an IP, never a name), `port` and
+  `read_only` (default true), and only an infrastructure run reaches it. With none declared the
+  two profiles produce the same filter and the same relays — a queue flag alone widens nothing.
+- `net::reach()` is the single decision point: it returns the addresses the packet filter
+  accepts and the endpoints the supervisor relays on the sandbox loopback (a loopback endpoint
+  of the host is never the loopback of the sandbox). Read-only endpoints are relayed and
+  filtered by `proxy::relay_read_only` — plain HTTP `GET`/`HEAD`/`OPTIONS`, no announced body, no
+  protocol upgrade — and every request is an audit event (`read_only_endpoint`). A writable
+  declared endpoint needs `read_only = false`; an address outside the host loopback also needs
+  `--net public`.
+- Fail closed: a host name, a port of 0, a privileged relay port (below 1024), two relayed
+  endpoints on one port, or one address declared both read-only and writable refuses the run.
+  The declarations are read but never applied on the `code` profile, so a broken declaration
+  cannot break code work.
+- Proof: `stenio run probe` declares its own canary endpoint in a temporary home and works a row
+  of the infrastructure queue, so it shows a read passing, a write refused (405) and every
+  other internal target closed, plus a code run that cannot reach the canary. Offline cases in
+  `src/isolate/selftest.rs` (`isolate-net-*`, `isolate-queue-network-profile`) and
+  `src/isolate/proxy.rs` (a live relay) run under `cargo test`. `src/isolate/` carries no
+  Guardian anchors.

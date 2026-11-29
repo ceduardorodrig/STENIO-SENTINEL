@@ -118,6 +118,33 @@ impl Table {
     }
 }
 
+/// The network a sandboxed `stenio run` receives when it works a row of a queue.
+///
+/// `Code` is the shipped policy of a run: the public internet, and every internal destination
+/// refused (`localhost`, the LAN, the tailnet, link-local and metadata addresses), apart from the
+/// model endpoints the owner declares as `local_endpoints`. `Infrastructure` adds only the
+/// endpoints the owner declares as `[[internal_endpoint]]` in `~/.config/stenio/run.toml`,
+/// read-only unless the declaration says otherwise. With no declaration the two profiles are
+/// identical, so marking a queue changes nothing on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkProfile {
+    /// The public internet; internal destinations are closed.
+    #[default]
+    Code,
+    /// The public internet plus the endpoints the owner declares for infrastructure work.
+    Infrastructure,
+}
+
+impl NetworkProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NetworkProfile::Code => "code",
+            NetworkProfile::Infrastructure => "infrastructure",
+        }
+    }
+}
+
 /// A backlog queue, declared in the embedded registry (`backlog-queues.toml`). All queues share
 /// one lifecycle model; `linked` decides whether items are also traced both ways to the
 /// documents they reference (`pending:` frontmatter). The homelab queue is linked; the product
@@ -137,6 +164,9 @@ struct Queue {
     /// The queue directory is mirrored to a public repository.
     #[serde(default)]
     published: bool,
+    /// The network of a sandboxed run that works a row of this queue.
+    #[serde(default)]
+    network: NetworkProfile,
 }
 
 #[derive(serde::Deserialize)]
@@ -156,6 +186,28 @@ fn registry() -> Vec<Queue> {
     toml::from_str::<Registry>(REGISTRY_TOML)
         .map(|r| r.queue)
         .unwrap_or_default()
+}
+
+/// The network profile of a run that works `row`: the queue that owns the id decides, so a row
+/// of an unregistered queue, a malformed id or no row at all keeps the closed internal network.
+pub fn network_profile(row: Option<&str>) -> NetworkProfile {
+    let Some(row) = row else {
+        return NetworkProfile::Code;
+    };
+    let upper = row.trim().to_ascii_uppercase();
+    registry()
+        .into_iter()
+        .find(|q| upper.starts_with(&q.prefix))
+        .map(|q| q.network)
+        .unwrap_or_default()
+}
+
+/// Prefix of the first queue that receives `profile`, e.g. to build a row for `stenio run probe`.
+pub fn queue_prefix_with(profile: NetworkProfile) -> Option<String> {
+    registry()
+        .into_iter()
+        .find(|q| q.network == profile)
+        .map(|q| q.prefix)
 }
 
 /// Directory of a queue under `repo_root`, if the audited path contains it.
@@ -1807,6 +1859,39 @@ mod tests {
     }
 
     #[test]
+    fn only_infrastructure_queues_widen_the_network() {
+        let queues = registry();
+        let infra: Vec<&str> = queues
+            .iter()
+            .filter(|q| q.network == NetworkProfile::Infrastructure)
+            .map(|q| q.prefix.as_str())
+            .collect();
+        assert_eq!(
+            infra,
+            vec!["HB-"],
+            "only the homelab queue may reach the owner's declared internal endpoints"
+        );
+        // The profile follows the row, whatever its case; an id of no queue, and no row at all,
+        // keep the closed internal network.
+        assert_eq!(
+            network_profile(Some("HB-001")),
+            NetworkProfile::Infrastructure
+        );
+        assert_eq!(
+            network_profile(Some("hb-001")),
+            NetworkProfile::Infrastructure
+        );
+        for row in ["GB-001", "SB-001", "MB-001", "XX-001", "", "HB"] {
+            assert_eq!(network_profile(Some(row)), NetworkProfile::Code, "{row}");
+        }
+        assert_eq!(network_profile(None), NetworkProfile::Code);
+        assert_eq!(
+            queue_prefix_with(NetworkProfile::Infrastructure),
+            Some("HB-".to_string())
+        );
+    }
+
+    #[test]
     fn scaffold_rejects_bad_or_taken_prefixes() {
         let dir = std::env::temp_dir().join(format!("stenio-scaffold-bad-{}", std::process::id()));
         assert!(scaffold_queue("tb-", &dir, None).is_err());
@@ -1842,6 +1927,7 @@ mod tests {
             linked: false,
             self_if_named: false,
             published: false,
+            network: NetworkProfile::Code,
         };
         let report = audit_queue(&root, &dir, &queue);
         let _ = fs::remove_dir_all(&root);

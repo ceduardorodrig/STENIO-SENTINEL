@@ -141,6 +141,130 @@ pub fn relay(socket: &Path, endpoint: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
+/// The method of a plain HTTP/1 request that cannot change the endpoint it is sent to. `None` for
+/// anything else: another protocol, a TLS handshake, a write verb, a request that announces a
+/// body, or a protocol upgrade (which would turn the connection into a channel this filter no
+/// longer sees).
+pub fn read_request(head: &str) -> Option<&str> {
+    let mut first = head.split("\r\n").next()?.split(' ');
+    let method = first.next()?;
+    let target = first.next()?;
+    let version = first.next()?;
+    if first.next().is_some() || target.is_empty() || !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return None;
+    }
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':')?;
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" if value.trim() != "0" => return None,
+            "transfer-encoding" | "upgrade" => return None,
+            _ => {}
+        }
+    }
+    Some(method)
+}
+
+const REFUSED: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// The first line of a request, for the audit and the error message.
+fn summary(head: &str) -> String {
+    head.lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect()
+}
+
+/// One complete request head (up to `\r\n\r\n`); `None` at end of stream or when it is too long.
+fn head(stream: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= HEAD_LIMIT || stream.read(&mut byte)? == 0 {
+            return Ok(None);
+        }
+        head.push(byte[0]);
+    }
+    Ok(Some(head))
+}
+
+/// One connection to a read-only endpoint: every request head is checked before it is forwarded,
+/// and a tunnel that sends anything else is closed.
+fn read_only_tunnel(
+    mut client: UnixStream,
+    endpoint: SocketAddr,
+    log: &(dyn Fn(&str, bool) + Send + Sync),
+) -> io::Result<()> {
+    client.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let Some(first) = head(&mut client)? else {
+        return Ok(());
+    };
+    let text = String::from_utf8_lossy(&first);
+    let Some(method) = read_request(&text) else {
+        log(&format!("{endpoint} {}", summary(&text)), false);
+        return client.write_all(REFUSED);
+    };
+    log(&format!("{endpoint} {method}"), true);
+    let mut server = TcpStream::connect_timeout(&endpoint, Duration::from_secs(15))?;
+    server.write_all(&first)?;
+    let mut up = server;
+    let mut down_half = up.try_clone()?;
+    let mut back = client.try_clone()?;
+    let down = std::thread::spawn(move || {
+        pump(&mut down_half, &mut back);
+        let _ = back.shutdown(Shutdown::Both);
+    });
+    client.set_read_timeout(Some(Duration::from_secs(600)))?;
+    while let Some(bytes) = head(&mut client)? {
+        let text = String::from_utf8_lossy(&bytes);
+        match read_request(&text) {
+            Some(method) => {
+                log(&format!("{endpoint} {method}"), true);
+                up.write_all(&bytes)?;
+            }
+            None => {
+                log(&format!("{endpoint} {}", summary(&text)), false);
+                break;
+            }
+        }
+    }
+    let _ = up.shutdown(Shutdown::Both);
+    drop(down.join());
+    Ok(())
+}
+
+/// Supervisor side of one read-only declared endpoint: the sandbox reaches the address only
+/// through plain HTTP reads, and every request is recorded for the audit.
+pub fn relay_read_only(socket: &Path, endpoint: SocketAddr, log: Log) -> io::Result<()> {
+    let listener = UnixListener::bind(socket)?;
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = read_only_tunnel(client, endpoint, log.as_ref())
+                    && !matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::UnexpectedEof
+                    )
+                {
+                    eprintln!("stenio run: read-only endpoint {endpoint}: {e}");
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 /// Sandbox side: loopback TCP to the supervisor's socket.
 pub fn forward(address: &str, socket: PathBuf) -> io::Result<()> {
     let listener = TcpListener::bind(address)?;
@@ -156,4 +280,60 @@ pub fn forward(address: &str, socket: PathBuf) -> io::Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn reply(stream: &mut UnixStream) -> std::io::Result<String> {
+        let mut buffer = [0u8; 128];
+        let read = stream.read(&mut buffer)?;
+        Ok(String::from_utf8_lossy(&buffer[..read]).to_string())
+    }
+
+    /// The endpoint behind a read-only relay sees one read and no write: the filter closes the
+    /// second connection before it reaches the service.
+    #[test]
+    fn read_only_relay_forwards_a_read_and_refuses_a_write() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("stenio-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let target = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let socket = dir.join("endpoint.sock");
+        relay_read_only(&socket, target, Arc::new(|_: &str, _: bool| {}))?;
+
+        let mut read = UnixStream::connect(&socket)?;
+        read.set_read_timeout(Some(Duration::from_secs(5)))?;
+        read.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")?;
+        assert!(reply(&mut read)?.starts_with("HTTP/1.1 200"));
+
+        let mut write = UnixStream::connect(&socket)?;
+        write.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write.write_all(b"POST /reset HTTP/1.1\r\nContent-Length: 0\r\n\r\n")?;
+        assert!(reply(&mut write)?.starts_with("HTTP/1.1 405"));
+
+        // The read's 200 arrived only after the endpoint had counted it; the refused write
+        // never opened a connection, so the count is exactly one.
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the write must never reach the endpoint"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

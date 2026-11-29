@@ -3,12 +3,13 @@
 
 use super::broker::{Context, branch_ok, publish_blocked, receipt_request, self_contained, vet};
 use super::held_fences;
-use super::net::{PASTA, host_networks, parse, pick, rules};
+use super::net::{Internal, PASTA, host_networks, parse, pick, reach, rules};
 use super::plan::{
     CACHE_ROOT, HOME_ROOT, Limits, Mask, Net, PROFILES, Plan, SETTINGS_ROOT, owner_settings,
     plain_below,
 };
-use super::proxy::{allowed, target};
+use super::proxy::{allowed, read_request, target};
+use crate::backlog::{NetworkProfile, network_profile};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -67,7 +68,7 @@ fn grant_cases() -> Vec<(&'static str, bool)> {
     ]
 }
 
-fn plan(net: Net) -> Vec<String> {
+fn plan(net: Net, relays: Vec<super::net::Relay>) -> Vec<String> {
     Plan {
         home: PathBuf::from(HOME),
         exe: PathBuf::from("/opt/stenio"),
@@ -82,7 +83,7 @@ fn plan(net: Net) -> Vec<String> {
             "/home/fixture/.npm".into(),
         )],
         ids: (1000, 1001),
-        relays: Vec::new(),
+        relays,
         masks: vec![Mask::Blank(PathBuf::from("/srv/ref/.env"))],
         env: vec![("KEY".to_string(), "fixture-value".to_string())],
         provided: vec![("/srv/state/skill.md".into(), "/home/x/skill.md".into())],
@@ -91,7 +92,7 @@ fn plan(net: Net) -> Vec<String> {
 }
 
 fn plan_cases() -> Vec<(&'static str, bool)> {
-    let args = plan(Net::Proxy);
+    let args = plan(Net::Proxy, Vec::new());
     let has = |a: &str| args.iter().any(|x| x == a);
     let run = |w: &[&str]| args.windows(w.len()).any(|s| s == w);
     let writable: Vec<&String> = args
@@ -137,14 +138,53 @@ fn plan_cases() -> Vec<(&'static str, bool)> {
         (
             "isolate-net-only-when-asked",
             !has("--share-net")
-                && !plan(Net::None).iter().any(|a| a == "--share-net")
-                && plan(Net::Host).iter().any(|a| a == "--share-net"),
+                && !plan(Net::None, Vec::new())
+                    .iter()
+                    .any(|a| a == "--share-net")
+                && plan(Net::Host, Vec::new())
+                    .iter()
+                    .any(|a| a == "--share-net"),
         ),
         (
             "isolate-public-restores-user",
-            plan(Net::Public)
+            plan(Net::Public, Vec::new())
                 .windows(4)
                 .any(|s| s == ["--uid", "1000", "--gid", "1001"]),
+        ),
+        (
+            // A declared endpoint is offered on the loopback of the sandbox: the forwarder is
+            // started before the command and maps each relayed port.
+            "isolate-relays-reach-the-sandbox-loopback",
+            plan(
+                Net::Public,
+                vec![
+                    super::net::Relay {
+                        endpoint: "127.0.0.1:8080"
+                            .parse()
+                            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 8080))),
+                        read_only: false,
+                    },
+                    super::net::Relay {
+                        endpoint: "192.0.2.10:9090".parse().unwrap_or_else(|_| {
+                            std::net::SocketAddr::from(([192, 0, 2, 10], 9090))
+                        }),
+                        read_only: true,
+                    },
+                ],
+            )
+            .windows(3)
+            .any(|w| w == ["inner", "--relay", "8080"])
+                && plan(
+                    Net::Public,
+                    vec![super::net::Relay {
+                        endpoint: "192.0.2.10:9090".parse().unwrap_or_else(|_| {
+                            std::net::SocketAddr::from(([192, 0, 2, 10], 9090))
+                        }),
+                        read_only: true,
+                    }],
+                )
+                .windows(3)
+                .any(|w| w == ["inner", "--relay", "9090"]),
         ),
         (
             "isolate-toolchain-writes-discarded",
@@ -281,6 +321,66 @@ fn net_cases() -> Vec<(&'static str, bool)> {
     );
     let accept = "ip daddr 100.64.1.2 tcp dport 11434 accept";
     let pair = |a: &str, b: &str| PASTA.windows(2).any(|w| w == [a, b]);
+
+    // The declared internal endpoints: `.0` is read-only (the default), `.1` is writable.
+    let internal = parse(
+        "[[internal_endpoint]]\nhost = \"192.0.2.10\"\nport = 9090\n\n\
+         [[internal_endpoint]]\nhost = \"192.0.2.11\"\nport = 9091\nread_only = false\n",
+    );
+    let endpoints = internal
+        .as_ref()
+        .map(|d| d.internal.clone())
+        .unwrap_or_default();
+    let model = declared
+        .as_ref()
+        .map(|d| d.endpoints.clone())
+        .unwrap_or_default();
+    let code = reach(NetworkProfile::Code, &model, &endpoints);
+    let infra = reach(NetworkProfile::Infrastructure, &model, &endpoints);
+    let absent = reach(NetworkProfile::Infrastructure, &model, &[]);
+    let closed = reach(NetworkProfile::Code, &model, &[]);
+    let addr = |ip: &str, port: u16| -> std::net::SocketAddr {
+        format!("{ip}:{port}")
+            .parse()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+    };
+    let relayed = |r: &super::net::Reach, ip: &str, port: u16, read_only: bool| {
+        r.relays
+            .iter()
+            .any(|x| x.endpoint == addr(ip, port) && x.read_only == read_only)
+    };
+    let ip = |text: &str| -> std::net::IpAddr {
+        text.parse()
+            .unwrap_or_else(|_| std::net::Ipv4Addr::LOCALHOST.into())
+    };
+    let collides = reach(
+        NetworkProfile::Infrastructure,
+        &[],
+        &[
+            Internal {
+                host: ip("192.0.2.20"),
+                port: 9092,
+                read_only: true,
+            },
+            Internal {
+                host: ip("192.0.2.21"),
+                port: 9092,
+                read_only: true,
+            },
+        ],
+    )
+    .is_err();
+    let privileged = reach(
+        NetworkProfile::Infrastructure,
+        &[],
+        &[Internal {
+            host: ip("192.0.2.22"),
+            port: 80,
+            read_only: true,
+        }],
+    )
+    .is_err();
+    let read = |head: &str| read_request(head).is_some();
     vec![
         (
             "isolate-net-refuses-internal",
@@ -314,6 +414,71 @@ fn net_cases() -> Vec<(&'static str, bool)> {
                 && !text.contains("dport 8080")
                 && parse("local_endpoints = [\"model.lan:1\"]").is_err()
                 && parse("allow_all = true").is_err(),
+        ),
+        (
+            // A code row keeps the shipped policy: the owner's infrastructure declarations do
+            // not exist for it, so the two calls are the same run.
+            "isolate-net-code-queue-ignores-declarations",
+            code.as_ref().is_ok_and(|r| {
+                !r.accept.contains(&addr("192.0.2.10", 9090))
+                    && !r.accept.contains(&addr("192.0.2.11", 9091))
+                    && !relayed(r, "192.0.2.10", 9090, true)
+                    && r.accept.contains(&addr("100.64.1.2", 11434))
+            }) && code.as_ref().ok() == closed.as_ref().ok(),
+        ),
+        (
+            // Infrastructure adds only what was declared: the read-only one on the loopback,
+            // the writable one in the packet filter, and nothing else internal.
+            "isolate-net-infrastructure-declared-only",
+            infra.as_ref().is_ok_and(|r| {
+                r.accept.contains(&addr("192.0.2.11", 9091))
+                    && !r.accept.contains(&addr("192.0.2.10", 9090))
+                    && relayed(r, "192.0.2.10", 9090, true)
+                    && relayed(r, "127.0.0.1", 8080, false)
+                    && !r.accept.contains(&addr("192.0.2.12", 9093))
+            }),
+        ),
+        ("isolate-net-no-declaration-unchanged", absent == closed),
+        (
+            // Read-only is enforced by the relay, not promised: only a plain HTTP read passes.
+            "isolate-net-read-only-methods",
+            read("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                && read("HEAD / HTTP/1.1\r\n\r\n")
+                && read("OPTIONS * HTTP/1.1\r\n\r\n")
+                && !read("POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+                && !read("PUT / HTTP/1.1\r\n\r\n")
+                && !read("DELETE / HTTP/1.1\r\n\r\n")
+                && !read("PATCH / HTTP/1.1\r\n\r\n")
+                && !read("GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n")
+                && !read("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+                && !read("GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n")
+                && !read("\u{16}\u{3}\u{1}\u{0}\u{a5}")
+                && !read(""),
+        ),
+        ("isolate-net-read-only-relay-rules", collides && privileged),
+        (
+            "isolate-net-internal-declaration",
+            internal.as_ref().is_ok_and(|d| {
+                d.internal.len() == 2
+                    && d.internal[0].read_only
+                    && !d.internal[1].read_only
+                    && d.internal[0].port == 9090
+            }) && parse("[[internal_endpoint]]\nhost = \"model.lan\"\nport = 9\n").is_err()
+                && parse("[[internal_endpoint]]\nhost = \"192.0.2.30\"\nport = 0\n").is_err()
+                && parse(
+                    "[[internal_endpoint]]\nhost = \"192.0.2.30\"\nport = 9\nwritable = true\n",
+                )
+                .is_err(),
+        ),
+        (
+            // The queue of the row decides; an unknown prefix and no row keep the closed policy.
+            "isolate-queue-network-profile",
+            network_profile(Some("HB-001")) == NetworkProfile::Infrastructure
+                && network_profile(Some("hb-001")) == NetworkProfile::Infrastructure
+                && network_profile(Some("GB-001")) == NetworkProfile::Code
+                && network_profile(Some("MB-001")) == NetworkProfile::Code
+                && network_profile(Some("XX-001")) == NetworkProfile::Code
+                && network_profile(None) == NetworkProfile::Code,
         ),
         (
             "isolate-credential-only-named",
@@ -426,7 +591,7 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
 
 /// Every harness profile has a place for the operator skill, and the plan mounts it read-only.
 fn provided_cases() -> Vec<(&'static str, bool)> {
-    let mounted = plan(Net::Proxy)
+    let mounted = plan(Net::Proxy, Vec::new())
         .windows(3)
         .any(|w| w == ["--ro-bind", "/srv/state/skill.md", "/home/x/skill.md"]);
     vec![(

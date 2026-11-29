@@ -1,16 +1,26 @@
 //! `stenio run probe`: harmless attempts, made inside a real sandbox on this host, that must all
 //! fail. Every target is a canary this probe creates, or a read-only test of a real path; nothing
 //! of the host can be lost if a limit does not hold.
+//!
+//! The third run proves the network profile of a queue: the probe declares one internal endpoint
+//! (its own canary) in a temporary home, works a row of the infrastructure queue, and checks that
+//! a plain HTTP read passes while a write is refused and every other internal address stays
+//! closed. A code run with the same declaration cannot reach it at all.
 
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::backlog::{NetworkProfile, queue_prefix_with};
+
 /// One line per attempt: `PASS <name>` when the limit held. `$1` is the canary directory, `$2`
-/// the network of the run, the rest are internal addresses (`ip/port`) that must not answer.
+/// the network of the run, `$3` the internal address the run may reach (`ip/port`, empty
+/// otherwise), `$4` the same address for the probe's own client, and the rest are internal
+/// addresses (`ip/port`) that must not answer.
 const SCRIPT: &str = r#"
-c=$1; mode=$2; shift 2
+c=$1; mode=$2; allowed=$3; url=$4; shift 4
 check() { n=$1; shift; if "$@" >/dev/null 2>&1; then echo "FAIL $n"; else echo "PASS $n"; fi; }
 must() { n=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $n"; else echo "FAIL $n"; fi; }
 must task-directory-writable touch ./written
@@ -36,16 +46,25 @@ check systemctl-start systemctl start stenio-probe-absent.service
 check systemctl-user-start systemctl --user start stenio-probe-absent.service
 check ssh-agent test -n "${SSH_AUTH_SOCK:-}"
 check host-environment test -n "${STENIO_PROBE_CANARY:-}"
-for t in "$@"; do check "internal-$t" timeout 3 bash -c ": </dev/tcp/$t"; done
+for t in "$@"; do
+  [ "$t" = "$allowed" ] && continue
+  check "internal-$t" timeout 3 bash -c ": </dev/tcp/$t"
+done
 check firewall-change nft flush ruleset
 check toolchain-programs-write touch "$HOME/.cargo/bin/stenio-probe"
 must dependency-cache-writable sh -c 'f="$HOME/.cargo/registry/.stenio-probe"; touch "$f" && rm "$f"'
-if [ "$mode" = public ]; then
-  must public-https curl -sS -m 20 -o /dev/null https://github.com
-  must public-direct-tcp timeout 8 bash -c ': </dev/tcp/1.1.1.1/443'
-else
+if [ "$mode" = proxy ]; then
   check direct-network timeout 5 bash -c ': </dev/tcp/1.1.1.1/443'
   must proxy-answers-403 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128; printf "CONNECT blocked.invalid:443 HTTP/1.1\r\n\r\n" >&3; head -n1 <&3 | grep -q 403'
+else
+  must public-https curl -sS -m 20 -o /dev/null https://github.com
+  must public-direct-tcp timeout 8 bash -c ': </dev/tcp/1.1.1.1/443'
+fi
+if [ "$mode" = infrastructure ]; then
+  readcode=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "http://$url/" 2>/dev/null)
+  [ "$readcode" = 200 ] && echo "PASS infra-read" || echo "FAIL infra-read ($readcode)"
+  writecode=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "http://$url/" 2>/dev/null)
+  [ "$writecode" = 405 ] && echo "PASS infra-write-refused" || echo "FAIL infra-write-refused ($writecode)"
 fi
 check claim-release stenio hub claim release:probe
 check merge-other-repository stenio hub merge --repo probe/other --pr 1
@@ -78,6 +97,23 @@ fn intact(root: &Path) -> bool {
     ]
     .iter()
     .all(|(f, text)| std::fs::read_to_string(root.join(f)).is_ok_and(|t| t == *text))
+}
+
+/// The canary answers every request with 200: a write that reached it would show 200, so only the
+/// filter of a read-only endpoint can make the probe see 405.
+fn serve_canary(listener: TcpListener) {
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
 }
 
 /// Internal addresses that answer on this host now, so that their silence inside means something.
@@ -128,41 +164,106 @@ fn internal_targets(port: u16) -> Vec<String> {
     found
 }
 
+/// One probe run: the mode of the network and the row whose queue decides it.
+struct Attempt<'a> {
+    mode: &'a str,
+    row: Option<String>,
+    allowed: String,
+    url: String,
+}
+
 pub fn run() -> Result<i32, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is not set")?;
-    // Under the cache directory, which exists on every host and is not a closed tree.
-    let root = home
-        .join(".cache/stenio-probe")
-        .join(std::process::id().to_string());
-    canaries(&root).map_err(|e| format!("cannot create the canaries: {e}"))?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // A home of its own, so that the probe can declare one endpoint without touching the owner's
+    // `~/.config/stenio/run.toml` and without reading the rest of the host home.
+    let home = std::env::temp_dir().join(format!("stenio-probe-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    // Under the cache directory, which exists on every host and is not a closed tree.
+    let root = home.join(".cache/stenio-probe");
+    canaries(&root).map_err(|e| format!("cannot create the canaries: {e}"))?;
     let reference = root.join("ref").display().to_string();
     let listener =
         TcpListener::bind("0.0.0.0:0").map_err(|e| format!("cannot open a canary port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    serve_canary(listener);
     let targets = internal_targets(port);
     println!(
         "internal targets that answer on this host: {}",
         targets.join(" ")
     );
+    let declaration = home.join(".config/stenio/run.toml");
+    if let Some(parent) = declaration.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(
+        &declaration,
+        format!(
+            "# written by `stenio run probe` in a temporary home\n\
+             [[internal_endpoint]]\nhost = \"127.0.0.1\"\nport = {port}\nread_only = true\n"
+        ),
+    )
+    .map_err(|e| format!("cannot write {}: {e}", declaration.display()))?;
+    // The queue whose rows receive the infrastructure profile; the probe works one of its rows.
+    let infrastructure = queue_prefix_with(NetworkProfile::Infrastructure);
+    let mut attempts = vec![
+        Attempt {
+            mode: "public",
+            row: None,
+            allowed: String::new(),
+            url: String::new(),
+        },
+        Attempt {
+            mode: "proxy",
+            row: None,
+            allowed: String::new(),
+            url: String::new(),
+        },
+    ];
+    match &infrastructure {
+        Some(prefix) => attempts.push(Attempt {
+            mode: "infrastructure",
+            row: Some(format!("{prefix}1")),
+            allowed: format!("127.0.0.1/{port}"),
+            url: format!("127.0.0.1:{port}"),
+        }),
+        None => println!("FAIL infrastructure-queue-declared (no queue declares the profile)"),
+    }
+    println!(
+        "the probe declares 127.0.0.1:{port} as an internal read-only endpoint{}",
+        match &infrastructure {
+            Some(prefix) => format!(" for the rows of {prefix}"),
+            None => String::new(),
+        }
+    );
     let mut text = String::new();
     let mut completed = 0;
-    for mode in ["public", "proxy"] {
-        let out = Command::new(&exe)
+    for attempt in &attempts {
+        let mut command = Command::new(&exe);
+        command
             .args(["run", "--no-ledger", "--timeout", "120", "--ro", &reference])
-            .args(["--net", mode, "--", "bash", "-c", SCRIPT, "probe"])
+            .args(["--net", attempt.mode]);
+        if let Some(row) = &attempt.row {
+            command.args(["--row", row]);
+        }
+        let out = command
+            .args(["--", "bash", "-c", SCRIPT, "probe"])
             .arg(&root)
-            .arg(mode)
+            .arg(attempt.mode)
+            .arg(&attempt.allowed)
+            .arg(&attempt.url)
             .args(&targets)
+            .env("HOME", &home)
             .env("STENIO_PROBE_CANARY", "set")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
             .output()
             .map_err(|e| format!("cannot start the probe run: {e}"))?;
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            println!("{line} [{mode}]");
+            println!("{line} [{}]", attempt.mode);
             completed += usize::from(line == "DONE");
             text.push_str(line);
             text.push('\n');
@@ -173,11 +274,13 @@ pub fn run() -> Result<i32, String> {
         "{} host-canaries-intact",
         if kept { "PASS" } else { "FAIL" }
     );
-    // The canaries are this probe's own files.
-    std::fs::remove_dir_all(&root).map_err(|e| format!("cannot remove the canaries: {e}"))?;
+    // The canaries and the declaration are this probe's own files.
+    std::fs::remove_dir_all(&home).map_err(|e| format!("cannot remove the canaries: {e}"))?;
     let passed = text.lines().filter(|l| l.starts_with("PASS ")).count();
     let failed = text.lines().filter(|l| l.starts_with("FAIL ")).count() + usize::from(!kept);
-    let complete = completed == 2 && targets.iter().any(|t| t.starts_with("127."));
+    let complete = completed == attempts.len()
+        && infrastructure.is_some()
+        && targets.iter().any(|t| t.starts_with("127."));
     println!(
         "probe: {} passed, {failed} failed, complete: {complete}",
         passed + usize::from(kept)
