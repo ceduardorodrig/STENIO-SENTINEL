@@ -339,6 +339,11 @@ enum Cmd {
         #[arg(long, help = "Only this owner/name")]
         repo: Option<String>,
     },
+    /// What the restrictions cost and what was delivered, from the ledger and the gate record
+    Metrics {
+        #[arg(long, default_value = "48h", help = "Window, e.g. 24h")]
+        since: String,
+    },
     /// Print the harness skill that points to the guide, or check the installed copies
     Skill {
         #[arg(long, help = "Exit 1 when an installed copy is missing or differs")]
@@ -502,6 +507,20 @@ fn execute(command: Cmd) -> HubResult<Value> {
             row.as_deref(),
         ),
         Cmd::Merges { repo } => merge::Ledger::declared()?.history(repo.as_deref()),
+        Cmd::Metrics { since } => {
+            let events = match remote::declared()? {
+                Some(server) => server.call("export", json!({"run": null}))?["events"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                None => view::export(&mut open()?, None)?,
+            };
+            super::metrics::report(
+                &events,
+                &crate::gate::default_audit_dir(),
+                parse_ttl(&since)?,
+            )
+        }
         Cmd::Skill { check: false } => Ok(Value::String(skill::SKILL.to_string())),
         Cmd::Skill { check: true } => {
             let found = skill::drift_here();
@@ -758,6 +777,7 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         )),
         Cmd::Merge { .. }
         | Cmd::Merges { .. }
+        | Cmd::Metrics { .. }
         | Cmd::Skill { .. }
         | Cmd::Memory { .. }
         | Cmd::Route(_) => Err(HubError::Usage(
@@ -796,6 +816,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
         Cmd::Guard => Err(HubError::Usage("guard runs as a hook".to_string())),
         Cmd::Merge { .. }
         | Cmd::Merges { .. }
+        | Cmd::Metrics { .. }
         | Cmd::Skill { .. }
         | Cmd::Memory { .. }
         | Cmd::Route(_) => Err(HubError::Usage(

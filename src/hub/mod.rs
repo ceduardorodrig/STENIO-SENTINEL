@@ -30,6 +30,7 @@ pub mod ledger;
 pub mod mcp;
 pub mod memory;
 pub mod merge;
+pub mod metrics;
 mod notify;
 pub mod quota;
 pub mod receipt;
