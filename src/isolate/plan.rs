@@ -14,6 +14,8 @@ pub struct Profile {
     pub name: &'static str,
     /// Program trees under the home directory, mounted read-only.
     pub programs: &'static [&'static str],
+    /// Where the harness reads skills, below the home directory: the operator skill goes there.
+    pub skills: Option<&'static str>,
     /// Model API hosts the proxy lets through. A leading dot allows the subdomains.
     pub hosts: &'static [&'static str],
     /// The harness's own provider credential, mounted only with `--with-credential`.
@@ -23,30 +25,35 @@ pub struct Profile {
 pub const PROFILES: &[Profile] = &[
     Profile {
         name: "none",
+        skills: None,
         programs: &[],
         hosts: &[],
         credentials: &[],
     },
     Profile {
         name: "opencode",
+        skills: Some(".config/opencode"),
         programs: &[".opencode/bin"],
         hosts: &[".opencode.ai", "models.dev"],
         credentials: &[".local/share/opencode/auth.json"],
     },
     Profile {
         name: "claude-code",
+        skills: Some(".claude"),
         programs: &[".local/share/claude", ".local/bin"],
         hosts: &["api.anthropic.com"],
         credentials: &[".claude/.credentials.json"],
     },
     Profile {
         name: "antigravity",
+        skills: Some(".gemini/config"),
         programs: &[".local/bin"],
         hosts: &[".googleapis.com"],
         credentials: &[],
     },
     Profile {
         name: "hermes",
+        skills: Some(".hermes"),
         programs: &[".hermes/hermes-agent", ".local/bin", ".local/share/uv"],
         hosts: &[],
         credentials: &[".hermes/auth.json"],
@@ -268,6 +275,8 @@ pub struct Plan {
     pub writable: Vec<PathBuf>,
     pub masks: Vec<Mask>,
     pub env: Vec<(String, String)>,
+    /// Files the supervisor made and where the sandbox reads them.
+    pub provided: Vec<(PathBuf, PathBuf)>,
     pub command: Vec<String>,
 }
 
@@ -352,6 +361,9 @@ impl Plan {
                 Mask::Blank(p) => push(&mut a, &["--ro-bind", "/dev/null", &text(p)]),
                 Mask::ReadOnly(p) => push(&mut a, &["--ro-bind", &text(p), &text(p)]),
             }
+        }
+        for (from, to) in &self.provided {
+            push(&mut a, &["--ro-bind", &text(from), &text(to)]);
         }
         push(&mut a, &["--ro-bind", &text(&self.exe), BIN]);
         push(&mut a, &["--ro-bind", &text(&self.ipc), IPC]);

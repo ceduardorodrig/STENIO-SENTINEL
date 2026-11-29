@@ -22,6 +22,8 @@ pub struct Context {
     /// `owner/name` of the task repository.
     pub repo: Option<String>,
     pub work: PathBuf,
+    /// The host directory whose backlog queues a run may search.
+    pub queues: PathBuf,
     /// Where the run keeps its own bare copy for publication; the sandbox cannot see it.
     pub state: PathBuf,
 }
@@ -72,6 +74,10 @@ pub fn vet(args: &[String], ctx: &Context) -> Result<Vec<String>, String> {
         if named.is_empty() || named.iter().any(|n| Some(n) != ctx.repo.as_ref()) {
             return Err("a run merges only into its own task repository".to_string());
         }
+    }
+    // The supervisor, not the sandbox, names the directory of the queues.
+    if sub == "backlog" {
+        rest.push(format!("--path={}", ctx.queues.display()));
     }
     if own {
         let worker = ctx

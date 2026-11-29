@@ -29,6 +29,14 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | which model or harness should do this | `stenio hub route --size <s, m, l> --risk <low, medium, high>`: cheapest adequate, the Claude account spared, unknown quota said as unknown. A recommendation only. (`hub_route`) |
 | how do I use this | Summarise this table in the owner's language. |
 
+## Inside `stenio run`
+
+A sandboxed session is already joined (`hub join` returns its worker). It sees one task checkout
+and reaches the ledger through the supervisor: `status`, `backlog --query <text>`, `questions`,
+`claim`, `beat`, `event`, `handback`, `ask`, `release`, `merges`, `merge` and `stenio run publish`.
+It cannot write queues or close rows. Work only a row this checkout and these limits allow; hand
+back or ask for anything else.
+
 ## Join (once per session, keep the worker id)
 
 | Harness | Command (or MCP `hub_join`) |
