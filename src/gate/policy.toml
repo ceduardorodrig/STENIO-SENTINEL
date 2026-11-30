@@ -157,6 +157,17 @@ guard_files = [
     "**/.gate-audit/**",
     "**/.gate-audit",
 ]
+# Stenio operational settings an agent may edit (owner decision, 2026-11-29): a write to one of
+# these files proceeds and is recorded with a note, while its removal, a permission change and
+# every other file of the guard list above stay denied. Gate policy (gate.toml,
+# exclusions.toml), the harness permission files, the signer files and run.toml are not here on
+# purpose: changing those needs the owner's grant or the existing owner override.
+settings_files = [
+    "~/.config/stenio/hub-remote.toml",
+    "~/.config/stenio/memory.toml",
+    "~/.config/stenio/dispatch.toml",
+    "~/.config/stenio/digest.toml",
+]
 # Test areas: guard-file names found here are copies, not the live configuration.
 scratch = ["/tmp/**", "**/.agents-work/**"]
 # Files whose content is a secret: not printed by a shell reader and not opened by a read tool.

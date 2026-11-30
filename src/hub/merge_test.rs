@@ -1,5 +1,8 @@
 //! Mutation proof of the merge path: one good pull request merges, and each single defect added to
-//! it refuses with its own code and leaves the merge call unmade.
+//! it refuses with its own code and leaves the merge call unmade. Since the owner decision of
+//! 2026-11-29 the same proof covers the relaxation: ordinary changes (tests, scripts, ordinary CI
+//! jobs) merge with green checks, each protection still refuses, a copy of the protections with
+//! one entry removed lets its file through, and a waiting owner question merges and is recorded.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -14,11 +17,18 @@ use crate::hub::store::Store;
 
 const HEAD: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
 const CI: &str = "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n\
-    jobs:\n  t:\n    steps:\n      # a release comment does not count\n      - run: scripts/test.sh\n";
+    jobs:\n  t:\n    steps:\n      # a release comment does not count
+      - run: scripts/test.sh\n";
+/// A workflow that runs for pull requests only on a paths filter: an ordinary CI job, not the
+/// checks the verifier relies on.
+const DOCS: &str = "on:\n  pull_request:\n    branches: [main]\n    paths: ['docs/**']\n\
+    jobs:\n  d:\n    steps:\n      - run: echo docs\n";
 
 struct Fake {
     get: BTreeMap<String, Value>,
     ci: String,
+    /// Workflow texts by file name; `ci` answers for the rest.
+    texts: BTreeMap<String, String>,
     pulls: Cell<u32>,
     second_head: Option<String>,
     refuses: bool,
@@ -43,8 +53,14 @@ impl Forge for Fake {
         }
     }
 
-    fn raw(&self, _: &str) -> Result<String, String> {
-        Ok(self.ci.clone())
+    fn raw(&self, path: &str) -> Result<String, String> {
+        let key = path.split('?').next().unwrap_or(path);
+        let name = key.rsplit('/').next().unwrap_or_default();
+        Ok(self
+            .texts
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.ci.clone()))
     }
 
     fn merge(&self, _: &str, head: &str) -> Result<Value, String> {
@@ -93,6 +109,7 @@ fn good() -> Fake {
     Fake {
         get,
         ci: CI.to_string(),
+        texts: BTreeMap::new(),
         pulls: Cell::new(0),
         second_head: None,
         refuses: false,
@@ -100,8 +117,9 @@ fn good() -> Fake {
     }
 }
 
-/// Runs the path against a fresh ledger; returns the refusal code or `merged`.
-fn outcome(label: &str, claims: &[&str], forge: &Fake) -> Result<String, String> {
+/// Runs the path against a fresh ledger; returns the refusal code or `merged`. `extra` names
+/// parts the recorded report must also carry, so a case can prove what the merge record says.
+fn outcome(label: &str, claims: &[&str], forge: &Fake, extra: &[&str]) -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!(
         "stenio-merge-selftest-{}-{label}",
         std::process::id()
@@ -165,6 +183,7 @@ fn outcome(label: &str, claims: &[&str], forge: &Fake) -> Result<String, String>
             "git revert",
         ]
         .iter()
+        .chain(extra)
         .all(|part| said.contains(*part));
         Ok(if whole { "merged".to_string() } else { said })
     };
@@ -355,9 +374,21 @@ pub fn cases() -> Vec<(String, bool)> {
             "check_missing",
         ),
         (
-            "changes a workflow",
+            "changes the workflow that provides the checks",
             REPO,
             |f| file(f, ".github/workflows/ci.yml"),
+            "guards_itself",
+        ),
+        (
+            "renames the checks workflow away",
+            REPO,
+            |f| {
+                set(
+                    f,
+                    "repos/o/r/pulls/7/files",
+                    json!([{"filename": "x", "previous_filename": ".github/workflows/ci.yml"}]),
+                )
+            },
             "guards_itself",
         ),
         (
@@ -367,19 +398,85 @@ pub fn cases() -> Vec<(String, bool)> {
             "guards_itself",
         ),
         (
+            "changes the sandbox",
+            REPO,
+            |f| file(f, "src/isolate/plan.rs"),
+            "guards_itself",
+        ),
+        (
+            "changes an agent hook script",
+            REPO,
+            |f| file(f, "scripts/agent-hooks/guard.sh"),
+            "guards_itself",
+        ),
+        (
+            "changes the ledger guard",
+            REPO,
+            |f| file(f, "src/hub/guard.rs"),
+            "guards_itself",
+        ),
+        (
             "changes this path",
             REPO,
             |f| file(f, "src/hub/merge.rs"),
             "guards_itself",
         ),
         (
-            "changes a script the CI runs",
+            "changes the grant verifier",
             REPO,
-            |f| file(f, "scripts/test.sh"),
+            |f| file(f, "src/hub/grant.rs"),
             "guards_itself",
         ),
         (
-            "renames a hook away",
+            "changes the owner approvals",
+            REPO,
+            |f| file(f, "src/hub/owner.rs"),
+            "guards_itself",
+        ),
+        (
+            "changes the engine's check configuration",
+            REPO,
+            |f| file(f, ".steniocheck.toml"),
+            "guards_itself",
+        ),
+        // The owner decision of 2026-11-29: tests, scripts and ordinary CI jobs are ordinary
+        // work; their checks ran on the merge ref, so green means green.
+        (
+            "changes a test",
+            REPO,
+            |f| file(f, "tests/verify.rs"),
+            "merged",
+        ),
+        (
+            "changes a script the CI runs",
+            REPO,
+            |f| file(f, "scripts/test.sh"),
+            "merged",
+        ),
+        (
+            "changes an ordinary CI job",
+            REPO,
+            |f| {
+                set(
+                    f,
+                    "repos/o/r/contents/.github/workflows",
+                    json!([{"path": ".github/workflows/ci.yml"},
+                        {"path": ".github/workflows/docs.yml"}]),
+                );
+                f.texts
+                    .insert("docs.yml".to_string(), DOCS.to_string());
+                file(f, ".github/workflows/docs.yml");
+            },
+            "merged",
+        ),
+        (
+            "changes code ownership",
+            REPO,
+            |f| file(f, ".github/CODEOWNERS"),
+            "merged",
+        ),
+        (
+            "renames a git hook away",
             REPO,
             |f| {
                 set(
@@ -388,7 +485,7 @@ pub fn cases() -> Vec<(String, bool)> {
                     json!([{"filename": "a", "previous_filename": ".githooks/pre-commit"}]),
                 )
             },
-            "guards_itself",
+            "merged",
         ),
         (
             "files unread",
@@ -452,7 +549,7 @@ pub fn cases() -> Vec<(String, bool)> {
         .map(|(n, (label, claims, defect, want))| {
             let mut forge = good();
             defect(&mut forge);
-            let got = outcome(&n.to_string(), claims, &forge);
+            let got = outcome(&n.to_string(), claims, &forge, &[]);
             let ok = got.as_deref() == Ok(want) && forge.merged.get() == (want == "merged");
             if !ok {
                 eprintln!("hub merge case '{label}': wanted {want}, got {got:?}");
@@ -463,27 +560,45 @@ pub fn cases() -> Vec<(String, bool)> {
     let tags = "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: publish\n";
     let waiting = good();
     out.push((
-        "hub merge: a waiting owner question about the pull request -> owner_question".to_string(),
-        outcome("asked", REPO, &waiting).as_deref() == Ok("owner_question")
-            && !waiting.merged.get(),
+        "hub merge: a waiting owner question about the pull request merges and is recorded"
+            .to_string(),
+        outcome(
+            "asked",
+            REPO,
+            &waiting,
+            &["Warnings:", "question 1", "Do you merge PR 7?"],
+        )
+        .as_deref()
+            == Ok("merged")
+            && waiting.merged.get(),
     ));
     let approved = |label: &str, defect: Defect| {
         let mut forge = good();
         defect(&mut forge);
-        let got = outcome(label, REPO, &forge);
+        let got = outcome(label, REPO, &forge, &[]);
         (got.unwrap_or_default(), forge.merged.get())
     };
     let guarded: Defect = |f| file(f, "src/gate/policy.toml");
+    let mut guarded_and_asked = good();
+    guarded(&mut guarded_and_asked);
+    out.push((
+        "hub merge: a question changes no refusal: a protected file still refuses".to_string(),
+        outcome("asked", REPO, &guarded_and_asked, &[]) == Ok("guards_itself".to_string())
+            && !guarded_and_asked.merged.get(),
+    ));
     out.push((
         "hub merge: the owner's approval of this head merges a guarded, questioned pull request"
             .to_string(),
         approved("approved-asked", guarded).1,
     ));
     out.push((
-        "hub merge: an approval of an older head releases neither the guard nor the question"
+        "hub merge: an approval of an older head lifts no guard".to_string(),
+        approved("approved-older", guarded) == ("guards_itself".to_string(), false),
+    ));
+    out.push((
+        "hub merge: an approval of an older head no longer holds a question; the warning is recorded"
             .to_string(),
-        approved("approved-older", guarded) == ("guards_itself".to_string(), false)
-            && approved("approved-older-asked", |_| {}) == ("owner_question".to_string(), false),
+        approved("approved-older-asked", |_| {}) == ("merged".to_string(), true),
     ));
     out.push((
         "hub merge: an approval lifts no failed check".to_string(),
@@ -493,6 +608,49 @@ pub fn cases() -> Vec<(String, bool)> {
     out.push((
         "hub merge: a tag-only publisher does not run on a merge".to_string(),
         ships_on_merge(tags, "main") == Ok(None) && ships_on_merge(CI, "main") == Ok(None),
+    ));
+    // Mutation proof: each protection is load-bearing. A copy of the protections with one
+    // entry removed lets its file through, so the refusal cases above fail on that broken copy;
+    // with the list intact every sample is caught.
+    let samples: &[&str] = &[
+        "src/gate/policy.toml",
+        "src/isolate/plan.rs",
+        "scripts/agent-hooks/guard.sh",
+        "scripts/agent-harness/h.sh",
+        "app/.claude/settings.json",
+        "app/.agents/hooks.json",
+        "src/hub/hooks.rs",
+        "src/hub/guard.rs",
+        "src/hub/merge.rs",
+        "src/hub/grant.rs",
+        "src/hub/signers.rs",
+        "src/hub/owner.rs",
+    ];
+    let none_removed = (0..super::PROTECTIONS.len()).all(|i| {
+        let broken: Vec<(&'static str, &'static str)> = super::PROTECTIONS
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, entry)| *entry)
+            .collect();
+        super::guards_with(samples[i], &[], &broken).is_none()
+            && super::guards_with(samples[i], &[], super::PROTECTIONS).is_some()
+    });
+    out.push((
+        "hub merge: mutation, a protection removed lets its file through".to_string(),
+        none_removed,
+    ));
+    // The checks workflow is protected by the checks list, not by the protections: an empty
+    // list is the broken copy on which the checks-workflow case above would fail.
+    out.push((
+        "hub merge: mutation, without the checks list the workflow goes through".to_string(),
+        super::guards_with(".github/workflows/ci.yml", &[], super::PROTECTIONS).is_none()
+            && super::guards_with(
+                ".github/workflows/ci.yml",
+                &[".github/workflows/ci.yml".to_string()],
+                super::PROTECTIONS,
+            )
+            .is_some(),
     ));
     out
 }

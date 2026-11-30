@@ -122,7 +122,7 @@ fn ledger_tools() -> Vec<Value> {
             json!({"worker": worker(), "row": text("Row id"), "text": text("The question"),
                 "options": list("Possible answers"), "recommendation": text("Recommended answer"),
                 "deadline": text("When 'default' applies, e.g. 24h"),
-                "default": text("Safe assumption after the deadline; releases no merge")}),
+                "default": text("Safe assumption after the deadline; a defaulted question is nobody's decision")}),
         ),
         tool(
             "hub_merge",

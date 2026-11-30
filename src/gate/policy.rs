@@ -34,6 +34,11 @@ pub struct Paths {
     pub protected_roots: Vec<String>,
     #[serde(default)]
     pub guard_files: Vec<String>,
+    /// Stenio operational settings an agent may edit: the write proceeds and is recorded, while
+    /// removal and every other guard file stay denied (owner decision, 2026-11-29). The host file
+    /// cannot declare these, so it cannot widen the relaxation.
+    #[serde(default)]
+    pub settings_files: Vec<String>,
     #[serde(default)]
     pub scratch: Vec<String>,
     #[serde(default)]

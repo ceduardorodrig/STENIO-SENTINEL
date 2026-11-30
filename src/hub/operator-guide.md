@@ -21,8 +21,8 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | why was that blocked, explain this block | `stenio gate report --since 2h`; the refusal text names the rule; `stenio explain <RULE>`. Say what was blocked, why, and the allowed way. Never retry another way. |
 | answer, decide, approve | An answer is recorded by the owner only (see "Only the owner"). Show the question and the exact line for the owner. A chat message grants no permission to a gate. |
 | merge it | The merge path below. |
-| ask with a deadline | `stenio hub ask --text <q> --deadline 24h --default <safe assumption>`: after the deadline the default stands and you go on; it never releases a merge. Make the default the choice that changes nothing outside. |
-| clean old or test questions | `stenio hub retire --worker <id> --id <n> --reason <why>` (your own, or older than 24h with a silent asker). Audited; the merge it names stays held until the owner acts. |
+| ask with a deadline | `stenio hub ask --text <q> --deadline 24h --default <safe assumption>`: after the deadline the default stands and you go on. A defaulted question is nobody's decision: what needed the owner still needs the owner. Make the default the choice that changes nothing outside. |
+| clean old or test questions | `stenio hub retire --worker <id> --id <n> --reason <why>` (your own, or older than 24h with a silent asker). Audited; a question no longer holds the pull request it names (the merge records it as a warning), but the owner still settles what it asked. |
 | approve these pull requests | Owner only, own terminal: `stenio hub approve-merge --pr <owner/name>#<n> --pr ... --for 24h` shows each head and files and records one approval per head. With a served ledger the owner runs it on the ledger machine with `#<n>@<full head>`; give them that one line. With signed grants on, ask instead: `stenio hub grant request --worker <id> --act merge.approve --pr <owner/name>#<n>@<head> --pr ... --for 24h --reason <why>` (one phone approval for the batch). Then you run `hub merge` for each. A new commit needs a new approval. |
 | how much do the restrictions cost | `stenio hub metrics --since 48h` with `stenio gate report --since 48h`. |
 | publish, release, deploy, put it in production | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
@@ -49,6 +49,10 @@ around. Dependency caches persist between runs and are never the host's. A model
 internal address must be declared by the owner in `~/.config/stenio/run.toml`
 (`local_endpoints = ["127.0.0.1:8080"]`). Permission settings of a sandboxed harness come only from
 `~/.config/stenio/run/<harness>.json` (`hermes.yaml`), written by the owner; never write it.
+Editing the Stenio operational settings files — `~/.config/stenio/hub-remote.toml` (the hub client
+address), `memory.toml`, `dispatch.toml`, `digest.toml` — is allowed and recorded (owner decision,
+2026-11-29); their removal, and gate policy files, hooks, harness permission and consent files,
+signer files and `run.toml`, stay owner-only (the owner's grant or gate override).
 
 ## Join (once per session, keep the worker id)
 
@@ -64,11 +68,12 @@ Queues: `governance/backlog.md` (GB), `mnemocine/backlog.md` (HB), `clients/mira
 `stenio hub backlog --query <text>`. An open run, and the file it names, set the order; else take
 the highest priority ready row. Claim `fleet:slot` before starting a sub-agent.
 
-## Merging (owner decision, 2026-11-28)
+## Merging (owner decisions, 2026-11-28 and 2026-11-29)
 
 The owner's words, translated from Portuguese (the original is in the vault runbook): "Yes, they may
 merge on their own if the tests pass. As long as everything is documented and we know exactly what
-was done and by whom, it is safe to be 100% automatic!"
+was done and by whom, it is safe to be 100% automatic!" On 2026-11-29 the owner approved the working
+rule: the gate blocks only what cannot be undone; everything else proceeds and is recorded.
 
 One path only:
 
@@ -79,22 +84,33 @@ One path only:
 (MCP: `hub_claim`, `hub_merge`.) The engine merges only when it has itself read that the pull request
 is open, not a draft, not from a fork, mergeable and clean; that every check, status and workflow run
 on the exact head commit succeeded (none, pending, skipped or unreadable is a refusal); that every
-required check is there; and that the head did not move. It records worker, harness, model, session,
-host, repository, pull request, title, head, merge commit, file count, checks, time and how to undo;
-`stenio hub merges` reads it back.
+required check is there; and that the head did not move. Tests, scripts, ordinary CI jobs and any
+other ordinary change now merge when their checks are green on that head. A waiting owner question
+about the pull request (or its `--row`) no longer holds it: the merge proceeds and the question is
+recorded in the merge record; `stenio hub merges` shows it as a warning, and only the owner settles
+the question. It records worker, harness, model, session, host, repository, pull request, title,
+head, merge commit, file count, checks, time and how to undo; `stenio hub merges` reads it back.
 
-It refuses (leave the pull request open, report the reason):
+It still refuses (leave the pull request open, report the reason):
 
-- changes to CI, workflows, hooks, the gate, this merge path, check configuration, code ownership,
-  or a file the base branch workflows run;
-- a pull request named by a waiting owner question (or its `--row` has one);
+- a pull request that changes a protection itself — the gate (`src/gate/`), the sandbox
+  (`src/isolate/`, `scripts/agent-hooks/`, `scripts/agent-harness/`, the ledger hooks and guard,
+  the harness hook and consent files of the repository), the merge verifier (`src/hub/merge.rs`),
+  the grant verifier (`src/hub/grant.rs`, `src/hub/signers.rs`) or the owner's recorded approvals
+  (`src/hub/owner.rs`) — and the engine's check configuration (`.stenio*` files): it needs the
+  owner's recorded approval of the exact head (`stenio hub approve-merge --pr <owner/name>#<n>@<head>`);
+- the workflow that provides the checks the verifier relies on: the base branch workflow that must
+  run for every pull request, because a change to it can make this pull request's own green checks
+  mean nothing;
+- a repository without checks, a pending or skipped result, a deploy branch and an unchecked head;
 - a merge that publishes or deploys, or where that cannot be ruled out (publishing workflow on the
   branch, deployment records, published pages, webhooks), unless you hold `release:<name>` or
   `deploy:<name>` for that repository inside its declared flow. Merging is not deploying.
 
-`gh pr merge`, the merge API and pushes to `main`/`master` stay denied (GATE-MERGE), whatever claim you hold. Do not ask the
-owner to edit `merge_allowed`. Limits: the engine cannot see a tool outside GitHub that pulls a
-branch, and green tests prove only what they test: read the change before you merge it.
+`gh pr merge`, the merge API and pushes to `main`/`master` stay denied (GATE-MERGE), whatever claim
+you hold; they point to `stenio hub merge`. Do not ask the owner to edit `merge_allowed`. Limits: the
+engine cannot see a tool outside GitHub that pulls a branch, and green tests prove only what they
+test: read the change before you merge it.
 
 ## Stopping other agents
 
