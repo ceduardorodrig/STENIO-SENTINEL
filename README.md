@@ -275,6 +275,20 @@ stenio run publish --branch agent/<name> --title "<title>"   # typed inside the 
   `--net none` or `--net host` (unrestricted).
 - Internal model endpoints: only those the owner declares in `~/.config/stenio/run.toml`
   (`local_endpoints = ["127.0.0.1:8080"]`).
+- Network profile of the queue: a row of the homelab queue (`HB-`) is infrastructure work, but the
+  profile is granted only to a run that joins the ledger and holds a live claim on a row that
+  exists and is open in the queue. `--no-ledger`, a missing row and a row that is already closed or
+  archived are refused before anything starts. The run may then reach the endpoints the owner
+  declares as `[[internal_endpoint]]` (`host` — an address, `port`, and `read_only`, true unless
+  the owner writes `read_only = false`). A read-only endpoint is offered on the sandbox's own
+  loopback on the same port and accepts plain HTTP `GET`, `HEAD` and `OPTIONS` only — every other
+  request is refused and recorded in the run audit; a writable one needs `read_only = false`, and
+  an address outside the host loopback also needs `--net public`. A read-only declaration on a
+  public address is refused: the sandbox would reach it directly, in front of the relay. A row of
+  any other queue, and a run with no row, keeps the `code` profile: the public internet and nothing
+  internal. A run of one profile may not claim a row of another queue (the supervisor re-checks
+  every claim), so the reach cannot be carried into unrelated work. Nothing else internal is
+  reachable in either profile, and with no declaration the two are identical.
 - Speed: dependency caches (cargo, npm, pnpm, yarn, uv, pip, Go) persist in
   `~/.cache/stenio-run-cache`, shared by sandboxed runs and never the host's (`--no-cache`).
   Toolchains of `~/.rustup` and `~/.cargo/bin` are visible; writes to them are discarded.
@@ -296,7 +310,14 @@ read that credential; the public internet can receive everything the run can rea
 run records no per-connection audit; a service of the host published on a public address stays
 reachable; caches are shared between sandboxed runs, so one run can poison what a later one
 builds; never run `git` or build tools in a task
-directory on the host (its hooks and configuration are the agent's). No CPU, memory or disk quota.
+directory on the host (its hooks and configuration are the agent's). A read-only declared endpoint
+is read-only by its HTTP method: a service that changes state on a `GET` is still changed, the flag
+speaks for the request and not for the service, and a read-only endpoint that speaks TLS cannot be
+inspected (declare it writable, or leave it out). A read-only endpoint declared on a public address
+is refused rather than promised, because the sandbox reaches that address directly; declare it
+writable if that is intended. The infrastructure profile is fixed for the life of a run: the
+supervisor refuses a claim of a row of another queue, and a run that releases the row keeps its
+network until it ends. No CPU, memory or disk quota.
 Linux only; Ubuntu 24.04 needs an AppArmor profile that lets `bwrap` create user namespaces.
 
 ## Sentinel: discovery and read-only infrastructure facts (`stenio sentinel`)

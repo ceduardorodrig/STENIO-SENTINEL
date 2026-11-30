@@ -94,7 +94,10 @@ struct RunArgs {
 struct LedgerArgs {
     #[arg(long, help = "Do not join the shared ledger (no claim, no merge)")]
     no_ledger: bool,
-    #[arg(long, help = "Backlog row to claim for this run")]
+    #[arg(
+        long,
+        help = "Backlog row to claim for this run, and the queue whose network it gets"
+    )]
     row: Option<String>,
     #[arg(long, help = "Quota account of the model provider")]
     account: Option<String>,
@@ -107,6 +110,12 @@ struct Prepared {
     repo: Option<String>,
     hosts: Vec<String>,
     endpoints: Vec<SocketAddr>,
+    /// The network profile of this run, from the queue of its row.
+    network: crate::backlog::NetworkProfile,
+    /// The queue root the profile was checked against; the row is checked again after the claim.
+    queues: PathBuf,
+    /// The internal endpoints the owner declared (reached only under the infrastructure profile).
+    internal: Vec<net::Internal>,
     settings: Option<PathBuf>,
     /// Held for the whole run: one run at a time uses a persistent home.
     _home_lock: Option<std::fs::File>,
@@ -172,6 +181,11 @@ fn clone_task(source: &Path, work: &Path, branch: &str) -> Result<Option<String>
 fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     let profile = plan::profile(&args.harness)
         .ok_or_else(|| format!("unknown harness '{}'", args.harness))?;
+    // The queue of the row decides the network: code work keeps every internal destination
+    // closed, infrastructure work reaches only what the owner declares for it. The infrastructure
+    // profile is granted only for a real, open row; the live claim is checked after the claim.
+    let queues = crate::opportunity::vault_root(None);
+    let network = net::grant(args.ledger.row.as_deref(), args.ledger.no_ledger, &queues)?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is not set")?
@@ -339,6 +353,19 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         env.push((key.clone(), value));
     }
     let endpoints = declared.endpoints;
+    // Only a run of an infrastructure queue reaches the declared internal endpoints; for every
+    // other run the declarations are inert, so with no declaration the network is unchanged.
+    let reach = if net == Net::Host {
+        net::Reach::default()
+    } else {
+        // `--net none` asks for no network: the infrastructure declarations stay inert.
+        let applied = if net == Net::None {
+            crate::backlog::NetworkProfile::Code
+        } else {
+            network
+        };
+        net::reach(applied, &endpoints, &declared.internal)?
+    };
     let hosts = profile
         .hosts
         .iter()
@@ -354,11 +381,29 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     if net != Net::Proxy && !args.hosts.is_empty() {
         eprintln!("stenio run: --allow-host applies to --net proxy only");
     }
-    let relays = endpoints
-        .iter()
-        .filter(|e| e.ip().is_loopback() && net != Net::Host)
-        .map(SocketAddr::port)
-        .collect();
+    if net == Net::Proxy
+        && network == crate::backlog::NetworkProfile::Infrastructure
+        && declared
+            .internal
+            .iter()
+            .any(|e| !e.read_only && !e.host.is_loopback())
+    {
+        eprintln!(
+            "stenio run: a writable declared endpoint needs --net public; this run does not reach it"
+        );
+    }
+    if !reach.relays.is_empty() {
+        eprintln!(
+            "stenio run: {} endpoint(s) offered on the loopback of the sandbox (network profile {})",
+            reach.relays.len(),
+            network.as_str()
+        );
+    }
+    let relays = if net == Net::Host {
+        Vec::new()
+    } else {
+        reach.relays.clone()
+    };
     let mut caches = Vec::new();
     if !args.no_cache {
         let root = home.join(plan::CACHE_ROOT);
@@ -428,7 +473,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
                 .map_err(|e| format!("unreadable user id: {e}"))
         };
         ids = (id("-u")?, id("-g")?);
-        net::prepare(&state.join("filter.nft"), &endpoints)?;
+        net::prepare(&state.join("filter.nft"), &reach.accept)?;
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this engine: {e}"))?;
     // A fresh home has no instructions: without the operator skill a plain request such as
@@ -447,8 +492,21 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         provided.push((file, home.join(dir).join("skills/stenio-operator/SKILL.md")));
     }
     if let Some(inside) = profile.instructions {
+        // The declared endpoints are named for the run: the owner wrote them, and the agent has
+        // to know which loopback port of its own sandbox reaches each one.
+        let mut reachable = Vec::new();
+        if net != Net::None && network == crate::backlog::NetworkProfile::Infrastructure {
+            for e in &declared.internal {
+                let endpoint = SocketAddr::new(e.host, e.port);
+                reachable.push(match (e.read_only, e.host.is_loopback()) {
+                    (true, _) => format!("127.0.0.1:{} (read-only, plain HTTP)", e.port),
+                    (false, true) => format!("127.0.0.1:{} (writable)", e.port),
+                    (false, false) => format!("{endpoint} (writable)"),
+                });
+            }
+        }
         let file = state.join("instructions.md");
-        std::fs::write(&file, plan::INSTRUCTIONS)
+        std::fs::write(&file, plan::instructions(&reachable))
             .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
         provided.push((file, home.join(inside)));
     }
@@ -491,6 +549,9 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         repo,
         hosts,
         endpoints,
+        network,
+        queues,
+        internal: declared.internal,
         settings,
         _home_lock: home_lock,
     })
@@ -552,6 +613,35 @@ fn join(args: &RunArgs, id: &str, work: &Path) -> Result<(String, i64), String> 
         .as_i64()
         .ok_or("the ledger gave no fence")?;
     Ok((worker, fence))
+}
+
+/// True when one page of `hub status` carries the claim of `worker` at `fence` on `resource`.
+pub(super) fn page_holds_claim(page: &Value, worker: &str, fence: i64, resource: &str) -> bool {
+    page["items"].as_array().into_iter().flatten().any(|i| {
+        i["kind"] == "claim"
+            && i["holder"] == worker
+            && i["fence"].as_i64() == Some(fence)
+            && i["resource"] == resource
+    })
+}
+
+/// True when the ledger still holds, for `worker` and `fence`, a live claim on `row`. The claim is
+/// the authority for the infrastructure network: a stale or released one is no grant at all.
+fn live_row_claim(worker: &str, fence: i64, row: &str) -> Result<bool, String> {
+    let id = crate::hub::resource::row_id(row).map_err(|e| e.to_string())?;
+    let resource = format!("row:{id}");
+    let mut cursor = 0u64;
+    loop {
+        let from = cursor.to_string();
+        let page = hub(&["status", "--cursor", &from])?;
+        if page_holds_claim(&page, worker, fence, &resource) {
+            return Ok(true);
+        }
+        match page["next_cursor"].as_u64() {
+            Some(next) if next > cursor => cursor = next,
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// Set by the signals that ask the supervisor to stop: it then ends the run and hands back.
@@ -632,6 +722,23 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     } else {
         Some(join(args, &id, &prepared.plan.work)?)
     };
+    if prepared.network == crate::backlog::NetworkProfile::Infrastructure {
+        let (worker, fence) = claim
+            .as_ref()
+            .ok_or("the infrastructure network needs a live ledger claim")?;
+        let row = args.ledger.row.as_deref().unwrap_or_default();
+        if !live_row_claim(worker, *fence, row)? {
+            return Err(format!(
+                "the ledger holds no live claim on {row}: no infrastructure network"
+            ));
+        }
+        // The queue file may have changed between the grant and the claim.
+        net::grant(
+            args.ledger.row.as_deref(),
+            args.ledger.no_ledger,
+            &prepared.queues,
+        )?;
+    }
     let worker = claim.as_ref().map(|(w, _)| w.clone());
     let manifest = state.join("audit.jsonl");
     append(
@@ -640,40 +747,60 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
             "work": prepared.plan.work, "branch": prepared.branch, "repo": prepared.repo,
             "writable": prepared.plan.writable, "read_only": prepared.plan.read_only,
             "masked": prepared.plan.masks.len(), "net": format!("{:?}", prepared.plan.net),
+            "network_profile": prepared.network.as_str(),
             "hosts": prepared.hosts, "local_endpoints": prepared.endpoints,
+            "internal_endpoints": prepared.internal,
+            "relays": prepared.plan.relays,
             "caches": prepared.plan.caches.len(), "owner_settings": prepared.settings,
             "credential": args.with_credential,
             "passed_env": args.pass_env, "worker": worker}),
     );
     let ipc = prepared.plan.ipc.clone();
+    let log = state.join("audit.jsonl");
     if prepared.plan.net == Net::Proxy {
-        let log = state.join("audit.jsonl");
+        let audit = log.clone();
         proxy::serve(
             &ipc.join("proxy.sock"),
             prepared.hosts.clone(),
             Arc::new(move |target, allowed| {
                 append(
-                    &log,
+                    &audit,
                     json!({"event": "connect", "target": target, "allowed": allowed}),
                 );
             }),
         )
         .map_err(|e| format!("cannot start the proxy: {e}"))?;
     }
-    for e in prepared.endpoints.iter().filter(|e| e.ip().is_loopback()) {
-        if prepared.plan.relays.contains(&e.port()) {
-            proxy::relay(&ipc.join(format!("local-{}.sock", e.port())), *e)
-                .map_err(|x| format!("cannot offer the local endpoint {e}: {x}"))?;
+    for relay in &prepared.plan.relays {
+        let target = relay.endpoint;
+        let socket = ipc.join(format!("local-{}.sock", target.port()));
+        if relay.read_only {
+            let audit = log.clone();
+            proxy::relay_read_only(
+                &socket,
+                target,
+                Arc::new(move |request, allowed| {
+                    append(
+                        &audit,
+                        json!({"event": "read_only_endpoint", "request": request,
+                            "allowed": allowed}),
+                    );
+                }),
+            )
+        } else {
+            proxy::relay(&socket, target)
         }
+        .map_err(|e| format!("cannot offer {target} on the loopback of the sandbox: {e}"))?;
     }
     let prepared = Arc::new(prepared);
     let receipts = prepared.clone();
     let context = broker::Context {
-        queues: crate::opportunity::vault_root(None),
+        queues: prepared.queues.clone(),
         worker: worker.clone(),
         repo: prepared.repo.clone(),
         work: prepared.plan.work.clone(),
         state: state.clone(),
+        network: prepared.network,
         receipts: Some(Arc::new(move |dir, command| {
             receipt::execute(
                 &receipts.plan,
@@ -683,7 +810,6 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
             )
         })),
     };
-    let log = state.join("audit.jsonl");
     broker::serve(
         &ipc,
         context,
@@ -696,9 +822,10 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     )
     .map_err(|e| format!("cannot start the request socket: {e}"))?;
     eprintln!(
-        "stenio run {id}: task directory {}, audit {}",
+        "stenio run {id}: task directory {}, audit {}, network profile {}",
         prepared.plan.work.display(),
-        manifest.display()
+        manifest.display(),
+        prepared.network.as_str()
     );
     watch_signals();
     let code = supervise(&prepared, args, worker.as_deref())?;

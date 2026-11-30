@@ -13,7 +13,7 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | who is doing what | `stenio hub status` (claims: worker, row, expiry). For one run: `stenio hub run show --run <id>`, `stenio hub export --run <id>`. (`hub_status`) |
 | pause, stop, stop everything | Stop your own work now: write a checkpoint (`hub event --type checkpoint`), release your claims (`hub release --fence <n>`), start nothing else. Then say which other claims remain (`hub status`) and give the "Stopping other agents" lines. Never kill another session unless the owner names it. For "stop everything" also run `stenio dispatch stop`. |
 | resume, you can go on | Same as continue: the takeover returns the last checkpoint (written, or the automatic one). |
-| run it unattended, run it safely, in a sandbox | `stenio run probe` first (must end `0 failed, complete: true`), then `stenio run --harness <h> --repo <checkout> --row <ID> --account <a> --with-credential --timeout <s> -- <harness command>`. Say that the agent can read that provider credential and can reach the public internet (localhost, LAN and tailnet are refused; `--net proxy` keeps it to the model hosts). Antigravity has no credential file: the owner logs in once with `stenio run --harness antigravity --stdin -- agy`. Never run an unattended session on real queues outside it. |
+| run it unattended, run it safely, in a sandbox | `stenio run probe` first (must end `0 failed, complete: true`), then `stenio run --harness <h> --repo <checkout> --row <ID> --account <a> --with-credential --timeout <s> -- <harness command>`. Say that the agent can read that provider credential and can reach the public internet (localhost, LAN and tailnet are refused; `--net proxy` keeps it to the model hosts; a homelab row reaches only the internal endpoints the owner declared, and only while the run holds a live ledger claim on that open row). Antigravity has no credential file: the owner logs in once with `stenio run --harness antigravity --stdin -- agy`. Never run an unattended session on real queues outside it. |
 | which machines, services, ports, versions or backups exist; where something runs | Read only: `stenio sentinel facts <question>` (MCP `stenio_hosts`, `stenio_services`, `stenio_where` and the others). What it did not observe is unknown, not absent; say so. |
 | send me a summary, what happened today | `stenio digest --lang pt-BR` (reads only). `--send` publishes it to the owner's phone: only when asked. |
 | stop the automatic sessions, stop the dispatcher | `stenio dispatch stop` (ends running dispatched sessions; `resume` is the owner's). `stenio dispatch status` says what it would start. |
@@ -49,6 +49,29 @@ around. Dependency caches persist between runs and are never the host's. A model
 internal address must be declared by the owner in `~/.config/stenio/run.toml`
 (`local_endpoints = ["127.0.0.1:8080"]`). Permission settings of a sandboxed harness come only from
 `~/.config/stenio/run/<harness>.json` (`hermes.yaml`), written by the owner; never write it.
+
+Network profile of the queue: a row of the homelab queue (`HB-`) is infrastructure work, but the
+run receives that profile only when it joins the ledger and holds a live claim on a row that is
+open in the queue. `--no-ledger`, a missing row, and a row already closed or archived are refused
+before the sandbox starts: never start an infrastructure run without its claim. The run may then
+reach the internal endpoints the owner declares in the same `run.toml` as `[[internal_endpoint]]`:
+
+    [[internal_endpoint]]
+    host = "10.1.2.10"     # an address, never a name; loopback or an internal range
+    port = 9090
+    read_only = true       # the default
+
+Each read-only endpoint is offered on the sandbox's own loopback on the same port
+(`127.0.0.1:9090` here) and accepts plain HTTP `GET`, `HEAD` and `OPTIONS` only: any other
+request, any body and any other protocol is refused and recorded in the run audit. A read-only
+declaration on a public address is refused, because the sandbox would reach that address directly,
+in front of the relay that filters the method; declare it writable only if that is intended. A
+writable one (`read_only = false`, and an address outside the host loopback also needs
+`--net public`) is reached at its own address. A run of one profile may not claim a row of another
+queue: the supervisor re-checks every claim, so infrastructure work cannot be carried into a code
+row. A row of any other queue — and a run with no row — keeps the `code` profile: the public
+internet and nothing internal. Nothing else internal is reachable in either profile, and without a
+declaration the two are identical.
 
 ## Join (once per session, keep the worker id)
 

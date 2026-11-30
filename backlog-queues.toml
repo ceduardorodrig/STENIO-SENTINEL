@@ -18,6 +18,14 @@
 #   self_if_named  true: when the audited path itself ends with `dir`, it is the queue dir
 #   published      true: the directory is mirrored to a public repository, so its documents are
 #                  also judged by DOC-PUBLISH-OPEN-WEAKNESS
+#   network        network profile of a sandboxed run (`stenio run`) that works a row of this
+#                  queue: "code" (default) keeps the shipped policy — the public internet, every
+#                  internal destination refused — and "infrastructure" additionally reaches the
+#                  endpoints the owner declares as `[[internal_endpoint]]` in
+#                  `~/.config/stenio/run.toml`. The infrastructure profile is granted only to a
+#                  run that holds a live ledger claim on a row that exists and is open here; the
+#                  probe builds its own throwaway queue and ledger. It widens nothing without the
+#                  declaration file.
 
 [[queue]]
 name = "homelab"
@@ -26,6 +34,7 @@ dir = "mnemocine"
 linked = true
 self_if_named = true
 published = true
+network = "infrastructure"
 
 [[queue]]
 name = "sumaenima"
