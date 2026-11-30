@@ -43,12 +43,26 @@ fn finish(mut c: Command) -> Made<(i32, Value)> {
 
 impl Fixture {
     fn new(label: &str) -> Made<Self> {
+        Self::with_server_path(label, None)
+    }
+
+    /// A ledger host with no `gh` on its PATH, as the owner's server has none.
+    fn without_gh(label: &str) -> Made<Self> {
+        let root =
+            std::env::temp_dir().join(format!("stenio-remote-{}-{label}", std::process::id()));
+        Self::with_server_path(label, Some(root.join("server-path")))
+    }
+
+    fn with_server_path(label: &str, server_path: Option<PathBuf>) -> Made<Self> {
         let root =
             std::env::temp_dir().join(format!("stenio-remote-{}-{label}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let gov = root.join("vault/governance");
         fs::create_dir_all(&gov)?;
         fs::create_dir_all(root.join("home"))?;
+        if let Some(path) = &server_path {
+            fs::create_dir_all(path)?;
+        }
         fs::write(
             gov.join("backlog.md"),
             "| ID | Item | Ref | Sev | State | Origin | Recurrence |\n\
@@ -76,6 +90,9 @@ impl Fixture {
         }
         fs::write(root.join("clients.toml"), clients)?;
         let mut serve = bin(&root);
+        if let Some(path) = &server_path {
+            serve.env("PATH", path);
+        }
         serve
             .env("STENIO_HUB_DB", root.join("state/hub.db"))
             .args(["hub", "serve", "--port", "0", "--clients"])
@@ -237,7 +254,14 @@ fn clients_share_claims_and_cannot_act_for_each_other() -> Fallible {
         &["answer", "--id", &id, "--text", "no"],
         "owner_only",
     )?;
-    f.ok("boss", &["answer", "--id", &id, "--text", "yes"])?;
+    // The owner client records it. The terminal check happens on the workstation, before the
+    // request, so this script talks to the server as the owner client that passed it.
+    let answered = f.op(
+        "boss",
+        &json!({"op": "answer", "args": {"id": id.parse::<i64>()?, "text": "yes",
+            "via": "cli"}}),
+    )?;
+    assert_eq!(answered["exit"], 0, "{answered}");
     let audit = f.ok("beta", &["audit"])?;
     assert_eq!(audit["ok"], json!(true), "{audit}");
     // Nothing was created on the clients.
@@ -426,6 +450,103 @@ fn only_an_owner_client_may_reset_attempts() -> Fallible {
             "owner_only",
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn an_owner_answer_from_a_script_is_refused_before_the_request() -> Fallible {
+    let f = Fixture::new("answer-script")?;
+    let worker = f.join("alpha")?;
+    let asked = f.ok("alpha", &["ask", "--worker", &worker, "--text", "why?"])?;
+    let id = asked["question"].to_string();
+    f.refused(
+        "boss",
+        &["answer", "--id", &id, "--text", "yes"],
+        "owner_only",
+    )?;
+    Ok(())
+}
+
+const APPROVED_HEAD: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// GB-510: one command on the owner's workstation reads the heads with its own `gh` and sends
+/// only the recorded approval; the ledger host has no `gh` on its PATH. The same command inside
+/// an agent session is refused even though it has an interactive terminal.
+#[test]
+fn one_workstation_command_approves_a_batch_without_gh_on_the_ledger_host() -> Fallible {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::without_gh("owner-approve")?;
+    let fake = f.root.join("bin");
+    fs::create_dir_all(&fake)?;
+    let gh = fake.join("gh");
+    fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\npath=\"\"\nfor arg in \"$@\"; do path=\"$arg\"; done\n\
+             case \"$path\" in\n  */files*) printf '%s\\n' '[{{\"filename\":\"README.md\"}}]' ;;\n\
+               *) printf '%s\\n' '{{\"state\":\"open\",\"title\":\"test\",\"changed_files\":1,\
+             \"additions\":1,\"deletions\":0,\"head\":{{\"sha\":\"{APPROVED_HEAD}\"}}}}' ;;\n\
+             esac\n"
+        ),
+    )?;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
+    let run = |agent: bool| -> Made<(i32, String)> {
+        let line = format!(
+            "{} hub --json approve-merge --pr 'o/r#7' --pr 'o/r#8' --for 1h",
+            shell_quote(env!("CARGO_BIN_EXE_stenio"))
+        );
+        let mut c = Command::new("script");
+        c.args(["-qec", &line, "/dev/null"]);
+        c.env_clear()
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    fake.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("HOME", f.root.join("home"))
+            .env("STENIO_HUB_CONFIG", f.root.join("hub.toml"))
+            .env("STENIO_HUB_URL", format!("http://{}", f.address))
+            .env("STENIO_HUB_TOKEN_FILE", f.root.join("boss.token"));
+        if agent {
+            c.env("CLAUDE_CODE_SESSION_ID", "agent-session");
+        }
+        let mut child = c
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(stdin) = child.stdin.as_mut() {
+            // The command may already have refused (an agent session) and closed its input.
+            let _ = stdin.write_all(b"yes\n");
+        }
+        drop(child.stdin.take());
+        let out = child.wait_with_output()?;
+        Ok((
+            out.status.code().unwrap_or(-1),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ))
+    };
+    let (code, text) = run(false)?;
+    assert_eq!(code, 0, "{text}");
+    let exported = f.ok("boss", &["export"])?;
+    let events = exported.as_str().unwrap_or_default();
+    assert!(events.contains(APPROVED_HEAD), "{events}");
+    assert!(events.contains("\"merge_approval\""), "{events}");
+    assert!(events.contains("\"via\":\"workstation\""), "{events}");
+    let (code, text) = run(true)?;
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("owner_only"), "{text}");
     Ok(())
 }
 

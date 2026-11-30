@@ -343,6 +343,26 @@ pub(super) fn record_approvals(
     Ok(done)
 }
 
+/// Reads every pull request with this machine's forge and returns the pins with what is shown.
+fn batch(forge: &dyn Forge, pulls: &[String]) -> HubResult<(Vec<Pin>, String)> {
+    let mut pins = Vec::new();
+    let mut text = String::new();
+    for entry in pulls {
+        let (item, said) = shown(forge, pin(entry)?)?;
+        text.push_str(&said);
+        pins.push(item);
+    }
+    Ok((pins, text))
+}
+
+fn not_approved() -> HubError {
+    HubError::refused(
+        "not_approved",
+        "nothing recorded",
+        "run it again and type yes",
+    )
+}
+
 /// Shows the whole batch and records one approval per head if `confirm` says yes to it.
 pub fn approve(
     store: &mut Store,
@@ -357,22 +377,58 @@ pub fn approve(
         ));
     }
     grant::unsigned_allowed(store, grant::MERGE)?;
-    let mut pins = Vec::new();
-    let mut text = String::new();
-    for entry in pulls {
-        let (item, said) = shown(forge, pin(entry)?)?;
-        text.push_str(&said);
-        pins.push(item);
-    }
+    let (pins, text) = batch(forge, pulls)?;
     if !confirm(&text) {
-        return Err(HubError::refused(
-            "not_approved",
-            "nothing recorded",
-            "run it again and type yes",
-        ));
+        return Err(not_approved());
     }
     let until = now_ms() + (secs as i64) * 1000;
     let done = store.write(|tx| record_approvals(tx, &pins, until, "terminal", None))?;
+    Ok(json!({"ok": true, "approved": done, "until": iso(until),
+        "next": "an agent merges each with: stenio hub merge --repo <owner/name> --pr <n>"}))
+}
+
+/// The owner's workstation half: read each head (and its files) with this machine's forge, show
+/// them, and send only the confirmed pins to the ledger. The ledger host needs no forge, no
+/// login and no token of the forge: it stores the head the owner read here.
+pub fn approve_remote(
+    mut send: impl FnMut(&str, Value) -> HubResult<Value>,
+    forge: &dyn Forge,
+    pulls: &[String],
+    secs: u64,
+    confirm: impl FnOnce(&str) -> bool,
+) -> HubResult<Value> {
+    if pulls.is_empty() || !(1..=APPROVAL_MAX_SECS).contains(&secs) {
+        return Err(HubError::Usage(
+            "give at least one --pr owner/name#number and --for up to 168h".to_string(),
+        ));
+    }
+    let (pins, text) = batch(forge, pulls)?;
+    if !confirm(&text) {
+        return Err(not_approved());
+    }
+    let pins: Vec<String> = pins.iter().map(ToString::to_string).collect();
+    send("merge_approve", json!({"pulls": pins, "for_secs": secs}))
+}
+
+/// The ledger host half: records the pins the owner confirmed on a workstation. A head is
+/// mandatory (the host cannot read the forge), and a signed grant still overrides the older
+/// terminal path when grants are enforced.
+pub fn record_from_workstation(store: &mut Store, pulls: &[String], secs: u64) -> HubResult<Value> {
+    if pulls.is_empty() || !(1..=APPROVAL_MAX_SECS).contains(&secs) {
+        return Err(HubError::Usage(
+            "give at least one --pr owner/name#number@<full head> and --for up to 168h".to_string(),
+        ));
+    }
+    grant::unsigned_allowed(store, grant::MERGE)?;
+    let pins = pulls
+        .iter()
+        .map(|entry| pin(entry))
+        .collect::<HubResult<Vec<_>>>()?;
+    if let Some(item) = pins.iter().find(|item| item.head.is_none()) {
+        return Err(unreadable(format!("{item}: no head pinned")));
+    }
+    let until = now_ms() + (secs as i64) * 1000;
+    let done = store.write(|tx| record_approvals(tx, &pins, until, "workstation", None))?;
     Ok(json!({"ok": true, "approved": done, "until": iso(until),
         "next": "an agent merges each with: stenio hub merge --repo <owner/name> --pr <n>"}))
 }
@@ -385,7 +441,12 @@ pub fn at_owner_terminal() -> HubResult<()> {
         .env
         .iter()
         .any(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()));
-    if agent || !std::io::stdin().is_terminal() {
+    at_owner_terminal_with(agent, std::io::stdin().is_terminal())
+}
+
+/// The decision itself, so the mutation proof can show each half is owed to its own check.
+fn at_owner_terminal_with(agent: bool, terminal: bool) -> HubResult<()> {
+    if agent || !terminal {
         return Err(HubError::refused(
             "owner_only",
             "this is the owner's decision: an interactive terminal outside an agent session",

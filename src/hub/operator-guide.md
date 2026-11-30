@@ -23,7 +23,7 @@ proof, and what (if anything) needs the owner. Every command also exists as an M
 | merge it | The merge path below. |
 | ask with a deadline | `stenio hub ask --text <q> --deadline 24h --default <safe assumption>`: after the deadline the default stands and you go on. A defaulted question is nobody's decision: what needed the owner still needs the owner. Make the default the choice that changes nothing outside. |
 | clean old or test questions | `stenio hub retire --worker <id> --id <n> --reason <why>` (your own, or older than 24h with a silent asker). Audited; a question no longer holds the pull request it names (the merge records it as a warning), but the owner still settles what it asked. |
-| approve these pull requests | Owner only, own terminal: `stenio hub approve-merge --pr <owner/name>#<n> --pr ... --for 24h` shows each head and files and records one approval per head. With a served ledger the owner runs it on the ledger machine with `#<n>@<full head>`; give them that one line. With signed grants on, ask instead: `stenio hub grant request --worker <id> --act merge.approve --pr <owner/name>#<n>@<head> --pr ... --for 24h --reason <why>` (one phone approval for the batch). Then you run `hub merge` for each. A new commit needs a new approval. |
+| approve these pull requests | Owner only, own terminal: `stenio hub approve-merge --pr <owner/name>#<n> --pr ... --for 24h` shows each head and files and records one approval per head. With a served ledger the owner runs it on their workstation: the local `gh` reads each head and its files, and only the recorded approval is sent to the ledger host, which needs no `gh`, login or token of the forge. A pinned `#<n>@<full head>` still works where the forge cannot be read. With signed grants on, ask instead: `stenio hub grant request --worker <id> --act merge.approve --pr <owner/name>#<n>@<head> --pr ... --for 24h --reason <why>` (one phone approval for the batch). Then you run `hub merge` for each. A new commit needs a new approval. |
 | how much do the restrictions cost | `stenio hub metrics --since 48h` with `stenio gate report --since 48h`. |
 | publish, release, deploy, put it in production | Needs a `release:<name>` or `deploy:<name>` claim and the declared release flow of that project (read its area document). Without a declared flow, ask. |
 | undo, revert | Find it: `stenio hub merges` (each entry says how to undo). A merge: new branch, `git revert -m 1 <merge sha>`, pull request, merge path. Unmerged work: close the pull request or leave the branch. A deploy or engine release: the rollback line of its area document, often an owner step. Never rewrite history, never force push. |
@@ -146,10 +146,14 @@ test: read the change before you merge it.
 
 Tell the owner in plain words what is needed, why, and the one line to paste. Never do these:
 
+The owner runs these on their own workstation, at a terminal outside an agent session; the owner
+client token is the one declared in `~/.config/stenio/hub-remote.toml`. The ledger host needs no
+`gh`, forge login or forge token for any of them.
+
 | Need | Line for the owner (own terminal, never inside an agent session) |
 |---|---|
-| Record an answer to a question | `ssh -t <hub host> stenio-hub-owner answer --id <n> --text "<answer>"` (local ledger: `stenio hub answer --id <n> --text "<answer>"`) |
-| New attempts for a row | `ssh -t <hub host> stenio-hub-owner reset-attempts --row <ID> --reason "<why>"` |
+| Record an answer to a question | `stenio hub answer --id <n> --text "<answer>"` |
+| New attempts for a row | `stenio hub reset-attempts --row <ID> --reason "<why>"` |
 | Lift a quota gate | `stenio hub quota override --account <a> --for 4h --reason "<why>"` |
 | Lift one gate rule for a while | `stenio gate override --rule GATE-... --for 1h --reason "<why>"` |
 | Accept a queue file changed outside the engine | `stenio backlog adopt` |

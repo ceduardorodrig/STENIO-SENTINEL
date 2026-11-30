@@ -544,6 +544,13 @@ fn g2_g15_no_role_and_no_missing_file_restores_the_old_path() -> Outcome {
         ),
         "owner_grant_required"
     );
+    assert_eq!(
+        refused(
+            "merge_approve",
+            args(json!({"pulls": [format!("o/r#1@{}", "a".repeat(40))], "for_secs": 60}))
+        ),
+        "owner_grant_required"
+    );
     // G11: naming a signer file in a request changes nothing.
     let named = json!({"worker": f.worker, "act": QUOTA, "account": "a", "for_secs": 60,
         "reason": "r", "signers": f.signer_file(), "trust": f.signer_file()});

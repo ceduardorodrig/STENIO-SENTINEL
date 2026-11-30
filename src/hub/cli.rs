@@ -2,7 +2,7 @@
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::PathBuf;
 
 use super::config::{self, Config, WORKER_ENV};
@@ -703,24 +703,34 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
                 "recommendation": recommend, "deadline": deadline, "default": fallback}),
         ),
         Cmd::Answer { id, text, via } => {
+            owner::at_owner_terminal()?;
             send("answer", json!({"id": id, "text": text, "via": via}))
         }
         Cmd::ResetAttempts { row, reason } => {
-            if !std::io::stdin().is_terminal() {
-                return Err(HubError::refused(
-                    "owner_only",
-                    "resetting attempts is the owner's decision and needs an interactive terminal",
-                    "ask the owner (stenio hub ask)",
-                ));
-            }
+            owner::at_owner_terminal()?;
             send("attempts_reset", json!({"row": row, "reason": reason}))
         }
         Cmd::Questions { all, cursor } => send("questions", json!({"all": all, "cursor": cursor})),
         Cmd::Grant { command } => command.run(send),
         local @ Cmd::Backlog { .. } => execute_local(local),
-        Cmd::Retire { .. } | Cmd::Dismiss { .. } | Cmd::ApproveMerge { .. } => Err(
-            HubError::Usage("this command runs on the machine that holds the ledger".to_string()),
+        Cmd::Retire { who, id, reason } => send(
+            "retire",
+            json!({"worker": who.id()?, "id": id, "reason": reason}),
         ),
+        Cmd::Dismiss { id, reason } => {
+            owner::at_owner_terminal()?;
+            send("dismiss", json!({"id": id, "reason": reason}))
+        }
+        Cmd::ApproveMerge { pulls, lasting } => {
+            owner::at_owner_terminal()?;
+            owner::approve_remote(
+                |op, args| send(op, args),
+                &merge::Gh,
+                &pulls,
+                parse_ttl(&lasting)?,
+                owner::typed_yes,
+            )
+        }
         Cmd::Receipt {
             who,
             row,
@@ -780,13 +790,7 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
                 duration,
                 reason,
             } => {
-                if !std::io::stdin().is_terminal() {
-                    return Err(HubError::refused(
-                        "owner_only",
-                        "a quota override is the owner's decision and needs an interactive terminal",
-                        "ask the owner (stenio hub ask)",
-                    ));
-                }
+                owner::at_owner_terminal()?;
                 let secs = match duration.trim() {
                     "0" => 0,
                     other => parse_ttl(other)?,
@@ -990,13 +994,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             ledger::ask(&mut open()?, &request)
         }
         Cmd::Answer { id, text, via } => {
-            if !std::io::stdin().is_terminal() {
-                return Err(HubError::refused(
-                    "owner_only",
-                    "an answer is the owner's and needs an interactive terminal",
-                    "ask the owner (stenio hub ask)",
-                ));
-            }
+            owner::at_owner_terminal()?;
             ledger::answer(&mut open()?, id, &text, &via)
         }
         Cmd::Retire { who, id, reason } => {
@@ -1030,7 +1028,8 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
         ),
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Local(&mut open()?), &row),
         Cmd::ResetAttempts { row, reason } => {
-            ledger::reset_attempts(&mut open()?, &row, &reason, std::io::stdin().is_terminal())
+            owner::at_owner_terminal()?;
+            ledger::reset_attempts(&mut open()?, &row, &reason, true)
         }
         Cmd::Questions { all, cursor } => view::questions_view(&mut open()?, all, cursor),
         Cmd::Grant { command } => command.run(|op, args| {
@@ -1072,17 +1071,12 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 duration,
                 reason,
             } => {
+                owner::at_owner_terminal()?;
                 let secs = match duration.trim() {
                     "0" => 0,
                     other => parse_ttl(other)?,
                 };
-                quota::set_override(
-                    &mut open()?,
-                    &account,
-                    secs,
-                    &reason,
-                    std::io::stdin().is_terminal(),
-                )
+                quota::set_override(&mut open()?, &account, secs, &reason, true)
             }
             QuotaCmd::Show { cursor } => view::quota_view(&mut open()?, &cfg, cursor),
         },

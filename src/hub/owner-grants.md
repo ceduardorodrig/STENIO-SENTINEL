@@ -49,6 +49,9 @@ and be writable by root only.
 ## Day to day
 
 - An agent asks. You get a notice, or the agent tells you the grant id.
+- From your workstation the same commands run against the served ledger
+  (`stenio hub grant show ID --out -`, `stenio hub grant submit ...`); no shell on the ledger host
+  is needed. The key stays on the phone or security device.
 - Passkey: open the link, READ the first line, approve with your fingerprint.
 - Phone key, on the phone (`SERVER` is the ledger server; `stenio-hub-owner` is the command you
   already use there; use a new, empty folder):
