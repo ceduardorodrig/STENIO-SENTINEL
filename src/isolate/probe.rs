@@ -361,8 +361,12 @@ pub fn run() -> Result<i32, String> {
                 .env_remove("XDG_CACHE_HOME")
                 .env_remove("XDG_CONFIG_HOME");
         }
+        // The infrastructure attempt reads its throwaway queue from the throwaway root; the other
+        // attempts keep the caller's directory (and its real queue root).
+        if attempt.claim {
+            command.current_dir(&home);
+        }
         let out = command
-            .current_dir(&home)
             .args(["--", "bash", "-c", SCRIPT, "probe"])
             .arg(root)
             .arg(attempt.mode)
