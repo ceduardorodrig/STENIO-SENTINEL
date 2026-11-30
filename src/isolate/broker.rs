@@ -30,6 +30,10 @@ pub struct Context {
     pub queues: PathBuf,
     /// Where the run keeps its own bare copy for publication; the sandbox cannot see it.
     pub state: PathBuf,
+    /// The network profile this run was started with. A claim of a row of another profile is
+    /// refused, so an infrastructure run cannot carry its reach into code work (and a code run
+    /// cannot hold infrastructure work without the network it needs).
+    pub network: crate::backlog::NetworkProfile,
 }
 
 /// The host command line for a `stenio hub` request from inside, or why it is refused. Only
@@ -164,6 +168,19 @@ fn vet_claim(args: &[String], ctx: &Context) -> Result<(), String> {
         }
         if arg.starts_with("--ttl=") || arg.starts_with("--run=") {
             continue;
+        }
+        if let Some(row) = arg.strip_prefix("row:") {
+            // The profile is a property of the run, so a row of another queue cannot be claimed
+            // here: it would mix the two profiles, or evade the claim that justified the network.
+            let wanted = crate::backlog::network_profile(Some(row));
+            if wanted != ctx.network {
+                return Err(format!(
+                    "this run holds the '{}' network and may not claim '{arg}' (a '{}' row): \
+                     start a run with --row {row}",
+                    ctx.network.as_str(),
+                    wanted.as_str()
+                ));
+            }
         }
         let tree = arg.strip_prefix("tree:").map(Path::new);
         // A link made inside the task directory must not claim a tree of the host.

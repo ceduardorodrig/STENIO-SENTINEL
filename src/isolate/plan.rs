@@ -156,6 +156,27 @@ Before acting on any request about work (continue, status, stop, publish, undo a
 `stenio hub guide` and follow it. Publish only with `stenio run publish`. The public internet\n\
 works; localhost services, the LAN and the tailnet are closed on purpose.\n";
 
+/// The same instructions, plus the endpoints an infrastructure run may reach — written by the
+/// owner, never by the agent, and reachable only when the queue of the row has that profile.
+pub fn instructions(extra: &[String]) -> String {
+    let mut text = INSTRUCTIONS.to_string();
+    if extra.is_empty() {
+        return text;
+    }
+    text.push_str(
+        "\nThis run works infrastructure. It may reach only these endpoints the owner declared,\n\
+and nothing else internal:\n",
+    );
+    for line in extra {
+        text.push_str(&format!("- {line}\n"));
+    }
+    text.push_str(
+        "A read-only endpoint accepts plain HTTP GET, HEAD and OPTIONS; every other request is\n\
+refused and recorded.\n",
+    );
+    text
+}
+
 pub fn profile(name: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.name == name)
 }
@@ -383,8 +404,8 @@ pub struct Plan {
     pub caches: Vec<(PathBuf, PathBuf)>,
     /// The ids of the user, restored inside the network namespace of a public run.
     pub ids: (u32, u32),
-    /// Loopback ports of the host that are declared local endpoints.
-    pub relays: Vec<u16>,
+    /// Endpoints the host declared and the supervisor offers on the loopback of the sandbox.
+    pub relays: Vec<net::Relay>,
     pub masks: Vec<Mask>,
     /// The whole environment of the sandbox. It is given to the process, never written on a
     /// command line, where any user of the host could read a credential.
@@ -527,8 +548,9 @@ impl Plan {
             if self.net == Net::Proxy {
                 push(&mut a, &["--proxy"]);
             }
-            for port in &self.relays {
-                push(&mut a, &["--relay", &port.to_string()]);
+            for relay in &self.relays {
+                let port = relay.endpoint.port().to_string();
+                push(&mut a, &["--relay", &port]);
             }
             push(&mut a, &["--"]);
         }
