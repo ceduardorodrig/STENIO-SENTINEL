@@ -54,6 +54,7 @@ fn run(root: &Path, home: &Path, args: &[&str]) -> std::process::Output {
         .env("HOME", home)
         .env_remove("STENIO_RUN_IPC")
         .env_remove("STENIO_HUB_DB")
+        .env_remove("STENIO_HUB_CONFIG")
         .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_CACHE_HOME")
         .env_remove("XDG_CONFIG_HOME");
