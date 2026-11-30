@@ -22,6 +22,7 @@ use super::approve;
 use super::config::Config;
 use super::grant;
 use super::merge;
+use super::owner;
 use super::resource::{self, Resource};
 use super::signers::Trust;
 use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
@@ -444,6 +445,43 @@ pub fn dispatch(
                 &required(&args, "reason")?,
                 true,
             );
+        }
+        "merge_approve" => {
+            if client.role != Role::Owner {
+                return Err(HubError::refused(
+                    "owner_only",
+                    "only a client with the owner role may record an approval",
+                    "the owner approves from their workstation or on the server host",
+                ));
+            }
+            let secs = args
+                .get("for_secs")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| HubError::Usage("missing argument 'for_secs'".to_string()))?;
+            return owner::record_from_workstation(&mut store, &strings(&args, "pulls"), secs);
+        }
+        "dismiss" => {
+            if client.role != Role::Owner {
+                return Err(HubError::refused(
+                    "owner_only",
+                    "only a client with the owner role may dismiss a question",
+                    "the owner dismisses it from an owner client or on the server host",
+                ));
+            }
+            let id = args
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| HubError::Usage("missing argument 'id'".to_string()))?;
+            return owner::end_question(&mut store, id, None, &required(&args, "reason")?);
+        }
+        "retire" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            let id = args
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| HubError::Usage("missing argument 'id'".to_string()))?;
+            return owner::end_question(&mut store, id, Some(&worker), &required(&args, "reason")?);
         }
         "receipt_put" => {
             let worker = required(&args, "worker")?;

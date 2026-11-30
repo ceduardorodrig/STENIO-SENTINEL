@@ -439,7 +439,7 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
                         "guards_itself",
                         format!(
                             "{path} changes {why}: it needs the owner's recorded approval of head \
-                             {head} (the owner runs, in their own terminal on the ledger machine: stenio hub \
+                             {head} (the owner runs, at a terminal on their workstation: stenio hub \
                              approve-merge --pr {repo}#{pr}@{head})"
                         ),
                     ));

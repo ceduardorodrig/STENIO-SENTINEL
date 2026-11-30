@@ -406,3 +406,14 @@ consequence of a live ledger claim, not of the text of `--row`:
   `isolate-live-row-claim-page`, `isolate-broker-claim-queue-profile`),
   `tests/run_network.rs` and `src/isolate/proxy.rs` (a live relay) run under `cargo test`.
   `src/isolate/` carries no Guardian anchors.
+
+## Unreleased (GB-510): owner actions from the workstation
+
+`stenio hub approve-merge` runs at the owner's terminal on the workstation when a ledger server is
+declared: the local `gh` reads each pull request head and its files, the owner confirms, and only
+the pinned approvals are sent (`merge_approve`) to the ledger host. The host records them with
+`via = "workstation"` and needs no `gh`, forge login or forge token. `answer`, `reset-attempts`,
+`quota override`, `dismiss` and the grant commands use the same owner client token. Every owner
+command is refused inside an agent session or without an interactive terminal, on the remote path
+as well as the local one; the mutation proofs are in `src/hub/owner_test.rs` and
+`tests/hub_remote.rs`.

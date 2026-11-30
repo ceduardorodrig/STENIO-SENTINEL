@@ -215,6 +215,123 @@ fn a_batch_approval_needs_the_yes_and_expires() {
 }
 
 #[test]
+fn the_workstation_reads_heads_and_sends_only_the_pins() {
+    let (_store, _, dir) = fresh("remote-approve");
+    let pulls = ["o/r#7".to_string(), "o/r#8".to_string()];
+    let mut sent: Option<(String, Value)> = None;
+    let out = approve_remote(
+        |op, args| {
+            sent = Some((op.to_string(), args.clone()));
+            Ok(json!({"ok": true, "approved": args["pulls"]}))
+        },
+        &Pulls,
+        &pulls,
+        3600,
+        |shown| shown.contains("o/r#8") && shown.contains(HEAD) && shown.contains("policy.toml"),
+    )
+    .expect("remote approve");
+    assert_eq!(out["ok"], true);
+    let (op, args) = sent.expect("the pins were sent");
+    assert_eq!(op, "merge_approve");
+    assert_eq!(args["for_secs"], 3600);
+    let pins = args["pulls"].as_array().expect("pulls");
+    assert_eq!(pins.len(), 2);
+    assert!(
+        pins.iter()
+            .all(|p| p.as_str().is_some_and(|p| p.ends_with(HEAD)))
+    );
+    // Nothing was recorded on this machine: only the pins left it.
+    assert_eq!(
+        code(approve_remote(
+            |_, _| unreachable!("nothing is sent"),
+            &Pulls,
+            &pulls,
+            3600,
+            |_| false
+        )),
+        "not_approved"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_ledger_host_records_a_pinned_approval_without_a_forge() {
+    let (mut store, _, dir) = fresh("remote-record");
+    let pins = [format!("o/r#7@{HEAD}")];
+    let out = record_from_workstation(&mut store, &pins, 3600).expect("record");
+    assert_eq!(out["approved"].as_array().map(Vec::len), Some(1));
+    let live = store
+        .read(|c| approvals(c, "o/r", now_ms()))
+        .expect("approvals");
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["head"], HEAD);
+    // A pin without a head does not say what the owner read; a longer window is refused.
+    assert_eq!(
+        code(record_from_workstation(
+            &mut store,
+            &["o/r#7".to_string()],
+            3600
+        )),
+        "unreadable"
+    );
+    assert_eq!(
+        code(record_from_workstation(
+            &mut store,
+            &pins,
+            APPROVAL_MAX_SECS + 1
+        )),
+        "error"
+    );
+    let said = store.read(store::events).expect("events");
+    assert!(said.iter().any(|e| e.kind == APPROVAL
+        && e.payload.contains(r#""via":"workstation""#)
+        && e.payload.contains(HEAD)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn served_client(role: &str) -> crate::hub::server::Client {
+    toml::from_str(&format!(
+        "name = \"c\"\nsha256 = \"{}\"\nrole = \"{role}\"\n",
+        "0".repeat(64)
+    ))
+    .expect("client")
+}
+
+#[test]
+fn only_an_owner_client_may_record_a_workstation_approval() {
+    let (_, _, dir) = fresh("remote-role");
+    let db = dir.join("hub.db");
+    let args = || {
+        json!({"pulls": [format!("o/r#7@{HEAD}")], "for_secs": 3600})
+            .as_object()
+            .cloned()
+            .expect("object")
+    };
+    assert_eq!(
+        code(crate::hub::server::dispatch(
+            &db,
+            &served_client("worker"),
+            "merge_approve",
+            args()
+        )),
+        "owner_only"
+    );
+    let out = crate::hub::server::dispatch(&db, &served_client("owner"), "merge_approve", args())
+        .expect("the owner client records it");
+    assert_eq!(out["approved"].as_array().map(Vec::len), Some(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_agent_session_is_refused_even_at_an_interactive_terminal() {
+    assert_eq!(code(at_owner_terminal_with(false, true)), "ok");
+    // Remove either half of the check and one of these becomes ok.
+    assert_eq!(code(at_owner_terminal_with(true, true)), "owner_only");
+    assert_eq!(code(at_owner_terminal_with(true, false)), "owner_only");
+    assert_eq!(code(at_owner_terminal_with(false, false)), "owner_only");
+}
+
+#[test]
 fn a_join_that_named_another_session_is_bound_to_the_one_that_ran_it() {
     use crate::hub::{guard, hooks};
     let (mut store, worker, dir) = fresh("invented");
