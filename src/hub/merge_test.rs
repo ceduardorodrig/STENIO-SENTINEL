@@ -463,8 +463,7 @@ pub fn cases() -> Vec<(String, bool)> {
                     json!([{"path": ".github/workflows/ci.yml"},
                         {"path": ".github/workflows/docs.yml"}]),
                 );
-                f.texts
-                    .insert("docs.yml".to_string(), DOCS.to_string());
+                f.texts.insert("docs.yml".to_string(), DOCS.to_string());
                 file(f, ".github/workflows/docs.yml");
             },
             "merged",

@@ -927,12 +927,9 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
                 .any(|n| n.contains("memory.toml") && n.contains("recorded")),
     ));
     let settings_dir = scratch("settings");
-    let mut decision = decide(
-        &policy,
-        judged.found,
-        &settings_dir.join("state"),
-        || Ok(Vec::new()),
-    );
+    let mut decision = decide(&policy, judged.found, &settings_dir.join("state"), || {
+        Ok(Vec::new())
+    });
     decision.notes.extend(judged.notes);
     record(
         &settings_dir.join("audit"),
