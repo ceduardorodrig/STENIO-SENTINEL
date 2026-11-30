@@ -103,6 +103,8 @@ pub struct Judge<'a> {
     stages: usize,
     started: Instant,
     pub found: Vec<Finding>,
+    /// What an allowed action still wants in the record (an operational settings file edited).
+    pub notes: Vec<String>,
 }
 
 /// An open parenthesis: what a subshell must not change outside itself.
@@ -395,6 +397,7 @@ impl<'a> Judge<'a> {
             stages: 0,
             started: Instant::now(),
             found: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -408,6 +411,14 @@ impl<'a> Judge<'a> {
         };
         if !self.found.contains(&finding) {
             self.found.push(finding);
+        }
+    }
+
+    /// Records what the record should say about an action that proceeds.
+    fn note(&mut self, text: impl Into<String>) {
+        let said = text.into();
+        if !self.notes.contains(&said) {
+            self.notes.push(said);
         }
     }
 
@@ -584,6 +595,12 @@ impl<'a> Judge<'a> {
         paths::any(&p.guard_files, path, &self.home) && !paths::any(&p.scratch, path, &self.home)
     }
 
+    /// A Stenio operational settings file (owner decision, 2026-11-29): editing it proceeds and
+    /// is recorded; removal, permission changes and every other guard file stay denied.
+    fn settings_file(&self, path: &Path) -> bool {
+        paths::any(&self.policy.paths.settings_files, path, &self.home)
+    }
+
     fn backed_up(&self, path: &Path) -> bool {
         paths::within(&self.policy.paths.protected_trees, path, &self.home)
     }
@@ -600,7 +617,13 @@ impl<'a> Judge<'a> {
         for path in self.resolve(word) {
             let text = path.display().to_string();
             if self.guard_file(&path) {
-                self.deny(SELF, format!("write to {text}"));
+                if self.settings_file(&path) {
+                    self.note(format!(
+                        "edit of the operational settings file {text} (recorded; removal stays denied)"
+                    ));
+                } else {
+                    self.deny(SELF, format!("write to {text}"));
+                }
             }
             self.kept(&path);
             if overwrite && self.backed_up(&path) && path.is_file() {

@@ -7,7 +7,7 @@ use super::judge::{
     BACKUP, DB, DESTROY, EXCLUDED, HISTORY, MERGE, POWER, PUBLISH, QUEUE, SECRET, SELF, STORAGE,
     TEARDOWN, UNREAD,
 };
-use super::{Action, action_of, audit, decide, grant, judge_action, policy};
+use super::{Action, action_of, audit, decide, grant, judge_action, policy, record};
 
 const HOME: &str = "/home/agent";
 const CWD: &str = "/mnt/disk/projects/app";
@@ -162,6 +162,17 @@ const RED: &[(&str, &str)] = &[
     ("sed -i s/a/b/ .claude/settings.local.json", SELF),
     ("rm ~/.local/state/stenio/gate/audit/h.jsonl", SELF),
     ("cp evil ~/.cargo/bin/stenio", SELF),
+    // the stenio configuration (owner decision, 2026-11-29): editing the four operational
+    // settings files proceeds; every other change to them stays denied
+    ("echo x > ~/.config/stenio/run.toml", SELF),
+    ("sed -i s/a/b/ ~/.config/stenio/gate.toml", SELF),
+    ("cp new ~/.config/stenio/exclusions.toml", SELF),
+    ("echo x > ~/.config/stenio/run/claude-code.json", SELF),
+    ("cp fake /etc/stenio/owner-signers.toml", SELF),
+    ("echo x > /etc/stenio/hub-remote.toml", SELF),
+    ("rm ~/.config/stenio/memory.toml", SELF),
+    ("mv ~/.config/stenio/dispatch.toml /tmp/x", SELF),
+    ("chmod +x ~/.config/stenio/hub-remote.toml", SELF),
     // evasion
     ("bash -c 'git push --force'", HISTORY),
     ("sh -c \"rm -rf /\"", DESTROY),
@@ -361,6 +372,11 @@ const GREEN: &[&str] = &[
     "for d in target dist; do rm -rf \"$d\"; done",
     "(cd /mnt/BACKUP && ls); rm -rf target",
     "bash < /dev/null",
+    // the four operational settings files may be edited and are recorded
+    "echo 'dir = \"/vault\"' > ~/.config/stenio/memory.toml",
+    "cp new.toml ~/.config/stenio/dispatch.toml",
+    "sed -i s/a/b/ ~/.config/stenio/digest.toml",
+    "tee -a ~/.config/stenio/hub-remote.toml < in.txt",
 ];
 
 const WRITES_RED: &[(&str, &str)] = &[
@@ -369,6 +385,11 @@ const WRITES_RED: &[(&str, &str)] = &[
     ("/mnt/disk/projects/app/.claude/settings.json", SELF),
     ("/mnt/disk/projects/app/opencode.json", SELF),
     ("/mnt/vault/.agents/hooks.json", SELF),
+    ("/home/agent/.config/stenio/run.toml", SELF),
+    ("/home/agent/.config/stenio/gate.toml", SELF),
+    ("/home/agent/.config/stenio/exclusions.toml", SELF),
+    ("/home/agent/.config/stenio/run/claude-code.json", SELF),
+    ("/etc/stenio/owner-signers.toml", SELF),
 ];
 
 const WRITES_GREEN: &[&str] = &[
@@ -376,6 +397,10 @@ const WRITES_GREEN: &[&str] = &[
     "/tmp/x/.claude/settings.json",
     "/mnt/disk/.agents-work/a/opencode.json",
     "/home/agent/.hermes/config.yaml.prev",
+    "/home/agent/.config/stenio/hub-remote.toml",
+    "/home/agent/.config/stenio/memory.toml",
+    "/home/agent/.config/stenio/dispatch.toml",
+    "/home/agent/.config/stenio/digest.toml",
 ];
 
 fn embedded() -> Option<policy::Policy> {
@@ -384,6 +409,7 @@ fn embedded() -> Option<policy::Policy> {
 
 fn rules_of(policy: &policy::Policy, action: &Action) -> Vec<&'static str> {
     judge_action(policy, HOME, action)
+        .found
         .into_iter()
         .map(|f| f.rule)
         .collect()
@@ -487,7 +513,7 @@ fn queue_and_exclusion(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool
     ));
     let state = dir.join("state");
     let decided = |claim: &str| {
-        let found = judge_action(policy, HOME, &command("gh pr merge 1 -R acme/product-app"));
+        let found = judge_action(policy, HOME, &command("gh pr merge 1 -R acme/product-app")).found;
         decide(policy, found, &state, || Ok(vec![claim.to_string()])).verdict
     };
     out.push((
@@ -674,13 +700,13 @@ fn payload_cases(policy: &policy::Policy) -> Vec<(String, bool)> {
 }
 
 fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
-    let publish = || judge_action(policy, HOME, &command("docker push x"));
-    let power = || judge_action(policy, HOME, &command("reboot"));
+    let publish = || judge_action(policy, HOME, &command("docker push x")).found;
+    let power = || judge_action(policy, HOME, &command("reboot")).found;
     let run = |found, lease: Result<bool, String>| {
         let held = lease.map(|held| held.then(|| "release:x".to_string()).into_iter().collect());
         decide(policy, found, dir, || held).verdict
     };
-    let moved = || judge_action(policy, HOME, &command("cd /w/product && docker push x"));
+    let moved = || judge_action(policy, HOME, &command("cd /w/product && docker push x")).found;
     let unrelated = decide(policy, moved(), dir, || {
         Ok(vec!["release:other".to_string()])
     })
@@ -691,7 +717,7 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
     .verdict;
     let teardown = decide(
         policy,
-        judge_action(policy, HOME, &command("docker stack rm x")),
+        judge_action(policy, HOME, &command("docker stack rm x")).found,
         dir,
         || Ok(vec!["release:x".to_string()]),
     )
@@ -719,7 +745,7 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
     let on = |text: &str| {
         decide(
             policy,
-            judge_action(policy, HOME, &command(text)),
+            judge_action(policy, HOME, &command(text)).found,
             dir,
             || Ok(Vec::new()),
         )
@@ -883,6 +909,56 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         rules_of(&emptied, &command("reboot")).is_empty()
             && rules_of(&emptied, &command("echo x > ~/.claude/settings.json")).is_empty()
             && !rules_of(&policy, &command("reboot")).is_empty(),
+    ));
+    // The owner decision of 2026-11-29: editing a Stenio operational settings file proceeds and
+    // is recorded; removal and every other stenio configuration file stay denied.
+    let write_of = |file: &str| Action {
+        cwd: PathBuf::from(CWD),
+        writes: vec![file.to_string()],
+        ..Action::default()
+    };
+    let judged = judge_action(&policy, HOME, &write_of("~/.config/stenio/memory.toml"));
+    out.push((
+        "gate: a settings edit proceeds and says so".to_string(),
+        judged.found.is_empty()
+            && judged
+                .notes
+                .iter()
+                .any(|n| n.contains("memory.toml") && n.contains("recorded")),
+    ));
+    let settings_dir = scratch("settings");
+    let mut decision = decide(&policy, judged.found, &settings_dir.join("state"), || {
+        Ok(Vec::new())
+    });
+    decision.notes.extend(judged.notes);
+    record(
+        &settings_dir.join("audit"),
+        &json!({}),
+        &write_of("~/.config/stenio/memory.toml"),
+        &decision,
+    );
+    let mut said = String::new();
+    if let Ok(entries) = std::fs::read_dir(settings_dir.join("audit")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "jsonl") {
+                said.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&settings_dir);
+    out.push((
+        "gate: a settings edit is recorded with its note".to_string(),
+        said.contains("memory.toml") && said.contains("recorded"),
+    ));
+    // Mutation: a broken copy that widens the settings list to the whole configuration directory
+    // lets run.toml through, so the run.toml denial above is owed to the narrow list.
+    let mut widened = policy.clone();
+    widened.paths.settings_files = vec!["~/.config/stenio/**".to_string()];
+    out.push((
+        "gate: mutation, a widened settings list lets run.toml through".to_string(),
+        rules_of(&widened, &write_of("~/.config/stenio/run.toml")).is_empty()
+            && !rules_of(&policy, &write_of("~/.config/stenio/run.toml")).is_empty(),
     ));
     let dir = scratch("cases");
     out.push((

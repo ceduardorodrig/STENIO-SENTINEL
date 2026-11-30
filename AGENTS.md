@@ -316,6 +316,46 @@ Acceptance tests: `tests/hub_ledger.rs` (design A1 to A18).
   signed grants, worker sandbox or remote ledger; the HTTP server has no ledger tools; a quota
   sample older than five minutes counts as unknown until `hub quota refresh`.
 
+## Unreleased (GB-496): the gate blocks only what cannot be undone (owner decision, 2026-11-29)
+
+The owner approved, verbatim in Portuguese: "ta aprovada sua sugestao! continue." The approved
+proposal: the gate blocks only what cannot be undone; everything else proceeds and is recorded.
+Still denied, unchanged: deleting or purging data, backups, snapshots, volumes or cloud files;
+backup or sync jobs that delete; formatting or repartitioning storage; printing or writing secrets;
+force push and history rewrite; production deploy, publish, release or tag push without the
+existing claim or grant; reboot and power off; database drop or truncate; declared host exclusions.
+
+- `hub merge` (CHANGE 1): a pull request whose checks the engine verified green on the exact head
+  now merges whatever ordinary files it changes — tests, scripts, ordinary CI jobs, code ownership,
+  git hooks. A waiting owner question about that pull request (or its row) no longer refuses: the
+  merge proceeds and the question is recorded in the merge record (`stenio hub merges` shows it as
+  a warning). Still refused for self-merge: a change to the protections themselves — the gate
+  (`src/gate/`), the sandbox (`src/isolate/`, `scripts/agent-hooks/`, `scripts/agent-harness/`, the
+  ledger hooks and guard, the harness hook and consent files), the merge verifier
+  (`src/hub/merge.rs`), the grant verifier (`src/hub/grant.rs`, `src/hub/signers.rs`) or the
+  owner's recorded approvals (`src/hub/owner.rs`) — the engine's `.stenio*` check configuration, and
+  the workflow that provides the checks the verifier relies on (the base branch workflow that must
+  run for every pull request). Also unchanged: a repository without checks, a pending or skipped
+  result, a deploy branch and an unchecked head stay refused; `gh pr merge`, the merge API and
+  pushes to `main`/`master` stay denied (GATE-MERGE) and point to `hub merge`; the owner's
+  recorded approval of the exact head still accepts a protected change.
+- Gate settings files (CHANGE 2): editing the Stenio operational settings — the hub client address
+  file `~/.config/stenio/hub-remote.toml`, `memory.toml`, `dispatch.toml`, `digest.toml` — is
+  allowed and recorded (verdict `allow` plus a note naming the file, in the chained audit record).
+  Their removal, moving away and permission changes stay denied, as do gate policy files
+  (`gate.toml`, `exclusions.toml`), hooks, harness permission and consent files, signer files and
+  `run.toml`: changing those still needs the owner's grant or the existing owner override. A host
+  `gate.toml` cannot widen the settings list (it can only add protections).
+- Proof: every relaxed rule has a case that still refuses and a mutation proof — the merge
+  self-test shows a copy of the protections with any single entry removed lets its file through
+  (so each refusal is owed to its entry) and an empty checks list lets the checks workflow
+  through; the gate self-test shows a widened settings list lets `run.toml` through. The good
+  fixtures prove what now merges: a test, a CI script, an ordinary path-filtered workflow,
+  code ownership, a renamed git hook, and a questioned pull request whose warning is recorded.
+- Known limits, unchanged: green tests prove only what they test (read the change; the mandatory
+  checks workflow cannot be edited by the pull request itself, but the scripts it calls can);
+  the engine cannot see a tool outside GitHub that pulls a branch; the gate reads text only.
+
 ## Network profile per queue (`stenio run`, 2026-11-29; claim gate 2026-11-30)
 
 A sandboxed run gets its network from the queue of the row it works, so infrastructure work can

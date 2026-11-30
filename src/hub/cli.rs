@@ -290,11 +290,11 @@ enum Cmd {
         #[arg(
             long = "default",
             requires = "deadline",
-            help = "The safe assumption after the deadline; it never releases a merge"
+            help = "The safe assumption after the deadline; a defaulted question is nobody's decision"
         )]
         fallback: Option<String>,
     },
-    /// Retire your own question, or a stale one of a silent worker (audited; releases no merge)
+    /// Retire your own question, or a stale one of a silent worker (audited; decides nothing)
     Retire {
         #[command(flatten)]
         who: Who,
@@ -303,7 +303,7 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
-    /// Owner only, at a terminal: end a question and release what it holds
+    /// Owner only, at a terminal: end a question; what it asked stays the owner's to judge
     Dismiss {
         #[arg(long)]
         id: i64,

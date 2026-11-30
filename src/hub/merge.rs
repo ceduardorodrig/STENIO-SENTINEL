@@ -2,7 +2,14 @@
 //!
 //! Owner decision, 2026-11-28 (translated): "Yes, they may merge on their own if the tests pass.
 //! As long as everything is documented and we know exactly what was done and by whom, it is safe
-//! to be 100% automatic!"
+//! to be 100% automatic!" Refined 2026-11-29: the gate blocks only what cannot be undone;
+//! everything else proceeds and is recorded. So a pull request that changes tests, scripts or
+//! ordinary CI jobs merges when its checks are green on the exact head, and a waiting owner
+//! question is recorded as a warning instead of holding the merge. What stays refused for
+//! self-merge is a change to the protections themselves: the gate, the sandbox, the merge
+//! verifier, the grant verifier, the engine's check configuration, or the workflow that provides
+//! the checks (a repository without checks, a pending or skipped result, a deploy branch and an
+//! unchecked head stay refused too).
 //!
 //! The engine verifies the facts itself, refuses on anything it cannot read, pins the merge to the
 //! verified head, and records who merged what. Merging is not deploying. Raw merges stay denied by
@@ -191,58 +198,56 @@ fn plain(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
 }
 
-/// Why a changed file could weaken the checks that judge its own pull request.
-fn guards_itself(path: &str, workflows: &str) -> Option<&'static str> {
+/// The protections themselves (owner decision, 2026-11-29): a pull request may not change what
+/// decides whether its own merge is safe. A pattern ending in `/` is a directory, anything else
+/// is a file path suffix; the reason names the protection in the refusal.
+const PROTECTIONS: &[(&str, &str)] = &[
+    ("src/gate/", "the gate"),
+    ("src/isolate/", "the sandbox"),
+    ("scripts/agent-hooks/", "the sandbox"),
+    ("scripts/agent-harness/", "the sandbox"),
+    (".claude/", "the sandbox"),
+    (".agents/", "the sandbox"),
+    ("src/hub/hooks.rs", "the sandbox"),
+    ("src/hub/guard.rs", "the sandbox"),
+    ("src/hub/merge.rs", "the merge verifier"),
+    ("src/hub/grant.rs", "the grant verifier"),
+    ("src/hub/signers.rs", "the grant verifier"),
+    ("src/hub/owner.rs", "the owner's recorded approvals"),
+];
+
+/// Why a changed file weakens the verification of its own pull request: it changes a protection
+/// itself, the engine's check configuration, or `checks` — the base branch workflows that must
+/// run for every pull request, whose runs are the checks this merge relies on. Everything else
+/// (tests, scripts, ordinary CI jobs) is ordinary work the owner allowed on 2026-11-29: the gate
+/// blocks only what cannot be undone, and a merge is undone with `git revert`.
+fn guards_itself(path: &str, checks: &[String]) -> Option<&'static str> {
+    guards_with(path, checks, PROTECTIONS)
+}
+
+/// The same match over a given protections list, so the self-test can prove on a broken copy
+/// that every refusal is owed to one entry of the list.
+fn guards_with(
+    path: &str,
+    checks: &[String],
+    protections: &[(&'static str, &'static str)],
+) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or_default();
-    let under = |dir: &str| lower.starts_with(dir) || lower.contains(&format!("/{dir}"));
-    if [
-        ".github/",
-        ".githooks/",
-        ".husky/",
-        ".gitea/",
-        ".forgejo/",
-        ".circleci/",
-    ]
-    .iter()
-    .any(|d| under(d))
-        || [
-            ".gitlab-ci.yml",
-            "codeowners",
-            ".pre-commit-config.yaml",
-            "lefthook.yml",
-        ]
-        .contains(&name)
-    {
-        return Some("CI, hooks or code ownership");
-    }
-    if [
-        "src/gate/",
-        "scripts/agent-hooks/",
-        "scripts/agent-harness/",
-        ".claude/",
-        ".agents/",
-    ]
-    .iter()
-    .any(|d| under(d))
-        || [
-            "src/hub/merge.rs",
-            "src/hub/hooks.rs",
-            "src/hub/guard.rs",
-            "src/hub/owner.rs",
-            "src/hub/grant.rs",
-            "src/hub/signers.rs",
-        ]
-        .iter()
-        .any(|f| lower.ends_with(f))
-    {
-        return Some("the gate, the hooks or this merge path");
+    for (pattern, why) in protections {
+        let caught = match pattern.strip_suffix('/') {
+            Some(dir) => lower.starts_with(dir) || lower.contains(&format!("/{dir}")),
+            None => lower.ends_with(pattern),
+        };
+        if caught {
+            return Some(why);
+        }
     }
     if name.starts_with(".stenio") || (name.starts_with("stenio") && name.ends_with(".toml")) {
         return Some("the configuration of the checks");
     }
-    if (path.contains('/') || name.ends_with(".sh")) && workflows.contains(path) {
-        return Some("a file the workflows of the base branch run");
+    if checks.iter().any(|w| w.eq_ignore_ascii_case(&lower)) {
+        return Some("the workflow that provides the checks");
     }
     None
 }
@@ -402,7 +407,14 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
             }
         }
     }
-    let all_text: String = workflows.iter().map(|(_, t)| t.as_str()).collect();
+    // The workflows of the base branch that must run for every pull request provide the checks
+    // this merge relies on; a pull request that changes one can make its own green checks mean
+    // nothing, so it stays refused for self-merge. Ordinary CI jobs are not in this list.
+    let checks: Vec<String> = workflows
+        .iter()
+        .filter(|(_, text)| must_run(text, &base))
+        .map(|(path, _)| path.clone())
+        .collect();
 
     let mut files = Vec::new();
     let mut seen = 0u64;
@@ -420,7 +432,7 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
                 let Some(path) = item[key].as_str() else {
                     continue;
                 };
-                if let Some(why) = guards_itself(path, &all_text)
+                if let Some(why) = guards_itself(path, &checks)
                     && approved != Some(head.as_str())
                 {
                     return Err(refuse(
@@ -705,14 +717,27 @@ pub fn history(store: &mut Store, repo: Option<&str>) -> HubResult<Value> {
             let who = &body["who"];
             let text = |v: &Value| v.as_str().unwrap_or("unknown").to_string();
             let when = super::iso(event.at);
+            let warnings = body["warnings"]
+                .as_array()
+                .map_or(String::new(), |l| {
+                    l.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
             let said = if event.kind == "merge" {
                 format!(
-                    "{when}: {} ({}, model {}, session {}, host {}) merged {}#{} \"{}\" into {}: head {}, merge {}, {} file(s), checks: {}. Undo: {}",
+                    "{when}: {} ({}, model {}, session {}, host {}) merged {}#{} \"{}\" into {}: head {}, merge {}, {} file(s), checks: {}.{}. Undo: {}",
                     text(&who["worker"]), text(&who["harness"]), text(&who["model"]),
                     text(&who["session"]), text(&who["host"]), name, body["pr"],
                     text(&body["title"]), text(&body["base"]), text(&body["head"]),
                     text(&body["merge_sha"]), body["files"],
                     body["checks"].as_array().map_or(String::new(), |l| l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+                    if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Warnings: {warnings}.")
+                    },
                     text(&body["revert"])
                 )
             } else {
@@ -772,8 +797,12 @@ impl Ledger {
     }
 }
 
-/// The waiting owner question about this work: it names the pull request number, or its row.
-fn owner_waits(held: &Value, pr: u64, row: Option<&str>) -> HubResult<()> {
+/// The waiting owner questions about this work: they name the pull request number, or its row
+/// (owner decision, 2026-11-29). A question no longer holds the merge: the merge proceeds and
+/// each one is recorded in the merge record as a warning, so `stenio hub merges` shows the owner
+/// what was still open when the pull request merged. Only the owner settles the question itself.
+fn owner_warnings(held: &Value, pr: u64, row: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
     for question in held["waiting"].as_array().into_iter().flatten() {
         let text = question["text"]
             .as_str()
@@ -792,18 +821,19 @@ fn owner_waits(held: &Value, pr: u64, row: Option<&str>) -> HubResult<()> {
                 .is_some_and(|q| q.eq_ignore_ascii_case(r))
         });
         if named || same_row {
-            return Err(refuse(
-                "owner_question",
-                format!(
-                    "question {0} about this work is open for the owner; only the owner settles it \
-                     (stenio hub answer --id {0} --text <answer>, stenio hub dismiss --id {0} \
-                     --reason <why>, or an approval of this pull request)",
-                    question["id"]
-                ),
+            let said: String = question["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect();
+            out.push(format!(
+                "question {0} about this work was still open for the owner when it merged: {said}",
+                question["id"]
             ));
         }
     }
-    Ok(())
+    out
 }
 
 /// Verify, merge the verified head, record.
@@ -828,17 +858,11 @@ pub fn run(
         .find(|a| a["pr"].as_u64() == Some(pr))
         .cloned();
     let approved = approval.as_ref().and_then(|a| a["head"].as_str());
-    if approved.is_none() {
-        owner_waits(&held, pr, row)?;
-    }
     let seen = verify(forge, repo, pr, approved)?;
     // An approval of an older head settles nothing.
     let approval = approval
         .as_ref()
         .filter(|a| a["head"].as_str() == Some(seen.pull.head.as_str()));
-    if approval.is_none() {
-        owner_waits(&held, pr, row)?;
-    }
     if !seen.ships.is_empty() && held["release_held"] != true {
         return Err(refuse(
             "publishes",
@@ -866,11 +890,14 @@ pub fn run(
     {
         return Err(refuse("approval_expired", "the owner's approval ran out"));
     }
+    // A waiting owner question no longer holds the merge (owner decision, 2026-11-29): the
+    // freshest questions are recorded with the merge, so the owner reads what was still open.
+    let warnings = owner_warnings(&held, pr, row);
     let mut body = json!({"repo": repo, "pr": pr, "row": row, "title": seen.pull.title,
         "url": seen.pull.url, "base": seen.pull.base, "head": seen.pull.head,
         "files": seen.pull.files, "paths": seen.files.iter().take(50).collect::<Vec<_>>(),
         "checks": seen.checks, "published_under_claim": seen.ships, "fence": held["fence"],
-        "owner_approval": approval});
+        "owner_approval": approval, "warnings": warnings});
     ledger.record(worker, repo, "merge_attempt", &body)?;
     let answer = forge
         .merge(&format!("repos/{repo}/pulls/{pr}/merge"), &seen.pull.head)

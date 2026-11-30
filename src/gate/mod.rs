@@ -185,7 +185,15 @@ fn exclude(policy: &mut policy::Policy, host: &mut policy::Host) {
     policy.exclusions = loaded.list;
 }
 
-fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Finding> {
+/// What the judge says about one action: the denials that stand, and what the record should
+/// note about what proceeds anyway (an operational settings file edited).
+#[derive(Debug, Default)]
+pub(crate) struct Judged {
+    pub found: Vec<Finding>,
+    pub notes: Vec<String>,
+}
+
+fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Judged {
     let mut judge = Judge::new(policy, home, &action.cwd);
     if let Some(command) = &action.command {
         judge.command(command);
@@ -212,7 +220,10 @@ fn judge_action(policy: &policy::Policy, home: &str, action: &Action) -> Vec<Fin
             cwd: action.cwd.clone(),
         });
     }
-    judge.found
+    Judged {
+        found: judge.found,
+        notes: judge.notes,
+    }
 }
 
 #[derive(Debug)]
@@ -621,7 +632,8 @@ fn hook() -> i32 {
     policy.trust = Trust::system();
     let home = std::env::var("HOME").unwrap_or_default();
     let action = action_of(&payload);
-    let mut found = judge_action(&policy, &home, &action);
+    let judged = judge_action(&policy, &home, &action);
+    let mut found = judged.found;
     if payload.is_null() {
         found.push(Finding {
             repo: None,
@@ -646,6 +658,7 @@ fn hook() -> i32 {
     let mut decision = decide(&policy, found, &state_dir(), || {
         hooks::publish_leases(&payload)
     });
+    decision.notes.extend(judged.notes);
     decision.notes.extend(host.problems.iter().cloned());
     let changes = action.command.is_some()
         || action.code.is_some()
@@ -763,8 +776,11 @@ fn check(action: &Action) -> Result<i32, String> {
     let mut policy = policy::Policy::embedded()?.with_host(&host);
     exclude(&mut policy, &mut host);
     let home = std::env::var("HOME").unwrap_or_default();
-    let found = judge_action(&policy, &home, action);
-    if found.is_empty() {
+    let judged = judge_action(&policy, &home, action);
+    if judged.found.is_empty() {
+        for note in &judged.notes {
+            println!("note: {note}");
+        }
         // A broken host file is a failed check, never a clean answer.
         if !host.problems.is_empty() {
             for problem in &host.problems {
@@ -775,7 +791,7 @@ fn check(action: &Action) -> Result<i32, String> {
         println!("allow");
         return Ok(0);
     }
-    for f in &found {
+    for f in &judged.found {
         println!("deny {} ({}): {}", f.rule, policy.why(f.rule), f.detail);
     }
     Ok(2)
