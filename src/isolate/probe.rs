@@ -429,10 +429,8 @@ pub fn run() -> Result<i32, String> {
     // directly, in front of the relay that filters the method.
     if std::fs::write(
         &declaration,
-        format!(
-            "# written by `stenio run probe` in a temporary home\n\
-             [[internal_endpoint]]\nhost = \"1.1.1.1\"\nport = 9\nread_only = true\n"
-        ),
+        "# written by `stenio run probe` in a temporary home\n\
+         [[internal_endpoint]]\nhost = \"1.1.1.1\"\nport = 9\nread_only = true\n",
     )
     .is_ok()
     {
