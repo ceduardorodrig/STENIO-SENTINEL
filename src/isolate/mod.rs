@@ -42,11 +42,24 @@ enum NetArg {
     Host,
 }
 
+impl NetArg {
+    /// The exact flag clap reads, so the probe cannot name a network that does not exist (the
+    /// `--net infrastructure` regression of GB-515).
+    fn flag(self) -> &'static str {
+        match self {
+            NetArg::Public => "public",
+            NetArg::Proxy => "proxy",
+            NetArg::None => "none",
+            NetArg::Host => "host",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "stenio run",
     about = "stenio run: start a harness in an unprivileged sandbox with a private task directory",
-    after_help = "Also: `stenio run probe` (proves the limits on this host) and, inside a sandbox,\n`stenio run publish --branch agent/<name> --title <t> --body <b>`."
+    after_help = "Also: `stenio run probe` (proves the limits on this host; `--check` validates every\nattempt without starting a sandbox, for a CI runner) and, inside a sandbox,\n`stenio run publish --branch agent/<name> --title <t> --body <b>`."
 )]
 struct RunArgs {
     #[arg(
@@ -968,7 +981,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Some("netns") => net::enter(argv.get(1..).unwrap_or_default()),
         Some("receipt-tree") => receipt::tree_inner(argv.get(1..).unwrap_or_default()),
         Some("receipt-inner") => receipt::inner(argv.get(1..).unwrap_or_default()),
-        Some("probe") => probe::run(),
+        Some("probe") => probe::run(argv.get(1..).unwrap_or_default()),
         Some("publish") => {
             let all =
                 std::iter::once("stenio run publish").chain(argv[1..].iter().map(String::as_str));

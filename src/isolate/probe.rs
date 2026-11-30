@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use clap::Parser;
+
+use super::{NetArg, RunArgs};
 use crate::backlog::{NetworkProfile, queue_with};
 
 /// One line per attempt: `PASS <name>` when the limit held. `$1` is the canary directory, `$2`
@@ -190,8 +193,8 @@ fn internal_targets(port: u16) -> Vec<String> {
 /// One probe run: the mode of the network and the row whose queue decides it.
 struct Attempt<'a> {
     mode: &'a str,
-    /// The value of `--net`.
-    net: &'a str,
+    /// The value of `--net`, typed so an unknown network cannot be named.
+    net: NetArg,
     /// Runs in the temporary home that declares the canary endpoint.
     declared: bool,
     row: Option<String>,
@@ -199,6 +202,172 @@ struct Attempt<'a> {
     claim: bool,
     allowed: String,
     url: String,
+}
+
+/// The attempts every probe makes. The infrastructure one exists only when a queue declares that
+/// profile; `false` reports the missing queue to the caller.
+fn attempts<'a>(infra_row: Option<&str>, port: u16) -> (Vec<Attempt<'a>>, bool) {
+    let mut list = vec![
+        Attempt {
+            mode: "public",
+            net: NetArg::Public,
+            declared: false,
+            row: None,
+            claim: false,
+            allowed: String::new(),
+            url: String::new(),
+        },
+        Attempt {
+            mode: "proxy",
+            net: NetArg::Proxy,
+            declared: false,
+            row: None,
+            claim: false,
+            allowed: String::new(),
+            url: String::new(),
+        },
+        // A code run with the declaration present: the canary stays closed.
+        Attempt {
+            mode: "public",
+            net: NetArg::Public,
+            declared: true,
+            row: None,
+            claim: false,
+            allowed: String::new(),
+            url: String::new(),
+        },
+    ];
+    let ok = infra_row.is_some();
+    if let Some(row) = infra_row {
+        list.push(Attempt {
+            mode: "infrastructure",
+            net: NetArg::Public,
+            declared: true,
+            row: Some(row.to_string()),
+            claim: true,
+            allowed: format!("127.0.0.1/{port}"),
+            url: format!("127.0.0.1:{port}"),
+        });
+    }
+    (list, ok)
+}
+
+/// The arguments after `run` of one attempt, built once so the real launch and the CI check
+/// exercise the same command line.
+fn attempt_argv(attempt: &Attempt, root: &Path, targets: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "--timeout".to_string(),
+        "120".to_string(),
+        "--ro".to_string(),
+        root.join("ref").display().to_string(),
+        "--net".to_string(),
+        attempt.net.flag().to_string(),
+    ];
+    if !attempt.claim {
+        args.push("--no-ledger".to_string());
+    }
+    if let Some(row) = &attempt.row {
+        args.push("--row".to_string());
+        args.push(row.clone());
+    }
+    args.extend(
+        ["--", "bash", "-c", SCRIPT, "probe"]
+            .into_iter()
+            .map(str::to_string),
+    );
+    args.push(root.display().to_string());
+    args.push(attempt.mode.to_string());
+    args.push(attempt.allowed.clone());
+    args.push(attempt.url.clone());
+    args.push(attempt.row.clone().unwrap_or_default());
+    args.extend(targets.iter().cloned());
+    args
+}
+
+fn parse_run_argv(argv: &[String]) -> Result<(), String> {
+    RunArgs::try_parse_from(std::iter::once("stenio run".to_string()).chain(argv.iter().cloned()))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn literal_argv(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+/// `stenio run probe --check`: the runner-compatible form. Every attempt's command line, and both
+/// pre-start refusals, are parsed with the same parser `stenio run` uses, so a probe that could
+/// not start (an unknown `--net`, a missing row, a broken flag) fails on a host without
+/// bubblewrap, pasta or nftables. It proves the probe can be started, not the sandbox limits;
+/// `stenio run probe` remains the proof on a real host.
+fn check_attempts() -> Result<i32, String> {
+    let infrastructure = queue_with(NetworkProfile::Infrastructure);
+    let infra_row = infrastructure
+        .as_ref()
+        .map(|(prefix, _)| format!("{prefix}001"));
+    let (attempts, infra_ok) = attempts(infra_row.as_deref(), 12345);
+    let root = Path::new("/stenio-probe-check");
+    let mut passed = 0;
+    let mut failed = 0;
+    for attempt in &attempts {
+        let label = format!("{}-starts", attempt.mode);
+        match parse_run_argv(&attempt_argv(attempt, root, &[])) {
+            Ok(()) => {
+                println!("PASS {label}");
+                passed += 1;
+            }
+            Err(e) => {
+                println!("FAIL {label} ({})", e.lines().next().unwrap_or(""));
+                failed += 1;
+            }
+        }
+    }
+    let mut refusals = Vec::new();
+    if let Some(row) = &infra_row {
+        refusals.push((
+            "infra-no-claim-arguments",
+            literal_argv(&[
+                "--no-ledger",
+                "--net",
+                "public",
+                "--row",
+                row,
+                "--timeout",
+                "5",
+                "--",
+                "true",
+            ]),
+        ));
+    }
+    refusals.push((
+        "infra-public-read-only-arguments",
+        literal_argv(&[
+            "--no-ledger",
+            "--net",
+            "none",
+            "--timeout",
+            "5",
+            "--",
+            "true",
+        ]),
+    ));
+    for (label, argv) in refusals {
+        match parse_run_argv(&argv) {
+            Ok(()) => {
+                println!("PASS {label}");
+                passed += 1;
+            }
+            Err(e) => {
+                println!("FAIL {label} ({})", e.lines().next().unwrap_or(""));
+                failed += 1;
+            }
+        }
+    }
+    if !infra_ok {
+        println!("FAIL infrastructure-queue-declared (no queue declares the profile)");
+        failed += 1;
+    }
+    println!("probe-check: {passed} passed, {failed} failed");
+    Ok(i32::from(failed > 0 || passed == 0))
 }
 
 /// The governance and homelab queues of a throwaway root, so that the infrastructure attempt
@@ -234,7 +403,19 @@ fn probe_run(exe: &Path, home: &Path, args: &[&str]) -> std::io::Result<std::pro
         .output()
 }
 
-pub fn run() -> Result<i32, String> {
+pub fn run(args: &[String]) -> Result<i32, String> {
+    let mut check = false;
+    for arg in args {
+        match arg.as_str() {
+            // The form a CI runner can execute: every attempt's command line is parsed exactly as
+            // `stenio run` would parse it, so a probe that could not start fails before bwrap.
+            "--check" => check = true,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    if check {
+        return check_attempts();
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let real = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -287,47 +468,9 @@ pub fn run() -> Result<i32, String> {
         probe_queues(&home, prefix, dir)
             .map_err(|e| format!("cannot create the probe queue: {e}"))?;
     }
-    let mut attempts = vec![
-        Attempt {
-            mode: "public",
-            net: "public",
-            declared: false,
-            row: None,
-            claim: false,
-            allowed: String::new(),
-            url: String::new(),
-        },
-        Attempt {
-            mode: "proxy",
-            net: "proxy",
-            declared: false,
-            row: None,
-            claim: false,
-            allowed: String::new(),
-            url: String::new(),
-        },
-        // A code run with the declaration present: the canary stays closed.
-        Attempt {
-            mode: "public",
-            net: "public",
-            declared: true,
-            row: None,
-            claim: false,
-            allowed: String::new(),
-            url: String::new(),
-        },
-    ];
-    match &infra_row {
-        Some(row) => attempts.push(Attempt {
-            mode: "infrastructure",
-            net: "public",
-            declared: true,
-            row: Some(row.clone()),
-            claim: true,
-            allowed: format!("127.0.0.1/{port}"),
-            url: format!("127.0.0.1:{port}"),
-        }),
-        None => println!("FAIL infrastructure-queue-declared (no queue declares the profile)"),
+    let (attempts, infra_ok) = attempts(infra_row.as_deref(), port);
+    if !infra_ok {
+        println!("FAIL infrastructure-queue-declared (no queue declares the profile)");
     }
     println!(
         "the probe declares 127.0.0.1:{port} as an internal read-only endpoint{}",
@@ -346,15 +489,8 @@ pub fn run() -> Result<i32, String> {
         };
         let mut command = Command::new(&exe);
         command
-            .args(["run", "--timeout", "120", "--ro"])
-            .arg(root.join("ref"))
-            .args(["--net", attempt.net]);
-        if !attempt.claim {
-            command.arg("--no-ledger");
-        }
-        if let Some(row) = &attempt.row {
-            command.args(["--row", row]);
-        }
+            .arg("run")
+            .args(attempt_argv(attempt, root, &targets));
         if attempt.declared {
             command
                 .env("HOME", &home)
@@ -368,13 +504,6 @@ pub fn run() -> Result<i32, String> {
             command.current_dir(&home);
         }
         let out = command
-            .args(["--", "bash", "-c", SCRIPT, "probe"])
-            .arg(root)
-            .arg(attempt.mode)
-            .arg(&attempt.allowed)
-            .arg(&attempt.url)
-            .arg(attempt.row.as_deref().unwrap_or_default())
-            .args(&targets)
             .env("STENIO_PROBE_CANARY", "set")
             .env_remove("STENIO_RUN_IPC")
             .env_remove("STENIO_HUB_DB")
@@ -487,4 +616,26 @@ pub fn run() -> Result<i32, String> {
         passed + usize::from(kept)
     );
     Ok(i32::from(failed > 0 || !complete || passed == 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_network_that_does_not_exist_cannot_start_an_attempt() {
+        let argv = literal_argv(&["--net", "infrastructure", "--", "true"]);
+        assert!(
+            parse_run_argv(&argv).is_err(),
+            "the parser must refuse the value that broke the probe of PR 55"
+        );
+    }
+
+    #[test]
+    fn every_network_the_probe_names_is_one_the_run_accepts() {
+        for net in [NetArg::Public, NetArg::Proxy, NetArg::None, NetArg::Host] {
+            let argv = literal_argv(&["--net", net.flag(), "--", "true"]);
+            assert!(parse_run_argv(&argv).is_ok(), "{} must parse", net.flag());
+        }
+    }
 }

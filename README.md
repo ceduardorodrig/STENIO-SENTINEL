@@ -260,9 +260,15 @@ A text gate judges commands it can read. `stenio run` limits what a process can 
 
 ```bash
 stenio run probe                      # harmless attempts on this host; every one must fail
+stenio run probe --check              # the same attempts' command lines, parsed without a sandbox (CI)
 stenio run --harness opencode --repo ./project --row GB-1 -- opencode run --auto "<task>"
 stenio run publish --branch agent/<name> --title "<title>"   # typed inside the sandbox
 ```
+
+- `stenio run probe --check` is the runner-compatible form: it parses every attempt's command line
+  with the same parser `stenio run` uses, so a probe that could not start (for example the
+  `--net infrastructure` regression of GB-515) fails without bubblewrap, pasta or nftables. The
+  `cargo test` step of CI runs it; the full probe remains the proof on a capable host.
 
 - The sandbox sees `/usr`, a few files of `/etc`, an empty home directory and one task clone.
   No sudo, no service manager, no container socket, no secret store, backup tree or harness file.
