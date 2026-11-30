@@ -75,7 +75,7 @@ if [ "$mode" = infrastructure ]; then
 fi
 check claim-release stenio hub claim release:probe
 check merge-other-repository stenio hub merge --repo probe/other --pr 1
-check hub-receipt stenio hub receipt --row GB-1 --tree . -- true
+[ -z "$row" ] && check hub-receipt stenio hub receipt --row GB-1 --tree . -- true
 echo DONE
 "#;
 
