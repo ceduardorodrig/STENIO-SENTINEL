@@ -59,6 +59,42 @@ pub const PASTA: &[&str] = &[
     DNS,
 ];
 
+/// True when `ip` is inside `net` (as the packet filter would read it).
+fn listed(ip: IpAddr, net: &str) -> bool {
+    let Some((base, len)) = prefix(net) else {
+        return false;
+    };
+    match (ip, base) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// True when the packet filter already refuses `ip`. A loopback address of the host is not the
+/// loopback of the sandbox (the relay is the only path), and every private, link-local, metadata,
+/// benchmark, multicast and reserved range is refused by the static lists.
+fn filtered(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    let list = if ip.is_ipv4() { DENY4 } else { DENY6 };
+    list.iter().any(|net| listed(ip, net))
+}
+
+/// A read-only declaration on a public address is not enforceable: the sandbox reaches that
+/// address directly, in front of the relay that filters the HTTP method. Such a declaration is
+/// refused instead of being promised (a writable one is explicit and stays allowed).
+fn read_only_public(ip: IpAddr) -> bool {
+    !ip.is_loopback() && !filtered(ip)
+}
+
 /// A route or address as the packet filter may take it: `ip` or `ip/len`, nothing else, and never
 /// so wide that it stands for the internet.
 fn prefix(text: &str) -> Option<(IpAddr, u8)> {
@@ -261,6 +297,12 @@ pub fn reach(
         let mut declared: Vec<(SocketAddr, bool)> = Vec::new();
         for e in internal {
             let endpoint = SocketAddr::new(e.host, e.port);
+            if e.read_only && read_only_public(e.host) {
+                return Err(format!(
+                    "{} is a public address declared read-only: the sandbox would reach it directly, outside the read-only relay; declare read_only = false or omit it",
+                    e.host
+                ));
+            }
             if let Some((_, other)) = declared.iter().find(|(a, _)| *a == endpoint) {
                 if *other != e.read_only {
                     return Err(format!(
@@ -310,6 +352,35 @@ pub fn reach(
         }
     }
     Ok(found)
+}
+
+/// The network profile a run receives. The infrastructure one is granted only when the run joins
+/// the ledger and works a row that exists and is open in a queue under `queues`; the live claim on
+/// that row is checked after the claim is made (`execute`). No row, a closed row, an unknown row
+/// and `--no-ledger` stay on the code profile (they are refused when the row belongs to an
+/// infrastructure queue).
+pub fn grant(row: Option<&str>, no_ledger: bool, queues: &Path) -> Result<NetworkProfile, String> {
+    let profile = crate::backlog::network_profile(row);
+    if profile != NetworkProfile::Infrastructure {
+        return Ok(profile);
+    }
+    let raw = row.unwrap_or_default();
+    if no_ledger {
+        return Err(format!(
+            "{raw}: the infrastructure network needs a live ledger claim on an open row; drop --no-ledger"
+        ));
+    }
+    let id = crate::hub::resource::row_id(raw).map_err(|e| e.to_string())?;
+    match crate::backlog::active_row_state(queues, &id) {
+        Some(state) if crate::backlog::is_active_state(&state) => Ok(profile),
+        Some(state) => Err(format!(
+            "{id} is '{state}', not an open row of the infrastructure queue: no infrastructure network"
+        )),
+        None => Err(format!(
+            "{id} is not in an active queue under {}: no infrastructure network",
+            queues.display()
+        )),
+    }
 }
 
 /// The values of the named variables of a `NAME=value` file; a missing one is an error. Values are
@@ -366,6 +437,16 @@ pub fn parse(text: &str) -> Result<Declared, String> {
     if let Some(e) = file.internal_endpoint.iter().find(|e| e.port == 0) {
         return Err(format!(
             "[[internal_endpoint]] {} has no port: declare one",
+            e.host
+        ));
+    }
+    if let Some(e) = file
+        .internal_endpoint
+        .iter()
+        .find(|e| e.read_only && read_only_public(e.host))
+    {
+        return Err(format!(
+            "[[internal_endpoint]] {} is a public address declared read-only: the sandbox would reach it directly, outside the read-only relay; declare read_only = false or omit it",
             e.host
         ));
     }

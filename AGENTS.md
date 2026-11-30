@@ -316,15 +316,23 @@ Acceptance tests: `tests/hub_ledger.rs` (design A1 to A18).
   signed grants, worker sandbox or remote ledger; the HTTP server has no ledger tools; a quota
   sample older than five minutes counts as unknown until `hub quota refresh`.
 
-## Network profile per queue (`stenio run`, 2026-11-29)
+## Network profile per queue (`stenio run`, 2026-11-29; claim gate 2026-11-30)
 
 A sandboxed run gets its network from the queue of the row it works, so infrastructure work can
-reach an internal endpoint without opening the internal network to code work.
+reach an internal endpoint without opening the internal network to code work. The profile is a
+consequence of a live ledger claim, not of the text of `--row`:
 
 - The registry (`backlog-queues.toml`) carries `network` per queue: `"code"` (default) or
   `"infrastructure"`. Only the homelab queue (`HB-`) is infrastructure. `src/backlog.rs`
   answers `network_profile(row)`; the profile follows the row id, and no row (or an id of no
   queue) is `code`.
+- The infrastructure profile needs a row that exists and is **open** in an active queue under the
+  run's queue root, and a **live ledger claim** on it. `net::grant()` refuses `--no-ledger`, a
+  missing row and a row in the archive before anything starts; after `join`, `live_row_claim()`
+  reads `hub status` and refuses a claim that is not live for this worker and fence. The probe is
+  not a bypass: it builds a throwaway queue and ledger, claims a real open row there, and proves
+  the normal path. A claim of a row of another queue is refused by the supervisor
+  (`broker::vet_claim`), so an infrastructure run cannot carry its reach into code work.
 - `~/.config/stenio/run.toml` carries two different declarations and they must not be mixed:
   `local_endpoints` are the model endpoints the harness needs and every profile reaches (the
   shipped policy); `[[internal_endpoint]]` is `host` (an IP, never a name), `port` and
@@ -337,15 +345,24 @@ reach an internal endpoint without opening the internal network to code work.
   protocol upgrade — and every request is an audit event (`read_only_endpoint`). A writable
   declared endpoint needs `read_only = false`; an address outside the host loopback also needs
   `--net public`.
+- A read-only declaration on a public address is **refused** (`net::read_only_public`), because
+  the packet filter accepts public destinations and the sandbox would reach it directly, in front
+  of the relay. Loopback and the ranges the filter already refuses are safe; a public endpoint
+  the owner really wants is declared writable and named explicitly.
 - Fail closed: a host name, a port of 0, a privileged relay port (below 1024), two relayed
-  endpoints on one port, or one address declared both read-only and writable refuses the run.
-  Declarations are never applied on the `code` profile or with `--net none`; a `run.toml` that
-  does not parse (a host name, a port of 0) refuses every run.
-- The profile follows the `--row` argument as given: the run does not check that the row exists,
-  and `--no-ledger` claims nothing.
-- Proof: `stenio run probe` declares its own canary endpoint in a temporary home and works a row
-  of the infrastructure queue, so it shows a read passing, a write refused (405) and every
-  other internal target closed, plus a code run that cannot reach the canary. Offline cases in
-  `src/isolate/selftest.rs` (`isolate-net-*`, `isolate-queue-network-profile`) and
-  `src/isolate/proxy.rs` (a live relay) run under `cargo test`. `src/isolate/` carries no
-  Guardian anchors.
+  endpoints on one port, one address declared both read-only and writable, a public read-only
+  declaration, or an infrastructure row without the ledger or without an open row refuses the
+  run. Declarations are never applied on the `code` profile or with `--net none`; a `run.toml`
+  that does not parse refuses every run.
+- The profile is fixed for the life of a run. A run that releases its row keeps the network until
+  it ends; a claim of another queue is refused, so the reach cannot be mixed into unrelated
+  work.
+- Proof: `stenio run probe` builds a temporary queue and ledger, declares its own canary endpoint
+  in a temporary home, and works an open row of the infrastructure queue: the read passes, the
+  write is refused (405), every other internal target stays closed, a code run cannot reach the
+  canary, a run without the ledger is refused, a read-only public declaration is refused, and a
+  claim of another queue is refused from inside. Offline cases in `src/isolate/selftest.rs`
+  (`isolate-net-*`, `isolate-queue-network-profile`, `isolate-run-infrastructure-needs-open-row`,
+  `isolate-live-row-claim-page`, `isolate-broker-claim-queue-profile`),
+  `tests/run_network.rs` and `src/isolate/proxy.rs` (a live relay) run under `cargo test`.
+  `src/isolate/` carries no Guardian anchors.

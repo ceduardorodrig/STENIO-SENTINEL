@@ -3,7 +3,8 @@
 
 use super::broker::{Context, branch_ok, publish_blocked, receipt_request, self_contained, vet};
 use super::held_fences;
-use super::net::{Internal, PASTA, host_networks, parse, pick, reach, rules};
+use super::net::{Internal, PASTA, grant, host_networks, parse, pick, reach, rules};
+use super::page_holds_claim;
 use super::plan::{
     CACHE_ROOT, HOME_ROOT, Limits, Mask, Net, PROFILES, Plan, SETTINGS_ROOT, owner_settings,
     plain_below,
@@ -231,9 +232,14 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
         work: PathBuf::from("/srv/task/work"),
         queues: PathBuf::from("/srv/vault"),
         state: PathBuf::from("/srv/state"),
+        network: NetworkProfile::Code,
         receipts: None,
     };
     let ok = |a: &[&str]| vet(&strings(a), &ctx).is_ok();
+    let infra = Context {
+        network: NetworkProfile::Infrastructure,
+        ..ctx.clone()
+    };
     vec![
         (
             "isolate-broker-queues",
@@ -285,6 +291,15 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
                 && !ok(&["claim", "tree:/srv/task/work/../x"]),
         ),
         (
+            "isolate-broker-claim-queue-profile",
+            // The profile is re-checked on every claim: an infrastructure run may not claim a
+            // code-queue row, and a code run may not hold an infrastructure row.
+            vet(&strings(&["claim", "row:GB-1"]), &infra).is_err()
+                && vet(&strings(&["claim", "row:HB-2"]), &infra).is_ok()
+                && vet(&strings(&["claim", "row:GB-1"]), &ctx).is_ok()
+                && vet(&strings(&["claim", "row:HB-2"]), &ctx).is_err(),
+        ),
+        (
             "isolate-broker-merge-own-repo",
             ok(&["merge", "--repo", "o/r", "--pr", "1"])
                 && !ok(&["merge", "--repo", "o/other", "--pr", "1"])
@@ -324,8 +339,8 @@ fn net_cases() -> Vec<(&'static str, bool)> {
 
     // The declared internal endpoints: `.0` is read-only (the default), `.1` is writable.
     let internal = parse(
-        "[[internal_endpoint]]\nhost = \"192.0.2.10\"\nport = 9090\n\n\
-         [[internal_endpoint]]\nhost = \"192.0.2.11\"\nport = 9091\nread_only = false\n",
+        "[[internal_endpoint]]\nhost = \"10.1.2.10\"\nport = 9090\n\n\
+         [[internal_endpoint]]\nhost = \"10.1.2.11\"\nport = 9091\nread_only = false\n",
     );
     let endpoints = internal
         .as_ref()
@@ -358,12 +373,12 @@ fn net_cases() -> Vec<(&'static str, bool)> {
         &[],
         &[
             Internal {
-                host: ip("192.0.2.20"),
+                host: ip("10.1.2.20"),
                 port: 9092,
                 read_only: true,
             },
             Internal {
-                host: ip("192.0.2.21"),
+                host: ip("10.1.2.21"),
                 port: 9092,
                 read_only: true,
             },
@@ -374,12 +389,74 @@ fn net_cases() -> Vec<(&'static str, bool)> {
         NetworkProfile::Infrastructure,
         &[],
         &[Internal {
-            host: ip("192.0.2.22"),
+            host: ip("10.1.2.22"),
             port: 80,
             read_only: true,
         }],
     )
     .is_err();
+    // A read-only endpoint on a public address would be reached directly, in front of the relay:
+    // it is refused; a writable public endpoint is explicit and stays allowed.
+    let public_read_only =
+        parse("[[internal_endpoint]]\nhost = \"1.1.1.1\"\nport = 9090\nread_only = true\n")
+            .is_err()
+            && parse("[[internal_endpoint]]\nhost = \"1.1.1.1\"\nport = 9090\nread_only = false\n")
+                .is_ok()
+            && reach(
+                NetworkProfile::Infrastructure,
+                &[],
+                &[Internal {
+                    host: ip("1.1.1.1"),
+                    port: 9090,
+                    read_only: true,
+                }],
+            )
+            .is_err()
+            && reach(
+                NetworkProfile::Infrastructure,
+                &[],
+                &[Internal {
+                    host: ip("1.1.1.1"),
+                    port: 9090,
+                    read_only: false,
+                }],
+            )
+            .is_ok();
+    // The network profile of a run: the infrastructure one needs the ledger and a row that is
+    // still open in the active queue; a missing, closed or unknown row stays closed.
+    let grants = (|| -> std::io::Result<bool> {
+        let root = std::env::temp_dir().join(format!("stenio-net-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let head = "| ID | Item | Ref | Sev | State | Origin | Recurrence |\n\
+                    |---|---|---|---|---|---|---|\n";
+        let files = [
+            (
+                "mnemocine/backlog.md",
+                "| **HB-001** | **a** | — | 🟢 | open | o | — |\n\
+                 | **HB-002** | **b** | — | 🟢 | resolved | o | — |\n",
+            ),
+            (
+                "governance/backlog.md",
+                "| **GB-001** | **c** | — | 🟢 | open | o | — |\n",
+            ),
+        ];
+        for (rel, rows) in files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, format!("{head}{rows}"))?;
+        }
+        let kept = grant(Some("HB-001"), false, &root).is_ok()
+            && grant(Some("hb-1"), false, &root).is_ok()
+            && grant(Some("HB-001"), true, &root).is_err()
+            && grant(Some("HB-999999"), false, &root).is_err()
+            && grant(Some("HB-002"), false, &root).is_err()
+            && grant(Some("GB-001"), true, &root).is_ok();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(kept)
+    })()
+    .unwrap_or(false);
     let read = |head: &str| read_request(head).is_some();
     vec![
         (
@@ -420,9 +497,9 @@ fn net_cases() -> Vec<(&'static str, bool)> {
             // not exist for it, so the two calls are the same run.
             "isolate-net-code-queue-ignores-declarations",
             code.as_ref().is_ok_and(|r| {
-                !r.accept.contains(&addr("192.0.2.10", 9090))
-                    && !r.accept.contains(&addr("192.0.2.11", 9091))
-                    && !relayed(r, "192.0.2.10", 9090, true)
+                !r.accept.contains(&addr("10.1.2.10", 9090))
+                    && !r.accept.contains(&addr("10.1.2.11", 9091))
+                    && !relayed(r, "10.1.2.10", 9090, true)
                     && r.accept.contains(&addr("100.64.1.2", 11434))
             }) && code.as_ref().ok() == closed.as_ref().ok(),
         ),
@@ -431,11 +508,11 @@ fn net_cases() -> Vec<(&'static str, bool)> {
             // the writable one in the packet filter, and nothing else internal.
             "isolate-net-infrastructure-declared-only",
             infra.as_ref().is_ok_and(|r| {
-                r.accept.contains(&addr("192.0.2.11", 9091))
-                    && !r.accept.contains(&addr("192.0.2.10", 9090))
-                    && relayed(r, "192.0.2.10", 9090, true)
+                r.accept.contains(&addr("10.1.2.11", 9091))
+                    && !r.accept.contains(&addr("10.1.2.10", 9090))
+                    && relayed(r, "10.1.2.10", 9090, true)
                     && relayed(r, "127.0.0.1", 8080, false)
-                    && !r.accept.contains(&addr("192.0.2.12", 9093))
+                    && !r.accept.contains(&addr("10.1.2.12", 9093))
             }),
         ),
         ("isolate-net-no-declaration-unchanged", absent == closed),
@@ -456,6 +533,18 @@ fn net_cases() -> Vec<(&'static str, bool)> {
                 && !read(""),
         ),
         ("isolate-net-read-only-relay-rules", collides && privileged),
+        (
+            // A read-only endpoint on a public address cannot be enforced by the relay: the
+            // sandbox would reach it directly. The declaration is refused, not promised.
+            "isolate-net-read-only-public-refused",
+            public_read_only,
+        ),
+        (
+            // The infrastructure profile needs the ledger and a row that exists and is open in
+            // the queue; a missing, closed or unknown row gets the code profile (and a refusal).
+            "isolate-run-infrastructure-needs-open-row",
+            grants,
+        ),
         (
             "isolate-net-internal-declaration",
             internal.as_ref().is_ok_and(|d| {
@@ -485,6 +574,34 @@ fn net_cases() -> Vec<(&'static str, bool)> {
             pick("OTHER=x\nexport A=\"fixture\"\n", &strings(&["A"]))
                 == Ok(vec![("A".to_string(), "fixture".to_string())])
                 && pick("A=\n", &strings(&["A"])).is_err(),
+        ),
+        (
+            "isolate-live-row-claim-page",
+            page_holds_claim(
+                &json!({"items": [{"kind": "claim", "holder": "w-1", "fence": 7,
+                    "resource": "row:HB-001"}]}),
+                "w-1",
+                7,
+                "row:HB-001",
+            ) && !page_holds_claim(
+                &json!({"items": [{"kind": "claim", "holder": "w-1", "fence": 7,
+                    "resource": "row:HB-001"}]}),
+                "w-2",
+                7,
+                "row:HB-001",
+            ) && !page_holds_claim(
+                &json!({"items": [{"kind": "claim", "holder": "w-1", "fence": 7,
+                    "resource": "row:HB-001"}]}),
+                "w-1",
+                8,
+                "row:HB-001",
+            ) && !page_holds_claim(
+                &json!({"items": [{"kind": "claim", "holder": "w-1", "fence": 7,
+                    "resource": "row:HB-001"}]}),
+                "w-1",
+                7,
+                "row:HB-002",
+            ) && !page_holds_claim(&json!({"items": []}), "w-1", 7, "row:HB-001"),
         ),
         (
             "isolate-stop-releases-own-fences",
@@ -571,6 +688,7 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
         work: root.clone(),
         queues: root.clone(),
         state: root.clone(),
+        network: NetworkProfile::Code,
         receipts: None,
     };
     let outside = std::os::unix::fs::symlink("/", root.join("out")).map(|()| {

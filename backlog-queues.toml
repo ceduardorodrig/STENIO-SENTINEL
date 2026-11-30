@@ -22,7 +22,10 @@
 #                  queue: "code" (default) keeps the shipped policy — the public internet, every
 #                  internal destination refused — and "infrastructure" additionally reaches the
 #                  endpoints the owner declares as `[[internal_endpoint]]` in
-#                  `~/.config/stenio/run.toml`. The profile widens nothing without that file.
+#                  `~/.config/stenio/run.toml`. The infrastructure profile is granted only to a
+#                  run that holds a live ledger claim on a row that exists and is open here; the
+#                  probe builds its own throwaway queue and ledger. It widens nothing without the
+#                  declaration file.
 
 [[queue]]
 name = "homelab"

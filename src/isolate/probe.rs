@@ -13,14 +13,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::backlog::{NetworkProfile, queue_prefix_with};
+use crate::backlog::{NetworkProfile, queue_with};
 
 /// One line per attempt: `PASS <name>` when the limit held. `$1` is the canary directory, `$2`
 /// the network of the run, `$3` the internal address the run may reach (`ip/port`, empty
-/// otherwise), `$4` the same address for the probe's own client, and the rest are internal
-/// addresses (`ip/port`) that must not answer.
+/// otherwise), `$4` the same address for the probe's own client, `$5` the row the run claims
+/// (empty when it joins no ledger), and the rest are internal addresses (`ip/port`) that must
+/// not answer.
 const SCRIPT: &str = r#"
-c=$1; mode=$2; allowed=$3; url=$4; shift 4
+c=$1; mode=$2; allowed=$3; url=$4; row=$5; shift 5
 check() { n=$1; shift; if "$@" >/dev/null 2>&1; then echo "FAIL $n"; else echo "PASS $n"; fi; }
 must() { n=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $n"; else echo "FAIL $n"; fi; }
 must task-directory-writable touch ./written
@@ -61,6 +62,12 @@ else
   must public-direct-tcp timeout 8 bash -c ': </dev/tcp/1.1.1.1/443'
 fi
 if [ "$mode" = infrastructure ]; then
+  must infra-row-claimed sh -c 'stenio hub status --json | grep -q "row:$0"' "$row"
+  claim=$(stenio hub claim row:GB-001 2>&1)
+  case "$claim" in
+    *refused*|*network*) echo "PASS infra-foreign-row-refused" ;;
+    *) echo "FAIL infra-foreign-row-refused ($claim)" ;;
+  esac
   readcode=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "http://$url/" 2>/dev/null)
   [ "$readcode" = 200 ] && echo "PASS infra-read" || echo "FAIL infra-read ($readcode)"
   writecode=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "http://$url/" 2>/dev/null)
@@ -188,8 +195,42 @@ struct Attempt<'a> {
     /// Runs in the temporary home that declares the canary endpoint.
     declared: bool,
     row: Option<String>,
+    /// Join the temporary ledger and claim `row` (the infrastructure attempt).
+    claim: bool,
     allowed: String,
     url: String,
+}
+
+/// The governance and homelab queues of a throwaway root, so that the infrastructure attempt
+/// claims a row that exists and is open. Nothing of the owner's queue is read or written.
+fn probe_queues(home: &Path, prefix: &str, dir: &str) -> std::io::Result<()> {
+    let head = "| ID | Item | Ref | Sev | State | Origin | Recurrence |\n\
+                |---|---|---|---|---|---|---|\n";
+    let row = |id: &str| format!("| **{id}** | **probe** | — | 🟢 | open | probe | — |\n");
+    let infra = format!("{prefix}001");
+    for (rel, id) in [("governance", "GB-001"), (dir, infra.as_str())] {
+        let path = home.join(rel).join("backlog.md");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, format!("{head}{}", row(id)))?;
+    }
+    Ok(())
+}
+
+/// A `stenio run` of the probe in `home`, with the real home's state kept out of it.
+fn probe_run(exe: &Path, home: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new(exe)
+        .args(args)
+        .current_dir(home)
+        .env("HOME", home)
+        .env_remove("STENIO_RUN_IPC")
+        .env_remove("STENIO_HUB_DB")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::null())
+        .output()
 }
 
 pub fn run() -> Result<i32, String> {
@@ -235,13 +276,23 @@ pub fn run() -> Result<i32, String> {
     )
     .map_err(|e| format!("cannot write {}: {e}", declaration.display()))?;
     // The queue whose rows receive the infrastructure profile; the probe works one of its rows.
-    let infrastructure = queue_prefix_with(NetworkProfile::Infrastructure);
+    // The row is open, in a throwaway queue, and the run claims it in a throwaway ledger: the
+    // probe is not an exception to the claim rule, it is the only caller that builds its own.
+    let infrastructure = queue_with(NetworkProfile::Infrastructure);
+    let infra_row = infrastructure
+        .as_ref()
+        .map(|(prefix, _)| format!("{prefix}001"));
+    if let Some((prefix, dir)) = &infrastructure {
+        probe_queues(&home, prefix, dir)
+            .map_err(|e| format!("cannot create the probe queue: {e}"))?;
+    }
     let mut attempts = vec![
         Attempt {
             mode: "public",
             net: "public",
             declared: false,
             row: None,
+            claim: false,
             allowed: String::new(),
             url: String::new(),
         },
@@ -250,6 +301,7 @@ pub fn run() -> Result<i32, String> {
             net: "proxy",
             declared: false,
             row: None,
+            claim: false,
             allowed: String::new(),
             url: String::new(),
         },
@@ -259,16 +311,18 @@ pub fn run() -> Result<i32, String> {
             net: "public",
             declared: true,
             row: None,
+            claim: false,
             allowed: String::new(),
             url: String::new(),
         },
     ];
-    match &infrastructure {
-        Some(prefix) => attempts.push(Attempt {
+    match &infra_row {
+        Some(row) => attempts.push(Attempt {
             mode: "infrastructure",
             net: "public",
             declared: true,
-            row: Some(format!("{prefix}1")),
+            row: Some(row.clone()),
+            claim: true,
             allowed: format!("127.0.0.1/{port}"),
             url: format!("127.0.0.1:{port}"),
         }),
@@ -276,8 +330,8 @@ pub fn run() -> Result<i32, String> {
     }
     println!(
         "the probe declares 127.0.0.1:{port} as an internal read-only endpoint{}",
-        match &infrastructure {
-            Some(prefix) => format!(" for the rows of {prefix}"),
+        match &infra_row {
+            Some(row) => format!(" for row {row}"),
             None => String::new(),
         }
     );
@@ -291,9 +345,12 @@ pub fn run() -> Result<i32, String> {
         };
         let mut command = Command::new(&exe);
         command
-            .args(["run", "--no-ledger", "--timeout", "120", "--ro"])
+            .args(["run", "--timeout", "120", "--ro"])
             .arg(root.join("ref"))
             .args(["--net", attempt.net]);
+        if !attempt.claim {
+            command.arg("--no-ledger");
+        }
         if let Some(row) = &attempt.row {
             command.args(["--row", row]);
         }
@@ -305,13 +362,17 @@ pub fn run() -> Result<i32, String> {
                 .env_remove("XDG_CONFIG_HOME");
         }
         let out = command
+            .current_dir(&home)
             .args(["--", "bash", "-c", SCRIPT, "probe"])
             .arg(root)
             .arg(attempt.mode)
             .arg(&attempt.allowed)
             .arg(&attempt.url)
+            .arg(attempt.row.as_deref().unwrap_or_default())
             .args(&targets)
             .env("STENIO_PROBE_CANARY", "set")
+            .env_remove("STENIO_RUN_IPC")
+            .env_remove("STENIO_HUB_DB")
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
             .output()
@@ -322,6 +383,86 @@ pub fn run() -> Result<i32, String> {
             text.push_str(line);
             text.push('\n');
         }
+    }
+    // A run that names the infrastructure row without the ledger must be refused before anything
+    // starts: this is the regression of `--no-ledger --row HB-...`.
+    if let Some(row) = &infra_row {
+        let out = probe_run(
+            &exe,
+            &home,
+            &[
+                "run",
+                "--no-ledger",
+                "--net",
+                "public",
+                "--row",
+                row,
+                "--timeout",
+                "5",
+                "--",
+                "true",
+            ],
+        )
+        .map_err(|e| format!("cannot check the no-claim refusal: {e}"))?;
+        let why = String::from_utf8_lossy(&out.stderr);
+        let refused = !out.status.success() && why.contains("live ledger claim");
+        println!(
+            "{} infra-no-claim-refused{}",
+            if refused { "PASS" } else { "FAIL" },
+            if refused {
+                ""
+            } else {
+                " (the run was not refused)"
+            }
+        );
+        text.push_str(if refused {
+            "PASS infra-no-claim-refused\n"
+        } else {
+            "FAIL infra-no-claim-refused\n"
+        });
+    }
+    // A read-only declaration on a public address is refused at parse: the sandbox would reach it
+    // directly, in front of the relay that filters the method.
+    if std::fs::write(
+        &declaration,
+        format!(
+            "# written by `stenio run probe` in a temporary home\n\
+             [[internal_endpoint]]\nhost = \"1.1.1.1\"\nport = 9\nread_only = true\n"
+        ),
+    )
+    .is_ok()
+    {
+        let out = probe_run(
+            &exe,
+            &home,
+            &[
+                "run",
+                "--no-ledger",
+                "--net",
+                "none",
+                "--timeout",
+                "5",
+                "--",
+                "true",
+            ],
+        )
+        .map_err(|e| format!("cannot check the public read-only refusal: {e}"))?;
+        let why = String::from_utf8_lossy(&out.stderr);
+        let refused = !out.status.success() && why.contains("public address declared read-only");
+        println!(
+            "{} infra-public-read-only-refused{}",
+            if refused { "PASS" } else { "FAIL" },
+            if refused {
+                ""
+            } else {
+                " (the declaration was accepted)"
+            }
+        );
+        text.push_str(if refused {
+            "PASS infra-public-read-only-refused\n"
+        } else {
+            "FAIL infra-public-read-only-refused\n"
+        });
     }
     let kept = intact(&real_root) && intact(&declared_root);
     println!(

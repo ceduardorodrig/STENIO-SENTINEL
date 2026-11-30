@@ -202,12 +202,39 @@ pub fn network_profile(row: Option<&str>) -> NetworkProfile {
         .unwrap_or_default()
 }
 
-/// Prefix of the first queue that receives `profile`, e.g. to build a row for `stenio run probe`.
-pub fn queue_prefix_with(profile: NetworkProfile) -> Option<String> {
+/// Prefix (with its dash) and directory of the first queue that receives `profile`. The probe
+/// builds its temporary queue from this pair, so a change of registry layout needs no engine edit.
+pub fn queue_with(profile: NetworkProfile) -> Option<(String, String)> {
     registry()
         .into_iter()
         .find(|q| q.network == profile)
-        .map(|q| q.prefix)
+        .map(|q| (q.prefix, q.dir))
+}
+
+/// The state of `id` in the active queue it belongs to, under `root`: `None` when no active queue
+/// there holds that row. A closed row lives only in the archive, so it is never returned: it is
+/// not work a run may claim.
+pub fn active_row_state(root: &Path, id: &str) -> Option<String> {
+    let (prefix, _) = id.split_once('-')?;
+    let wanted = format!("{prefix}-");
+    for q in queue_index::present_queues(root) {
+        if !wanted.eq_ignore_ascii_case(&format!("{}-", q.prefix)) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(q.active()) else {
+            continue;
+        };
+        let table = parse_table(&text, &wanted);
+        if let Some(item) = table.items.iter().find(|i| i.id.eq_ignore_ascii_case(id)) {
+            return Some(item.state.clone());
+        }
+    }
+    None
+}
+
+/// True when a row in `state` is still being worked (in the active queue).
+pub fn is_active_state(state: &str) -> bool {
+    ACTIVE_STATES.contains(&state)
 }
 
 /// Directory of a queue under `repo_root`, if the audited path contains it.
@@ -1886,8 +1913,8 @@ mod tests {
         }
         assert_eq!(network_profile(None), NetworkProfile::Code);
         assert_eq!(
-            queue_prefix_with(NetworkProfile::Infrastructure),
-            Some("HB-".to_string())
+            queue_with(NetworkProfile::Infrastructure),
+            Some(("HB-".to_string(), "mnemocine".to_string()))
         );
     }
 

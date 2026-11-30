@@ -112,6 +112,8 @@ struct Prepared {
     endpoints: Vec<SocketAddr>,
     /// The network profile of this run, from the queue of its row.
     network: crate::backlog::NetworkProfile,
+    /// The queue root the profile was checked against; the row is checked again after the claim.
+    queues: PathBuf,
     /// The internal endpoints the owner declared (reached only under the infrastructure profile).
     internal: Vec<net::Internal>,
     settings: Option<PathBuf>,
@@ -180,8 +182,10 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     let profile = plan::profile(&args.harness)
         .ok_or_else(|| format!("unknown harness '{}'", args.harness))?;
     // The queue of the row decides the network: code work keeps every internal destination
-    // closed, infrastructure work reaches only what the owner declares for it.
-    let network = crate::backlog::network_profile(args.ledger.row.as_deref());
+    // closed, infrastructure work reaches only what the owner declares for it. The infrastructure
+    // profile is granted only for a real, open row; the live claim is checked after the claim.
+    let queues = crate::opportunity::vault_root(None);
+    let network = net::grant(args.ledger.row.as_deref(), args.ledger.no_ledger, &queues)?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is not set")?
@@ -546,6 +550,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         hosts,
         endpoints,
         network,
+        queues,
         internal: declared.internal,
         settings,
         _home_lock: home_lock,
@@ -608,6 +613,35 @@ fn join(args: &RunArgs, id: &str, work: &Path) -> Result<(String, i64), String> 
         .as_i64()
         .ok_or("the ledger gave no fence")?;
     Ok((worker, fence))
+}
+
+/// True when one page of `hub status` carries the claim of `worker` at `fence` on `resource`.
+pub(super) fn page_holds_claim(page: &Value, worker: &str, fence: i64, resource: &str) -> bool {
+    page["items"].as_array().into_iter().flatten().any(|i| {
+        i["kind"] == "claim"
+            && i["holder"] == worker
+            && i["fence"].as_i64() == Some(fence)
+            && i["resource"] == resource
+    })
+}
+
+/// True when the ledger still holds, for `worker` and `fence`, a live claim on `row`. The claim is
+/// the authority for the infrastructure network: a stale or released one is no grant at all.
+fn live_row_claim(worker: &str, fence: i64, row: &str) -> Result<bool, String> {
+    let id = crate::hub::resource::row_id(row).map_err(|e| e.to_string())?;
+    let resource = format!("row:{id}");
+    let mut cursor = 0u64;
+    loop {
+        let from = cursor.to_string();
+        let page = hub(&["status", "--cursor", &from])?;
+        if page_holds_claim(&page, worker, fence, &resource) {
+            return Ok(true);
+        }
+        match page["next_cursor"].as_u64() {
+            Some(next) if next > cursor => cursor = next,
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// Set by the signals that ask the supervisor to stop: it then ends the run and hands back.
@@ -688,6 +722,23 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     } else {
         Some(join(args, &id, &prepared.plan.work)?)
     };
+    if prepared.network == crate::backlog::NetworkProfile::Infrastructure {
+        let (worker, fence) = claim
+            .as_ref()
+            .ok_or("the infrastructure network needs a live ledger claim")?;
+        let row = args.ledger.row.as_deref().unwrap_or_default();
+        if !live_row_claim(worker, *fence, row)? {
+            return Err(format!(
+                "the ledger holds no live claim on {row}: no infrastructure network"
+            ));
+        }
+        // The queue file may have changed between the grant and the claim.
+        net::grant(
+            args.ledger.row.as_deref(),
+            args.ledger.no_ledger,
+            &prepared.queues,
+        )?;
+    }
     let worker = claim.as_ref().map(|(w, _)| w.clone());
     let manifest = state.join("audit.jsonl");
     append(
@@ -744,11 +795,12 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     let prepared = Arc::new(prepared);
     let receipts = prepared.clone();
     let context = broker::Context {
-        queues: crate::opportunity::vault_root(None),
+        queues: prepared.queues.clone(),
         worker: worker.clone(),
         repo: prepared.repo.clone(),
         work: prepared.plan.work.clone(),
         state: state.clone(),
+        network: prepared.network,
         receipts: Some(Arc::new(move |dir, command| {
             receipt::execute(
                 &receipts.plan,
