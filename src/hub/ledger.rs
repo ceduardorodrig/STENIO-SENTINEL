@@ -702,6 +702,38 @@ fn scopes(
     Ok(out)
 }
 
+/// Where a claim reads the row metadata that the spec gate needs. The open run names its vault;
+/// without one, the current tree is used, and if several open runs agree on one vault that vault
+/// wins. No queue root means no row can be judged, never a guessed root.
+fn claim_root(conn: &Connection, given: Option<&Path>, run: Option<&str>) -> Option<PathBuf> {
+    if let Some(path) = given {
+        return Some(path.to_path_buf());
+    }
+    if let Some(run) = run
+        && let Ok(Some(vault)) = conn
+            .query_row("SELECT vault FROM runs WHERE id = ?1", [run], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+    {
+        return Some(PathBuf::from(vault));
+    }
+    if let Some(root) = super::config::discover_root(None) {
+        return Some(root);
+    }
+    let mut vaults: Vec<String> = open_runs(conn)
+        .ok()?
+        .iter()
+        .filter_map(|r| r["vault"].as_str().map(str::to_string))
+        .collect();
+    vaults.sort();
+    vaults.dedup();
+    match vaults.as_slice() {
+        [only] => Some(PathBuf::from(only)),
+        _ => None,
+    }
+}
+
 /// A refusal is part of what happened (GB-416): it is recorded under the worker, and under the
 /// run of the request, after the refused transaction rolled back. A ledger that cannot take the
 /// record keeps the refusal as it was.
@@ -795,6 +827,9 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
             Some(run) => run_state(tx, run)?.1.min(cfg.fleet.ceiling),
             None => cfg.fleet.ceiling,
         };
+        // The queue root is where the row metadata lives: an explicit path, the vault of the
+        // open run, the current tree, or the one vault every open run agrees on.
+        let spec_root = claim_root(tx, request.path.as_deref(), run.as_deref());
         let fence = next_counter(tx, "fence")?;
         let now = now_ms();
         let expires = now + ttl_ms;
@@ -806,6 +841,9 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                 _ => wanted.name.clone(),
             };
             if wanted.kind == "row" {
+                // GB-513: only a row that explicitly opted in has a spec to approve. Routine
+                // rows reach the same code and are returned untouched by `spec::enforce`.
+                super::spec::enforce_at(tx, wanted.value(), spec_root.as_deref())?;
                 refuse_final_row(tx, wanted.value(), run.as_deref())?;
                 if !skip_budget {
                     refuse_spent_row(tx, wanted.value(), &cfg.attempts)?;

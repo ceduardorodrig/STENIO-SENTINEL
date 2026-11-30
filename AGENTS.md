@@ -417,3 +417,28 @@ the pinned approvals are sent (`merge_approve`) to the ledger host. The host rec
 command is refused inside an agent session or without an interactive terminal, on the remote path
 as well as the local one; the mutation proofs are in `src/hub/owner_test.rs` and
 `tests/hub_remote.rs`.
+
+## Unreleased (GB-513): the spec approval gate
+
+A row opts in to the gate only by carrying the explicit `requires_spec` metadata token in its
+backlog row; routine rows gain no step. `requires_spec` alone names `specs/<ID>.md` inside the
+queue directory, and `requires_spec=<path>` (or `requires_spec: <path>`) names another file
+relative to that directory or an absolute path.
+
+- `stenio hub spec draft --row <ID>` records `spec.drafted` with the exact spec SHA-256 and size;
+  `stenio hub spec approve --row <ID>` records `spec.approved` with the same pin.
+- `stenio hub claim` judges only a marked row. It hashes the spec as it is now and refuses with
+  `spec_unapproved` unless the newest approval carries that same SHA-256. Editing an approved
+  spec therefore invalidates the approval; approving the new content opens the row again. A
+  missing or empty spec is `spec_missing` / `spec_empty`, never an approval.
+- `stenio hub receipt` gains `--stage`, `--verdict` and `--spec`: the payload records the Goldfish
+  review stage and its verdict, and `spec_sha256` pins the receipt to the spec when one is given
+  or the marked row names one. `stenio hub spec status` prints the current hash, the newest draft
+  and approval, and the newest receipt of each stage.
+- The queue root comes from the vault of the open run, the current tree, or the one vault on
+  which every open run agrees; the served ledger uses its own working directory. Without a
+  readable queue root no marker is judged — the engine never guesses a root.
+- Proof: `tests/hub_spec.rs` claims a routine row with no spec step, refuses the marked row before
+  approval, records a staged receipt, edits the approved spec and proves both the stale
+  `spec_unapproved` refusal and the re-approval that opens the row. `src/hub/spec.rs` carries the
+  marker, hash and gate unit tests.

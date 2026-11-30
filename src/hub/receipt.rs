@@ -186,13 +186,18 @@ pub fn latest_of(store: &mut Store, row: &str) -> HubResult<Value> {
     Ok(json!({"ok": true, "receipt": receipt}))
 }
 
-/// Runs `command` in `dir` and records the receipt of that run for the row.
+/// Runs `command` in `dir` and records the receipt of that run for the row. `stage` and
+/// `verdict` name a Goldfish review stage; `spec` pins the receipt to one spec file (otherwise
+/// the spec named by the row's `requires_spec` metadata is used when it is visible here).
 pub fn run(
     book: &mut Ledger<'_>,
     worker: &str,
     row: &str,
     dir: &Path,
     command: &[String],
+    stage: Option<&str>,
+    verdict: Option<&str>,
+    spec: Option<&Path>,
 ) -> HubResult<Value> {
     let name = row_name(row)?;
     book.check_holder(worker, &name)?;
@@ -204,7 +209,37 @@ pub fn run(
     }
     // A command that must not be stored is refused before it runs.
     super::hygiene::check(&json!({"command": command}))?;
-    let payload = measure(&dir, command)?;
+    let mut payload = measure(&dir, command)?;
+    if let Some(stage) = stage {
+        let stage = stage.trim();
+        if stage.is_empty() {
+            return Err(HubError::Usage("--stage must not be empty".to_string()));
+        }
+        payload["stage"] = json!(stage);
+        let verdict = match verdict {
+            Some(verdict) => verdict.trim().to_string(),
+            None if payload["exit"] == json!(0) => "pass".to_string(),
+            None => "fail".to_string(),
+        };
+        if verdict.is_empty() {
+            return Err(HubError::Usage("--verdict must not be empty".to_string()));
+        }
+        payload["verdict"] = json!(verdict);
+    } else if let Some(verdict) = verdict {
+        payload["verdict"] = json!(verdict.trim());
+    }
+    let spec_path = match spec {
+        Some(path) => Some(path.to_path_buf()),
+        None => super::spec::discover(row, None)
+            .ok()
+            .flatten()
+            .map(|found| found.spec_path),
+    };
+    if let Some(path) = spec_path {
+        let (sha, _) = super::spec::sha256(&path)?;
+        payload["spec_sha256"] = json!(sha);
+        payload["spec"] = json!(path.display().to_string());
+    }
     finish(book, worker, &name, payload)
 }
 
@@ -296,14 +331,23 @@ pub fn check_shape(receipt: &Value) -> HubResult<()> {
         && receipt["command"].as_array().is_some_and(|c| !c.is_empty())
         && receipt["exit"].is_i64()
         && receipt["authoritative"].is_boolean();
-    if complete {
-        return Ok(());
+    if !complete {
+        return Err(HubError::refused(
+            "incomplete_receipt",
+            "the receipt lacks its command, tree, exit or output hash",
+            "run `stenio hub receipt` again",
+        ));
     }
-    Err(HubError::refused(
-        "incomplete_receipt",
-        "the receipt lacks its command, tree, exit or output hash",
-        "run `stenio hub receipt` again",
-    ))
+    for key in ["stage", "verdict"] {
+        if receipt.get(key).is_some() && !text(key) {
+            return Err(HubError::refused(
+                "incomplete_receipt",
+                format!("the receipt has an empty {key}"),
+                "run `stenio hub receipt` again",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Files Git was told not to compare would hide a change from the fingerprint.

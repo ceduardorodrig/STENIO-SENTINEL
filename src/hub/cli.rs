@@ -10,7 +10,7 @@ use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
     HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, owner, quota, receipt,
-    remote, route, server, skill, view,
+    remote, route, server, skill, spec, view,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -346,8 +346,22 @@ enum Cmd {
         row: String,
         #[arg(long, help = "Git checkout the command runs in")]
         tree: std::path::PathBuf,
+        #[arg(long, help = "Goldfish review stage this receipt belongs to")]
+        stage: Option<String>,
+        #[arg(
+            long,
+            help = "Verdict of the stage (default: pass on exit 0, else fail)"
+        )]
+        verdict: Option<String>,
+        #[arg(long, help = "Spec file to pin to (default: the row's requires_spec)")]
+        spec: Option<std::path::PathBuf>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Spec approval gate: only rows explicitly marked `requires_spec` are judged
+    Spec {
+        #[command(subcommand)]
+        command: SpecCmd,
     },
     /// Fail unless the newest receipt of a row still matches its tree
     Closable {
@@ -446,6 +460,44 @@ enum Cmd {
     },
     /// Recommend a harness and model by size, risk, cost and quota (recommendation only)
     Route(route::Request),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpecCmd {
+    /// Record the SHA-256 of a row's current spec
+    Draft {
+        #[command(flatten)]
+        who: Who,
+        #[arg(long)]
+        row: String,
+        #[arg(
+            long,
+            help = "Queue root (default: the nearest one above this directory)"
+        )]
+        path: Option<PathBuf>,
+    },
+    /// Approve the spec as it is now; a later edit invalidates this approval
+    Approve {
+        #[command(flatten)]
+        who: Who,
+        #[arg(long)]
+        row: String,
+        #[arg(
+            long,
+            help = "Queue root (default: the nearest one above this directory)"
+        )]
+        path: Option<PathBuf>,
+    },
+    /// Show the current hash, the newest draft and approval, and the review stages
+    Status {
+        #[arg(long)]
+        row: String,
+        #[arg(
+            long,
+            help = "Queue root (default: the nearest one above this directory)"
+        )]
+        path: Option<PathBuf>,
+    },
 }
 
 /// Seconds from `90`, `90s`, `20m` or `2h`.
@@ -735,6 +787,9 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             who,
             row,
             tree,
+            stage,
+            verdict,
+            spec: spec_file,
             command,
         } => receipt::run(
             &mut receipt::Ledger::Served(server),
@@ -742,7 +797,11 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             &row,
             &tree,
             &command,
+            stage.as_deref(),
+            verdict.as_deref(),
+            spec_file.as_deref(),
         ),
+        Cmd::Spec { command } => spec_remote(send, command),
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Served(server), &row),
         Cmd::Quota { command } => match command {
             QuotaCmd::Refresh => send("quota_refresh", json!({})),
@@ -826,6 +885,51 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Guard | Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide => Err(HubError::Usage(
             "this command runs only on this machine".to_string(),
         )),
+    }
+}
+
+/// Spec commands against a served ledger: this machine hashes the file, the server records the
+/// event and answers the history.
+fn spec_remote<F>(send: F, command: SpecCmd) -> HubResult<Value>
+where
+    F: Fn(&str, Value) -> HubResult<Value>,
+{
+    match command {
+        SpecCmd::Draft { who, row, path } => {
+            let (_, payload) = spec::payload(&row, path.as_deref())?;
+            send(
+                "spec_put",
+                json!({"worker": who.id()?, "kind": spec::DRAFTED, "payload": payload}),
+            )?;
+            Ok(json!({"ok": true, "event": spec::DRAFTED, "payload": payload}))
+        }
+        SpecCmd::Approve { who, row, path } => {
+            let (_, payload) = spec::payload(&row, path.as_deref())?;
+            send(
+                "spec_put",
+                json!({"worker": who.id()?, "kind": spec::APPROVED, "payload": payload}),
+            )?;
+            Ok(json!({"ok": true, "event": spec::APPROVED, "payload": payload}))
+        }
+        SpecCmd::Status { row, path } => {
+            let mut out = send("spec_state", json!({"row": row}))?;
+            match spec::discover(&row, path.as_deref())? {
+                Some(found) => {
+                    out["required"] = json!(true);
+                    out["spec"] = json!(found.recorded);
+                    out["spec_path"] = json!(found.spec_path.display().to_string());
+                    let (current, _) = spec::sha256(&found.spec_path)?;
+                    let approved = out["approved"]["sha256"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    out["current_sha256"] = json!(current);
+                    out["approved_current"] = json!(approved == current);
+                }
+                None => out["required"] = json!(false),
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -1018,6 +1122,9 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             who,
             row,
             tree,
+            stage,
+            verdict,
+            spec: spec_file,
             command,
         } => receipt::run(
             &mut receipt::Ledger::Local(&mut open()?),
@@ -1025,7 +1132,23 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             &row,
             &tree,
             &command,
+            stage.as_deref(),
+            verdict.as_deref(),
+            spec_file.as_deref(),
         ),
+        Cmd::Spec { command } => match command {
+            SpecCmd::Draft { who, row, path } => {
+                let (_, payload) = spec::payload(&row, path.as_deref())?;
+                spec::record(&mut open()?, &who.id()?, spec::DRAFTED, &payload)?;
+                Ok(json!({"ok": true, "event": spec::DRAFTED, "payload": payload}))
+            }
+            SpecCmd::Approve { who, row, path } => {
+                let (_, payload) = spec::payload(&row, path.as_deref())?;
+                spec::record(&mut open()?, &who.id()?, spec::APPROVED, &payload)?;
+                Ok(json!({"ok": true, "event": spec::APPROVED, "payload": payload}))
+            }
+            SpecCmd::Status { row, path } => spec::state(&mut open()?, &row, path.as_deref()),
+        },
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Local(&mut open()?), &row),
         Cmd::ResetAttempts { row, reason } => {
             owner::at_owner_terminal()?;

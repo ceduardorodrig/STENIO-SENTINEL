@@ -42,6 +42,7 @@ mod selftest;
 pub mod server;
 pub mod signers;
 pub mod skill;
+pub mod spec;
 pub mod store;
 pub mod view;
 
