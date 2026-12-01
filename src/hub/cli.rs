@@ -344,7 +344,10 @@ enum Cmd {
         who: Who,
         #[arg(long)]
         row: String,
-        #[arg(long, help = "Git checkout the command runs in")]
+        #[arg(
+            long,
+            help = "Tree the command runs in: a Git checkout or a plain directory"
+        )]
         tree: std::path::PathBuf,
         #[arg(long, help = "Goldfish review stage this receipt belongs to")]
         stage: Option<String>,

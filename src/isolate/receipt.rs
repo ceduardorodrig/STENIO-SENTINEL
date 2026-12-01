@@ -67,6 +67,10 @@ pub fn tree_of(dir: &Path) -> Result<Snapshot, String> {
             .ok_or("unreadable tree")
     };
     Ok(Snapshot {
+        vcs: read["vcs"]
+            .as_str()
+            .unwrap_or(crate::hub::receipt::VCS_GIT)
+            .to_string(),
         commit: text("commit")?,
         tree: text("tree")?,
     })
@@ -78,7 +82,7 @@ pub fn tree_inner(argv: &[String]) -> Result<i32, String> {
     let found = crate::hub::receipt::snapshot(Path::new(dir)).map_err(|e| e.to_string())?;
     println!(
         "{}",
-        serde_json::json!({"commit": found.commit, "tree": found.tree})
+        serde_json::json!({"vcs": found.vcs, "commit": found.commit, "tree": found.tree})
     );
     Ok(0)
 }
