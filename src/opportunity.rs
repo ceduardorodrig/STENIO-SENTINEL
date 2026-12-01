@@ -88,7 +88,7 @@ struct AddArgs {
     priority: String,
     #[arg(
         long = "ref",
-        help = "Vault-relative document of the row; a linked queue gets `pending: [id]` in it (required outside GB)"
+        help = "Vault-relative document of the row; a linked queue gets `pending: [id]` in it. A name that only exists next to the queue file is taken from there (required outside GB)"
     )]
     doc: Option<String>,
     #[arg(long, default_value = DEFAULT_QUEUE, help = "Queue prefix: GB, HB, MB, SB, ...")]
@@ -148,6 +148,8 @@ pub struct Added {
     pub id: String,
     pub row: String,
     pub pending: Pending,
+    /// The document the row links and traces, vault-relative as resolved from `--ref`.
+    pub doc: PathBuf,
     /// The queue file, and the document when it changed.
     pub files: Vec<PathBuf>,
 }
@@ -173,8 +175,7 @@ pub(crate) fn vault_root(given: Option<&Path>) -> PathBuf {
 }
 
 /// The link from a queue directory (`queue` and `doc` are both relative to the root).
-fn relative_link(queue: &Path, doc: &str) -> String {
-    let doc = Path::new(doc);
+fn relative_link(queue: &Path, doc: &Path) -> String {
     let queue: Vec<_> = queue.components().collect();
     let parts: Vec<_> = doc.components().collect();
     let shared = queue.iter().zip(&parts).take_while(|(a, b)| a == b).count();
@@ -182,6 +183,34 @@ fn relative_link(queue: &Path, doc: &str) -> String {
     let rest: PathBuf = parts[shared..].iter().collect();
     out.push_str(&rest.to_string_lossy());
     out
+}
+
+/// Strips the `.` components, so `--ref ./area.md` and `--ref area.md` name one document.
+fn normalize(doc: &str) -> PathBuf {
+    Path::new(doc)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
+}
+
+/// Resolves `--ref` to the document that receives the row: a path relative to the vault root
+/// as documented, or — when that path does not exist and the same name sits next to the queue
+/// file — the document beside the queue.
+///
+/// The row links the resolved document from the queue file's own directory, so
+/// `--ref egm-method-with-stenio.md` with the queue `governance/backlog.md` links
+/// `egm-method-with-stenio.md` (not `../egm-method-with-stenio.md`) and the same file gets the
+/// `pending: [id]` entry — a link `DOC-BACKLOG-DRIFT` would otherwise refuse (GB-520).
+fn resolve_doc(root: &Path, queue_file: &Path, doc: &str) -> PathBuf {
+    let rel = normalize(doc);
+    if root.join(&rel).exists() {
+        return rel;
+    }
+    let beside = queue_file.parent().map(|dir| dir.join(&rel));
+    beside
+        .filter(|path| path.exists())
+        .and_then(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
+        .unwrap_or(rel)
 }
 
 fn build_row(id: &str, a: &AddRequest, link: &str) -> String {
@@ -395,13 +424,18 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
             ));
         }
     }
-    let queue_rel = queue.dir.strip_prefix(root).unwrap_or(Path::new(""));
-    let row = build_row(&id, req, &relative_link(queue_rel, &req.doc));
+    let queue_rel = bpath
+        .parent()
+        .and_then(|dir| dir.strip_prefix(root).ok())
+        .unwrap_or(Path::new(""));
+    let doc = resolve_doc(root, &bpath, &req.doc);
+    let row = build_row(&id, req, &relative_link(queue_rel, &doc));
     if dry_run {
         return Ok(Added {
             id,
             row,
             pending: Pending::Manual,
+            doc,
             files: vec![bpath],
         });
     }
@@ -419,10 +453,11 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
             id,
             row,
             pending: Pending::NotLinked,
+            doc,
             files,
         });
     }
-    let dpath = root.join(&req.doc);
+    let dpath = root.join(&doc);
     let pending = match fs::read_to_string(&dpath)
         .ok()
         .and_then(|d| backlog::add_pending(&d, &id).map(|n| (d, n)))
@@ -441,6 +476,7 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
         id,
         row,
         pending,
+        doc,
         files,
     })
 }
@@ -571,14 +607,12 @@ pub fn run_cli(argv: &[String]) -> i32 {
         return 0;
     }
     println!("row written to {}", file.unwrap_or_default());
+    let doc = done.doc.display();
     match done.pending {
-        Pending::Added => println!("pending: [{}] added to {}", done.id, req.doc),
-        Pending::AlreadyPresent => println!("pending: {} already in {}", done.id, req.doc),
+        Pending::Added => println!("pending: [{}] added to {}", done.id, doc),
+        Pending::AlreadyPresent => println!("pending: {} already in {}", done.id, doc),
         Pending::NotLinked => println!("the {queue} queue keeps no pending: links"),
-        Pending::Manual => eprintln!(
-            "manual: add {} to the pending: list of {}",
-            done.id, req.doc
-        ),
+        Pending::Manual => eprintln!("manual: add {} to the pending: list of {}", done.id, doc),
     }
     println!("{}", done.id);
     println!("audit: {} finding(s) about {}", mine.len(), done.id);
@@ -657,6 +691,15 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
                 == Some("| ID |\n| **GB-001** | a |\n| **GB-002** | b |\n| NEW |\n\ntext\n")
                 && insert_row("no rows", "GB", "x").is_none()
                 && insert_row(table, "HB", "x").is_none(),
+        ),
+        (
+            "opportunity add links a document from the queue file (GB-520)".to_string(),
+            relative_link(
+                Path::new("governance"),
+                &PathBuf::from("governance/egm-method-with-stenio.md"),
+            ) == "egm-method-with-stenio.md"
+                && relative_link(Path::new("docs"), &PathBuf::from("README.md")) == "../README.md"
+                && normalize("./area.md") == Path::new("area.md"),
         ),
     ]
 }
@@ -824,5 +867,102 @@ mod tests {
             panic!("write without a GB row accepted");
         };
         assert!(err.contains("no GB row"), "{err}");
+    }
+
+    /// The `--ref` document of GB-520: it sits in `governance/` next to the queue file and the
+    /// author names it without the directory.
+    const BESIDE_REF: &str = "egm-method-with-stenio.md";
+
+    fn seed_beside_ref(v: &Vault) -> bool {
+        seed(v, "| **GB-040** | archived |\n")
+            && fs::write(
+                v.0.join("governance").join(BESIDE_REF),
+                "---\ntags: [gov]\npending: []\n---\n# EGM\n",
+            )
+            .is_ok()
+    }
+
+    fn drift_of(vault_root: &Path, id: &str) -> Vec<String> {
+        crate::backlog::audit_backlog(vault_root)
+            .violations
+            .into_iter()
+            .filter(|x| x.rule_id == "DOC-BACKLOG-DRIFT" && x.snippet == id)
+            .map(|x| x.message)
+            .collect()
+    }
+
+    #[test]
+    fn bare_ref_links_the_document_beside_the_queue_without_drift() {
+        let v = vault("ref-beside");
+        assert!(seed_beside_ref(&v));
+        let mut r = request("NEW-RULE");
+        r.doc = BESIDE_REF.to_string();
+        let Ok(done) = add(&v.0, &r, false) else {
+            panic!("add failed");
+        };
+        assert!(
+            done.row
+                .contains("[`egm-method-with-stenio.md`](egm-method-with-stenio.md)"),
+            "the link must be relative to the queue file: {}",
+            done.row
+        );
+        assert!(
+            !done.row.contains(&format!("](../{BESIDE_REF})")),
+            "the link must not climb out of the queue directory: {}",
+            done.row
+        );
+        assert_eq!(done.doc, PathBuf::from("governance").join(BESIDE_REF));
+        assert_eq!(done.pending, Pending::Added);
+        let doc = fs::read_to_string(v.0.join("governance").join(BESIDE_REF)).unwrap_or_default();
+        assert!(doc.contains(&format!("pending: [{}]", done.id)), "{doc}");
+        let drift = drift_of(&v.0, &done.id);
+        assert!(
+            drift.is_empty(),
+            "a row written by opportunity add must not drift: {drift:?}"
+        );
+    }
+
+    /// Mutation proof: the same row with the old link is exactly what `DOC-BACKLOG-DRIFT`
+    /// reports, so the assertion above is owed to the resolved document, not to a silent audit.
+    #[test]
+    fn the_old_link_is_what_the_backlog_audit_reports() {
+        let v = vault("ref-old");
+        assert!(seed_beside_ref(&v));
+        let mut r = request("NEW-RULE");
+        r.doc = BESIDE_REF.to_string();
+        let Ok(done) = add(&v.0, &r, false) else {
+            panic!("add failed");
+        };
+        let queue = v.0.join("governance/backlog.md");
+        let written = fs::read_to_string(&queue).unwrap_or_default();
+        let old = written.replace(
+            "](egm-method-with-stenio.md)",
+            &format!("](../{BESIDE_REF})"),
+        );
+        assert!(old != written, "the fixture row must carry the fixed link");
+        assert!(fs::write(&queue, old).is_ok());
+        let drift = drift_of(&v.0, &done.id);
+        assert_eq!(drift.len(), 1, "{drift:?}");
+        assert!(drift[0].contains("does not exist"), "{drift:?}");
+    }
+
+    /// `--path` naming the queue directory itself: the base is the queue *file*, so the link is
+    /// still `egm-method-with-stenio.md` (GB-520).
+    #[test]
+    fn link_is_anchored_on_the_queue_file_not_the_queue_directory() {
+        let v = vault("ref-qdir");
+        assert!(seed_beside_ref(&v));
+        let root = v.0.join("governance");
+        let mut r = request("NEW-RULE");
+        r.doc = BESIDE_REF.to_string();
+        let Ok(done) = add(&root, &r, false) else {
+            panic!("add failed");
+        };
+        assert!(
+            done.row
+                .contains("[`egm-method-with-stenio.md`](egm-method-with-stenio.md)"),
+            "{}",
+            done.row
+        );
     }
 }

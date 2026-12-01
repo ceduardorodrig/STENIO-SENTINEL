@@ -160,3 +160,78 @@ fn cli_dry_run_writes_nothing_and_a_real_run_adds_one_row() {
         "{stderr}"
     );
 }
+
+/// GB-520: `--ref egm-method-with-stenio.md` names a document that sits next to the queue file
+/// (`governance/`), so the row must link `egm-method-with-stenio.md` and the backlog audit must
+/// not report the row as drifted.
+#[test]
+fn bare_ref_links_the_document_beside_the_queue_and_drifts_in_neither_direction() {
+    let v = vault("beside-ref");
+    let doc_rel = "governance/egm-method-with-stenio.md";
+    assert!(
+        fs::write(
+            v.0.join(doc_rel),
+            "---\ntags: [gov]\npending: []\n---\n# EGM\n"
+        )
+        .is_ok(),
+        "cannot seed the referenced document"
+    );
+    let mut args = add_args(&v.0, "REF-LINK", false);
+    let at = args.iter().position(|a| a == "governance/area.md");
+    assert!(at.is_some(), "the --ref value must be in the args");
+    if let Some(i) = at {
+        args[i] = "egm-method-with-stenio.md".to_string();
+    }
+
+    let added = run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(
+        added.status.success(),
+        "add failed: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let queue = fs::read_to_string(v.0.join("governance/backlog.md")).unwrap_or_default();
+    assert!(
+        queue.contains("[`egm-method-with-stenio.md`](egm-method-with-stenio.md)"),
+        "the link must be relative to the queue file:\n{queue}"
+    );
+    assert!(
+        !queue.contains("](../egm-method-with-stenio.md)"),
+        "the link must not climb out of the queue directory:\n{queue}"
+    );
+    assert!(
+        fs::read_to_string(v.0.join(doc_rel))
+            .unwrap_or_default()
+            .contains("pending: [GB-003]"),
+        "the referenced document must declare the new row"
+    );
+
+    let audit = || {
+        run(&[
+            "--path",
+            &v.0.display().to_string(),
+            "--scope",
+            "vault",
+            "--only",
+            "DOC-BACKLOG-DRIFT",
+        ])
+    };
+    let clean = audit();
+    let text = String::from_utf8_lossy(&clean.stdout).to_string();
+    assert!(
+        !text.contains("DOC-BACKLOG-DRIFT"),
+        "a row written by opportunity add must not drift:\n{text}"
+    );
+
+    // Mutation proof: the link the row used before the fix is what the same audit reports.
+    let old = queue.replace(
+        "](egm-method-with-stenio.md)",
+        "](../egm-method-with-stenio.md)",
+    );
+    assert!(fs::write(v.0.join("governance/backlog.md"), old).is_ok());
+    let drifted = audit();
+    let text = String::from_utf8_lossy(&drifted.stdout).to_string();
+    assert!(
+        text.contains("DOC-BACKLOG-DRIFT") && text.contains("GB-003"),
+        "the audit must report the old link, else the check above proves nothing:\n{text}"
+    );
+}
