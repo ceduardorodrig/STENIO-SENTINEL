@@ -498,6 +498,31 @@ pub fn dispatch(
             return Ok(json!({"ok": true}));
         }
         "receipt_latest" => return receipt::latest_of(&mut store, &required(&args, "row")?),
+        "pr_receipt_put" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            ledger::sweep_now(&mut store)?;
+            let payload = args
+                .get("payload")
+                .filter(|p| p.is_object())
+                .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
+            let mut payload = payload.clone();
+            receipt::check_shape(&payload)?;
+            payload["attested_by"] = json!(client.name);
+            let pr = args
+                .get("pr")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| HubError::Usage("missing argument 'pr'".to_string()))?;
+            receipt::record_pr(&mut store, &worker, &required(&args, "repo")?, pr, &payload)?;
+            return Ok(json!({"ok": true}));
+        }
+        "pr_receipt_latest" => {
+            let pr = args
+                .get("pr")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| HubError::Usage("missing argument 'pr'".to_string()))?;
+            return receipt::latest_pr(&mut store, &required(&args, "repo")?, pr);
+        }
         "claim_holder" => {
             ledger::sweep_now(&mut store)?;
             let name = Resource::parse(&required(&args, "resource")?)?.name;

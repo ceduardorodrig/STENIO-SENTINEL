@@ -120,6 +120,25 @@ fn good() -> Fake {
 /// Runs the path against a fresh ledger; returns the refusal code or `merged`. `extra` names
 /// parts the recorded report must also carry, so a case can prove what the merge record says.
 fn outcome(label: &str, claims: &[&str], forge: &Fake, extra: &[&str]) -> Result<String, String> {
+    outcome_with(
+        label,
+        claims,
+        forge,
+        extra,
+        None,
+        &super::Options::default(),
+    )
+}
+
+/// The same path with an optional blind review already in the ledger and caller options.
+fn outcome_with(
+    label: &str,
+    claims: &[&str],
+    forge: &Fake,
+    extra: &[&str],
+    review: Option<&Value>,
+    options: &super::Options,
+) -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!(
         "stenio-merge-selftest-{}-{label}",
         std::process::id()
@@ -167,8 +186,11 @@ fn outcome(label: &str, claims: &[&str], forge: &Fake, extra: &[&str]) -> Result
             };
             ledger::ask(&mut store, &question)?;
         }
+        if let Some(review) = review {
+            crate::hub::receipt::record_pr(&mut store, &worker, "o/r", 7, review)?;
+        }
         let mut ledger = Ledger::Local(Box::new(store));
-        super::run(&mut ledger, forge, &worker, "o/r", 7, None)?;
+        super::run(&mut ledger, forge, &worker, "o/r", 7, None, options)?;
         let said = ledger.history(Some("o/r"))?["merges"][0]["said"]
             .as_str()
             .unwrap_or_default()
@@ -556,6 +578,144 @@ pub fn cases() -> Vec<(String, bool)> {
             (format!("hub merge: {label} -> {want}"), ok)
         })
         .collect();
+    // GB-522: a blind diff review (Goldfish) of the exact head is judged when present and is the
+    // required gate when the caller or `[merge] require_diff_review` asks for it.
+    let review = |verdict: &str, head: &str| {
+        json!({"stage": "pr-diff", "repo": "o/r", "pr": 7, "head": head,
+            "diff_sha256": "a".repeat(64), "command": ["goldfish", "review"],
+            "exit": if verdict == "pass" { 0 } else { 1 }, "verdict": verdict,
+            "output_sha256": "b".repeat(64), "authoritative": true})
+    };
+    let required = super::Options {
+        require_review: true,
+        ..Default::default()
+    };
+    let reviewed = good();
+    out.push((
+        "hub merge: green CI and a passing pr-diff review merge with no human step".to_string(),
+        outcome_with(
+            "review-pass",
+            REPO,
+            &reviewed,
+            &[],
+            Some(&review("pass", HEAD)),
+            &required,
+        )
+        .as_deref()
+            == Ok("merged")
+            && reviewed.merged.get(),
+    ));
+    let failed = good();
+    out.push((
+        "hub merge: a failing pr-diff review blocks the merge".to_string(),
+        outcome_with(
+            "review-fail",
+            REPO,
+            &failed,
+            &[],
+            Some(&review("fail", HEAD)),
+            &required,
+        )
+        .as_deref()
+            == Ok("review_failed")
+            && !failed.merged.get(),
+    ));
+    let stale = good();
+    out.push((
+        "hub merge: a pr-diff review of another head proves nothing".to_string(),
+        outcome_with(
+            "review-stale",
+            REPO,
+            &stale,
+            &[],
+            Some(&review("pass", &"0".repeat(40))),
+            &required,
+        )
+        .as_deref()
+            == Ok("stale_receipt")
+            && !stale.merged.get(),
+    ));
+    let missing = good();
+    out.push((
+        "hub merge: a required pr-diff review that does not exist refuses".to_string(),
+        outcome_with("review-missing", REPO, &missing, &[], None, &required).as_deref()
+            == Ok("review_missing")
+            && !missing.merged.get(),
+    ));
+    let optional = good();
+    out.push((
+        "hub merge: without the gate a missing review is not invented as a refusal".to_string(),
+        outcome_with(
+            "review-optional",
+            REPO,
+            &optional,
+            &[],
+            None,
+            &super::Options::default(),
+        )
+        .as_deref()
+            == Ok("merged")
+            && optional.merged.get(),
+    ));
+    let guard_grant = || -> Result<bool, Box<dyn std::error::Error>> {
+        let fixture = crate::hub::grant_fixture::Fixture::new()?;
+        fixture.enroll(false, "")?;
+        let mut store = fixture.store()?;
+        let mut cfg = Config::embedded()?;
+        cfg.quota.source.clear();
+        let worker = fixture.worker.clone();
+        ledger::claim(
+            &mut store,
+            &cfg,
+            &ClaimRequest {
+                worker: worker.clone(),
+                resources: vec!["repo:o/r".to_string()],
+                ..ClaimRequest::default()
+            },
+        )?;
+        let mut forge = good();
+        file(&mut forge, "src/gate/policy.toml");
+        let options = super::Options {
+            request_grant: true,
+            grant_for_secs: Some(86_400),
+            grant_for: Some("24h".to_string()),
+            ..super::Options::default()
+        };
+        let first = {
+            let mut ledger = Ledger::Local(Box::new(store));
+            super::run(&mut ledger, &forge, &worker, "o/r", 7, None, &options)
+        };
+        let id = match first {
+            Err(HubError::Refused(refusal)) => {
+                let command = refusal.extra["grant_request"]["command"]
+                    .as_str()
+                    .unwrap_or_default();
+                let expected = format!(
+                    "stenio hub grant request --worker {worker} --act merge.approve \
+                     --pr o/r#7@{HEAD} --for 24h"
+                );
+                let id = refusal.extra["grant"]["grant"].as_str().unwrap_or_default();
+                if !command.contains(&expected) || id.is_empty() {
+                    return Ok(false);
+                }
+                id.to_string()
+            }
+            _ => return Ok(false),
+        };
+        let mut store = fixture.store()?;
+        let doc = store.read(|c| crate::hub::grant::row(c, &id))?.doc;
+        fixture.approve(&mut store, &id, &doc)?;
+        let mut ledger = Ledger::Local(Box::new(store));
+        super::run(&mut ledger, &forge, &worker, "o/r", 7, None, &options)?;
+        Ok(forge.merged.get())
+    };
+    out.push((
+        "hub merge: a protection emits a merge.approve request and merges once signed".to_string(),
+        guard_grant().unwrap_or_else(|e| {
+            eprintln!("hub merge grant case: {e}");
+            false
+        }),
+    ));
     let tags = "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: publish\n";
     let waiting = good();
     out.push((

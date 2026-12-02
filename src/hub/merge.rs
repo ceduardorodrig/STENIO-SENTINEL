@@ -15,10 +15,11 @@
 //! verified head, and records who merged what. Merging is not deploying. Raw merges stay denied by
 //! GATE-MERGE.
 
+use super::config::Config;
 use super::ledger::{self, claims};
 use super::resource::Resource;
 use super::store::{self, NewEvent, Store, append};
-use super::{HubError, HubResult, now_ms, remote};
+use super::{HubError, HubResult, grant, now_ms, receipt, remote};
 use serde_json::{Value, json};
 
 /// The forge as the engine reads it. `Ok(None)` is "there is no such thing" (HTTP 404).
@@ -26,6 +27,10 @@ pub trait Forge {
     fn get(&self, path: &str) -> Result<Option<Value>, String>;
     fn raw(&self, path: &str) -> Result<String, String>;
     fn merge(&self, path: &str, head: &str) -> Result<Value, String>;
+    /// The unified diff of a pull request; a forge that cannot answer falls back to `raw`.
+    fn diff(&self, path: &str) -> Result<String, String> {
+        self.raw(path)
+    }
 }
 
 /// GitHub through the `gh` command of this machine.
@@ -82,6 +87,15 @@ impl Forge for Gh {
             return Err(err);
         }
         serde_json::from_str(&out).map_err(|e| format!("not JSON: {e}"))
+    }
+
+    fn diff(&self, path: &str) -> Result<String, String> {
+        let (ok, out, err) = Self::run(&["-H", "Accept: application/vnd.github.diff", path])?;
+        if ok {
+            Ok(out)
+        } else {
+            Err(format!("{path}: {err}"))
+        }
     }
 }
 
@@ -190,7 +204,7 @@ fn read_pull(forge: &dyn Forge, repo: &str, pr: u64) -> HubResult<Pull> {
 }
 
 /// A name that can go into an API path or query unchanged.
-fn plain(name: &str) -> bool {
+pub(crate) fn plain(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("..")
         && name
@@ -442,7 +456,9 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
                              {head} (the owner runs, at a terminal on their workstation: stenio hub \
                              approve-merge --pr {repo}#{pr}@{head})"
                         ),
-                    ));
+                    )
+                    .with("head", head.clone())
+                    .with("path", path.to_string()));
                 }
                 files.push(path.to_string());
             }
@@ -795,6 +811,26 @@ impl Ledger {
             Ledger::Served(s) => s.call("merges", json!({"repo": repo})),
         }
     }
+
+    /// The newest blind review of a pull request, `None` when it has none.
+    fn review(&mut self, repo: &str, pr: u64) -> HubResult<Option<Value>> {
+        let found = match self {
+            Ledger::Local(store) => receipt::latest_pr(store, repo, pr)?,
+            Ledger::Served(s) => s.call("pr_receipt_latest", json!({"repo": repo, "pr": pr}))?,
+        };
+        Ok(Some(found["receipt"].clone()).filter(|r| !r.is_null()))
+    }
+
+    /// Asks the owner for a signed grant, on this ledger or the declared one.
+    fn grant_request(&mut self, args: Value) -> HubResult<Value> {
+        match self {
+            Ledger::Local(store) => {
+                let args = args.as_object().cloned().unwrap_or_default();
+                grant::request_at(store, &args, now_ms())
+            }
+            Ledger::Served(s) => s.call("grant_request", args),
+        }
+    }
 }
 
 /// The waiting owner questions about this work: they name the pull request number, or its row
@@ -836,6 +872,111 @@ fn owner_warnings(held: &Value, pr: u64, row: Option<&str>) -> Vec<String> {
     out
 }
 
+/// What the caller asks of this merge beyond the verified facts.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Refuse a pull request without a passing blind review (also `[merge] require_diff_review`).
+    pub require_review: bool,
+    /// Ask the owner for the signed grant that lifts a protection or publish refusal.
+    pub request_grant: bool,
+    /// Lifetime of the requested `merge.approve` grant, in seconds.
+    pub grant_for_secs: Option<u64>,
+    /// The same lifetime as the owner reads it in the request command.
+    pub grant_for: Option<String>,
+}
+
+fn human_secs(secs: u64) -> String {
+    if secs > 0 && secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs > 0 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// The exact command the caller (or the agent that reads the refusal) can run to ask the owner
+/// for the approval of this head. Nothing in it is a permission by itself.
+fn grant_suggestion(
+    worker: &str,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    duration: &str,
+    why: &str,
+) -> Value {
+    let pin = format!("{repo}#{pr}@{head}");
+    let reason = format!("merge {repo}#{pr} at {head}: {why}")
+        .replace(['"', '\n', '\r'], "'")
+        .chars()
+        .take(400)
+        .collect::<String>();
+    let command = format!(
+        "stenio hub grant request --worker {worker} --act merge.approve --pr {pin} --for {duration} --reason \"{reason}\""
+    );
+    json!({"act": grant::MERGE, "pull": pin, "head": head, "for": duration,
+        "reason": reason, "command": command})
+}
+
+/// A refusal that a signed owner grant can lift carries the exact request, and requests it when
+/// the caller asked (`--request-grant`). The merge still does not happen until the owner signs.
+fn with_grant(
+    ledger: &mut Ledger,
+    mut error: HubError,
+    worker: &str,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    why: &str,
+    options: &Options,
+) -> HubError {
+    let code = error.code().to_string();
+    if !["guards_itself", "publishes"].contains(&code.as_str()) {
+        return error;
+    }
+    let secs = options.grant_for_secs.unwrap_or(24 * 3600);
+    let duration = options
+        .grant_for
+        .clone()
+        .unwrap_or_else(|| human_secs(secs));
+    let mut request = grant_suggestion(worker, repo, pr, head, &duration, why);
+    if code == "guards_itself"
+        && let Some(command) = request["command"].as_str()
+        && let HubError::Refused(refusal) = &mut error
+    {
+        // The approval lifts exactly this refusal. A publish refusal also gets the request,
+        // but the merge still needs its release: or deploy: claim.
+        refusal.next = command.to_string();
+    }
+    if code == "publishes" {
+        request["note"] = json!(
+            "a merge approval records the owner's approval of this head; a merge that publishes \
+             still needs the release: or deploy: claim of the repository"
+        );
+    }
+    error = error.with("grant_request", request);
+    if options.request_grant {
+        let args = json!({"worker": worker, "act": grant::MERGE,
+            "reason": format!("merge {repo}#{pr} at {head}: {why}"),
+            "for_secs": secs, "pulls": [format!("{repo}#{pr}@{head}")]});
+        match ledger.grant_request(args) {
+            Ok(reply) => error = error.with("grant", reply),
+            Err(e) => error = error.with("grant_error", e.to_json()),
+        }
+    }
+    error
+}
+
+fn next_of(error: HubError, text: impl Into<String>) -> HubError {
+    match error {
+        HubError::Refused(mut refusal) => {
+            refusal.next = text.into();
+            HubError::Refused(refusal)
+        }
+        other => other,
+    }
+}
+
 /// Verify, merge the verified head, record.
 pub fn run(
     ledger: &mut Ledger,
@@ -844,12 +985,14 @@ pub fn run(
     repo: &str,
     pr: u64,
     row: Option<&str>,
+    options: &Options,
 ) -> HubResult<Value> {
     if !(plain(repo) && repo.matches('/').count() == 1 && pr > 0) {
         return Err(HubError::Usage(
             "give --repo owner/name and --pr N".to_string(),
         ));
     }
+    let require_review = options.require_review || Config::load()?.merge.require_diff_review;
     let held = ledger.context(worker, repo)?;
     let approval = held["approvals"]
         .as_array()
@@ -858,19 +1001,77 @@ pub fn run(
         .find(|a| a["pr"].as_u64() == Some(pr))
         .cloned();
     let approved = approval.as_ref().and_then(|a| a["head"].as_str());
-    let seen = verify(forge, repo, pr, approved)?;
+    let seen = match verify(forge, repo, pr, approved) {
+        Ok(seen) => seen,
+        Err(e) => {
+            if e.code() == "guards_itself" {
+                let head = match &e {
+                    HubError::Refused(r) => r
+                        .extra
+                        .get("head")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    _ => String::new(),
+                };
+                let why = match &e {
+                    HubError::Refused(r) => r
+                        .extra
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|p| format!("{p} changes a protection"))
+                        .unwrap_or_else(|| "changes a protection".to_string()),
+                    _ => "changes a protection".to_string(),
+                };
+                return Err(with_grant(
+                    ledger, e, worker, repo, pr, &head, &why, options,
+                ));
+            }
+            return Err(e);
+        }
+    };
     // An approval of an older head settles nothing.
     let approval = approval
         .as_ref()
         .filter(|a| a["head"].as_str() == Some(seen.pull.head.as_str()));
     if !seen.ships.is_empty() && held["release_held"] != true {
-        return Err(refuse(
+        let error = refuse(
             "publishes",
             format!(
                 "merging into {} publishes or deploys, or that cannot be ruled out ({}); it needs the release: or deploy: claim of this repository",
                 seen.pull.base,
                 seen.ships.join("; ")
             ),
+        );
+        return Err(with_grant(
+            ledger,
+            error,
+            worker,
+            repo,
+            pr,
+            &seen.pull.head,
+            "the merge publishes or deploys",
+            options,
+        ));
+    }
+    // The blind review is judged when it exists (a stale or failed one blocks) and, when the
+    // gate is required, it must exist for this exact head.
+    let review = ledger.review(repo, pr)?;
+    if let Some(found) = &review {
+        receipt::judge_pr(found, repo, pr, &seen.pull.head)?;
+    } else if require_review {
+        let command = format!(
+            "stenio hub receipt --stage pr-diff --repo {repo} --pr {pr} -- <reviewer that reads the diff>"
+        );
+        return Err(next_of(
+            refuse(
+                "review_missing",
+                format!(
+                    "{repo}#{pr} has no blind diff-review receipt for head {}",
+                    seen.pull.head
+                ),
+            ),
+            command,
         ));
     }
     let again = read_pull(forge, repo, pr)?;
@@ -893,11 +1094,16 @@ pub fn run(
     // A waiting owner question no longer holds the merge (owner decision, 2026-11-29): the
     // freshest questions are recorded with the merge, so the owner reads what was still open.
     let warnings = owner_warnings(&held, pr, row);
+    let evidence = review.as_ref().map(|r| {
+        json!({"stage": r["stage"], "repo": r["repo"], "pr": r["pr"], "head": r["head"],
+            "diff_sha256": r["diff_sha256"], "verdict": r["verdict"], "command": r["command"],
+            "output_sha256": r["output_sha256"]})
+    });
     let mut body = json!({"repo": repo, "pr": pr, "row": row, "title": seen.pull.title,
         "url": seen.pull.url, "base": seen.pull.base, "head": seen.pull.head,
         "files": seen.pull.files, "paths": seen.files.iter().take(50).collect::<Vec<_>>(),
         "checks": seen.checks, "published_under_claim": seen.ships, "fence": held["fence"],
-        "owner_approval": approval, "warnings": warnings});
+        "owner_approval": approval, "review": evidence, "warnings": warnings});
     ledger.record(worker, repo, "merge_attempt", &body)?;
     let answer = forge
         .merge(&format!("repos/{repo}/pulls/{pr}/merge"), &seen.pull.head)
