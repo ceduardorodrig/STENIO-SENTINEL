@@ -735,6 +735,13 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     } else {
         Some(join(args, &id, &prepared.plan.work)?)
     };
+    let worker = claim.as_ref().map(|(w, _)| w.clone());
+    // The sandbox may end in any way, including a timeout: no claim may outlive it. The guard is
+    // created as soon as the join claimed, so a later refusal cannot leave the claim behind.
+    let mut cleanup = worker.as_deref().map(|worker| ClaimCleanup {
+        worker: worker.to_string(),
+        reason: "run ended".to_string(),
+    });
     if prepared.network == crate::backlog::NetworkProfile::Infrastructure {
         let (worker, fence) = claim
             .as_ref()
@@ -752,12 +759,6 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
             &prepared.queues,
         )?;
     }
-    let worker = claim.as_ref().map(|(w, _)| w.clone());
-    // The sandbox may end in any way, including a timeout: no claim may outlive it.
-    let mut cleanup = worker.as_deref().map(|worker| ClaimCleanup {
-        worker: worker.to_string(),
-        reason: "run ended".to_string(),
-    });
     let manifest = state.join("audit.jsonl");
     append(
         &manifest,
