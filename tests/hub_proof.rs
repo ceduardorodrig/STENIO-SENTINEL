@@ -244,6 +244,63 @@ fn a_receipt_goes_stale_with_the_next_commit_and_a_writing_command_proves_nothin
 }
 
 #[test]
+fn a_content_receipt_of_a_vault_goes_stale_when_a_note_changes() -> Fallible {
+    let f = Fixture::new("vault-receipt")?;
+    let w = f.join("claude")?;
+    // A plain directory, like the Obsidian vault: no Git, and editor state beside the notes.
+    let notes = f.root.join("notes");
+    fs::create_dir_all(notes.join(".obsidian"))?;
+    fs::write(notes.join("session.md"), "one\n")?;
+    fs::write(notes.join(".obsidian/workspace.json"), "panel one")?;
+    let tree = notes.to_str().ok_or("path")?;
+    let receipt = |command: &[&str]| {
+        let mut args = vec![
+            "receipt", "--worker", &w, "--row", "GB-001", "--tree", tree, "--json", "--",
+        ];
+        args.extend_from_slice(command);
+        let out = f.command().arg("hub").args(&args).output()?;
+        let value: Value = serde_json::from_slice(&out.stdout)?;
+        Ok::<_, Box<dyn std::error::Error>>((out.status.code(), value))
+    };
+    f.claim(&w, "row:GB-001")?;
+
+    let (code, green) = receipt(&["true"])?;
+    assert_eq!(
+        (code, &green["vcs"], &green["authoritative"]),
+        (Some(0), &json!("content"), &json!(true)),
+        "{green}"
+    );
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+
+    // Opening or closing the vault must not stale a receipt of the notes it delivered.
+    fs::write(notes.join(".obsidian/workspace.json"), "panel two")?;
+    f.ok(&["closable", "--row", "GB-001"])?;
+
+    // A delivered note that changes makes the receipt stale, here and at close time.
+    fs::write(notes.join("session.md"), "two\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    let (closed, why) = close(&f)?;
+    assert!(!closed && why.contains("stale_receipt"), "{why}");
+
+    // A command that writes into the vault still proves nothing about it.
+    let (code, wrote) = receipt(&["sh", "-c", "echo three > session.md"])?;
+    assert_eq!(
+        (code, &wrote["authoritative"]),
+        (Some(1), &json!(false)),
+        "{wrote}"
+    );
+    f.refused(&["closable", "--row", "GB-001"], "unauthoritative_receipt")?;
+
+    // A receipt of the final tree closes the row again.
+    let (code, green) = receipt(&["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+    Ok(())
+}
+
+#[test]
 fn a_planted_token_and_a_hidden_character_are_refused_and_nothing_is_stored() -> Fallible {
     let f = Fixture::new("hygiene")?;
     let w = f.join("claude")?;

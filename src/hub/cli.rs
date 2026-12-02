@@ -351,7 +351,10 @@ enum Cmd {
         stage: String,
         #[arg(long, help = "tree: the row the proof belongs to")]
         row: Option<String>,
-        #[arg(long, help = "Git checkout the command runs in")]
+        #[arg(
+            long,
+            help = "Tree the command runs in: a Git checkout or a plain directory"
+        )]
         tree: Option<std::path::PathBuf>,
         #[arg(long, help = "pr-diff: owner/name")]
         repo: Option<String>,
