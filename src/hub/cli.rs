@@ -369,7 +369,10 @@ enum Cmd {
             help = "pr-diff: diff file, or `-` for the input (default: read from the forge)"
         )]
         diff: Option<std::path::PathBuf>,
-        #[arg(long, help = "Verdict of the review stage (default: pass on exit 0, else fail)")]
+        #[arg(
+            long,
+            help = "Verdict of the review stage (default: pass on exit 0, else fail)"
+        )]
         verdict: Option<String>,
         #[arg(long, help = "Spec file to pin to (default: the row's requires_spec)")]
         spec: Option<std::path::PathBuf>,
@@ -627,12 +630,16 @@ fn record_receipt(
             receipt::run_pr_diff(book, worker, repo, pr, tree, head, diff, verdict, command)
         }
         other => {
-            let row =
-                row.ok_or_else(|| HubError::Usage("--row is required for tree/spec receipts".into()))?;
-            let tree =
-                tree.ok_or_else(|| HubError::Usage("--tree is required for tree/spec receipts".into()))?;
+            let row = row.ok_or_else(|| {
+                HubError::Usage("--row is required for tree/spec receipts".into())
+            })?;
+            let tree = tree.ok_or_else(|| {
+                HubError::Usage("--tree is required for tree/spec receipts".into())
+            })?;
             let stage_arg = if other == "tree" { None } else { Some(other) };
-            receipt::run(book, worker, row, tree, command, stage_arg, verdict, spec_file)
+            receipt::run(
+                book, worker, row, tree, command, stage_arg, verdict, spec_file,
+            )
         }
     }
 }
