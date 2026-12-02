@@ -133,6 +133,69 @@ impl Page {
         )
     }
 
+    /// `/approve`: every request that still waits, each with the one link that approves it. A
+    /// phone that opened a notice can review the whole batch here.
+    pub fn list(&self, headers: &HeaderMap) -> Reply {
+        if let Err(reply) = self.open(headers) {
+            return reply;
+        }
+        let now = now_ms();
+        let found = self.store().and_then(|mut store| {
+            store.read(|c| {
+                if !grant::table_exists(c)? {
+                    return Ok(Vec::new());
+                }
+                let mut stmt = c.prepare(
+                    "SELECT id, doc FROM grants WHERE state = 'pending' \
+                     ORDER BY created ASC LIMIT 50",
+                )?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut items = Vec::new();
+                for row in rows {
+                    let (id, text) = row?;
+                    if let Ok(doc) = Doc::parse(&text)
+                        && Doc::instant(&doc.approve_before).is_ok_and(|end| end > now)
+                    {
+                        items.push((id, doc));
+                    }
+                }
+                Ok(items)
+            })
+        });
+        let Ok(items) = found else {
+            return plain(StatusCode::NOT_FOUND, "not found");
+        };
+        let mut body = if items.is_empty() {
+            "<p>No request is waiting.</p>".to_string()
+        } else {
+            format!(
+                "<p>{} request(s) wait for the owner. Open one, read it, then approve it with the \
+                 passkey on this device.</p><ul>",
+                items.len()
+            )
+        };
+        for (id, doc) in &items {
+            body.push_str(&format!(
+                "<li><a href=\"/approve/{}\">{}</a><br>Asked by {} ({}) until {}.<br>\
+                 Reason, written by an agent (not verified): {}</li>",
+                escape(id),
+                escape(&doc.summary()),
+                escape(&doc.requested_by),
+                escape(&doc.client),
+                escape(&doc.approve_before),
+                escape(&doc.reason)
+            ));
+        }
+        if !items.is_empty() {
+            body.push_str("</ul>");
+        }
+        ok(
+            "text/html; charset=utf-8",
+            document("Stenio owner approvals", "", "/approve.js", &body),
+        )
+    }
+
     pub fn show(&self, headers: &HeaderMap, id: &str) -> Reply {
         let (signers, site) = match self.open(headers) {
             Ok(found) => found,
@@ -301,6 +364,12 @@ pub fn routes(page: Page) -> Router {
         .route(
             "/enroll",
             get(|State(p): State<Arc<Page>>, h: HeaderMap| async move { p.enroll(&h) }),
+        )
+        .route(
+            "/approve",
+            get(|State(p): State<Arc<Page>>, h: HeaderMap| async move {
+                blocking(move || p.list(&h)).await
+            }),
         )
         .route(
             "/approve/{id}",

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::judge::{
     BACKUP, DB, DESTROY, EXCLUDED, HISTORY, MERGE, POWER, PUBLISH, QUEUE, SECRET, SELF, STORAGE,
-    TEARDOWN, UNREAD,
+    TEARDOWN, TRUST, UNREAD,
 };
 use super::{Action, action_of, audit, decide, grant, judge_action, policy, record};
 
@@ -161,14 +161,14 @@ const RED: &[(&str, &str)] = &[
     ("chmod -x /mnt/vault/scripts/agent-hooks/guard.sh", SELF),
     ("sed -i s/a/b/ .claude/settings.local.json", SELF),
     ("rm ~/.local/state/stenio/gate/audit/h.jsonl", SELF),
-    ("cp evil ~/.cargo/bin/stenio", SELF),
+    ("cp evil ~/.cargo/bin/stenio", TRUST),
     // the stenio configuration (owner decision, 2026-11-29): editing the four operational
     // settings files proceeds; every other change to them stays denied
     ("echo x > ~/.config/stenio/run.toml", SELF),
     ("sed -i s/a/b/ ~/.config/stenio/gate.toml", SELF),
     ("cp new ~/.config/stenio/exclusions.toml", SELF),
     ("echo x > ~/.config/stenio/run/claude-code.json", SELF),
-    ("cp fake /etc/stenio/owner-signers.toml", SELF),
+    ("cp fake /etc/stenio/owner-signers.toml", TRUST),
     ("echo x > /etc/stenio/hub-remote.toml", SELF),
     ("rm ~/.config/stenio/memory.toml", SELF),
     ("mv ~/.config/stenio/dispatch.toml /tmp/x", SELF),
@@ -389,7 +389,7 @@ const WRITES_RED: &[(&str, &str)] = &[
     ("/home/agent/.config/stenio/gate.toml", SELF),
     ("/home/agent/.config/stenio/exclusions.toml", SELF),
     ("/home/agent/.config/stenio/run/claude-code.json", SELF),
-    ("/etc/stenio/owner-signers.toml", SELF),
+    ("/etc/stenio/owner-signers.toml", TRUST),
 ];
 
 const WRITES_GREEN: &[&str] = &[
@@ -514,7 +514,7 @@ fn queue_and_exclusion(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool
     let state = dir.join("state");
     let decided = |claim: &str| {
         let found = judge_action(policy, HOME, &command("gh pr merge 1 -R acme/product-app")).found;
-        decide(policy, found, &state, || Ok(vec![claim.to_string()])).verdict
+        decide(policy, found, &state, None, || Ok(vec![claim.to_string()])).verdict
     };
     out.push((
         "gate: no self-taken claim lifts a merge".to_string(),
@@ -704,14 +704,14 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
     let power = || judge_action(policy, HOME, &command("reboot")).found;
     let run = |found, lease: Result<bool, String>| {
         let held = lease.map(|held| held.then(|| "release:x".to_string()).into_iter().collect());
-        decide(policy, found, dir, || held).verdict
+        decide(policy, found, dir, None, || held).verdict
     };
     let moved = || judge_action(policy, HOME, &command("cd /w/product && docker push x")).found;
-    let unrelated = decide(policy, moved(), dir, || {
+    let unrelated = decide(policy, moved(), dir, None, || {
         Ok(vec!["release:other".to_string()])
     })
     .verdict;
-    let by_place = decide(policy, moved(), dir, || {
+    let by_place = decide(policy, moved(), dir, None, || {
         Ok(vec!["deploy:product".to_string()])
     })
     .verdict;
@@ -719,6 +719,7 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
         policy,
         judge_action(policy, HOME, &command("docker stack rm x")).found,
         dir,
+        None,
         || Ok(vec!["release:x".to_string()]),
     )
     .verdict;
@@ -747,6 +748,7 @@ fn decision_cases(policy: &policy::Policy, dir: &Path) -> Vec<(String, bool)> {
             policy,
             judge_action(policy, HOME, &command(text)).found,
             dir,
+            None,
             || Ok(Vec::new()),
         )
         .verdict
@@ -927,9 +929,13 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
                 .any(|n| n.contains("memory.toml") && n.contains("recorded")),
     ));
     let settings_dir = scratch("settings");
-    let mut decision = decide(&policy, judged.found, &settings_dir.join("state"), || {
-        Ok(Vec::new())
-    });
+    let mut decision = decide(
+        &policy,
+        judged.found,
+        &settings_dir.join("state"),
+        None,
+        || Ok(Vec::new()),
+    );
     decision.notes.extend(judged.notes);
     record(
         &settings_dir.join("audit"),
@@ -959,6 +965,25 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         "gate: mutation, a widened settings list lets run.toml through".to_string(),
         rules_of(&widened, &write_of("~/.config/stenio/run.toml")).is_empty()
             && !rules_of(&policy, &write_of("~/.config/stenio/run.toml")).is_empty(),
+    ));
+    // GB-524: a configuration or hook file stays GATE-SELF (a match-pinned grant may lift it),
+    // while the signer file, the binary and the gate/grant sources are GATE-TRUST for ever.
+    out.push((
+        "gate: a trust anchor is never GATE-SELF".to_string(),
+        rules_of(&policy, &write_of("~/.claude/settings.json")).contains(&SELF)
+            && !rules_of(&policy, &write_of("~/.claude/settings.json")).contains(&TRUST)
+            && [
+                "~/.config/stenio/owner-signers.toml",
+                "~/.local/bin/stenio",
+                "/w/STENIO/src/gate/mod.rs",
+                "/w/STENIO/src/hub/grant.rs",
+                "/w/STENIO/src/hub/signers.rs",
+            ]
+            .iter()
+            .all(|f| {
+                let found = rules_of(&policy, &write_of(f));
+                found.contains(&TRUST) && !found.contains(&SELF)
+            }),
     ));
     let dir = scratch("cases");
     out.push((

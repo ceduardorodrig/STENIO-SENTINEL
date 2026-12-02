@@ -77,8 +77,13 @@ and be writable by root only.
 
     stenio hub grant request --worker <id> --act quota.override --account <a> --for 4h --reason <why>
     stenio hub grant request --worker <id> --act question.answer --question <n> --answer <text> --reason <why>
+    stenio hub grant request --worker <id> --act question.dismiss --question <n> --reason <why>
     stenio hub grant request --worker <id> --act row.reset_attempts --row <ID> --reason <why>
     stenio hub grant request --worker <id> --act gate.override --rule GATE-... --match <text> --for 30m --reason <why>
+    stenio hub grant request --worker <id> --act gate.session --rule GATE-... --session <id> --match <text> --for 30m --reason <why>
+    stenio hub grant request --worker <id> --act backlog.adopt --queue GB --path <root> --reason <why>
+    stenio hub grant request --worker <id> --act backlog.close_unverified --row <ID> --reason <why>
+    stenio hub grant request --worker <id> --act dispatch.resume --reason <why>
     stenio hub grant request --worker <id> --act release.without_lease --release <name> --tag <tag> --commit <sha> --reason <why>
     stenio hub grant status [<grant id>]
     stenio hub grant install <grant id>           (an approved gate.override, on its host)

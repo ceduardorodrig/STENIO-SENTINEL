@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use crate::hub::grant::{Doc, GATE, GATE_MAX_SECS, NEVER_GRANTABLE};
+use crate::hub::grant::{Doc, GATE, GATE_MAX_SECS, GATE_SESSION, NEVER_GRANTABLE};
 use crate::hub::signers::{Loaded, Proof, Trust, When};
 use crate::hub::{HubError, HubResult, now_ms};
 
@@ -27,13 +27,67 @@ pub fn file(state: &Path) -> PathBuf {
     state.join("overrides.jsonl")
 }
 
+/// Files no grant may ever cover: the signer file, the engine binary, the gate engine and the
+/// grant, signer, owner, merge, hook and guard modules. Matched on path components, so a copied
+/// checkout of the engine is protected too.
+pub fn is_trust_anchor(path: &Path) -> bool {
+    let names: Vec<String> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(last) = names.last() else {
+        return false;
+    };
+    if last == "owner-signers.toml" {
+        return true;
+    }
+    if last == "stenio"
+        && names.len() >= 2
+        && ["bin", "sbin"].contains(&names[names.len() - 2].as_str())
+    {
+        return true;
+    }
+    if names.windows(2).any(|w| w[0] == "src" && w[1] == "gate") {
+        return true;
+    }
+    if names.windows(2).any(|w| w[0] == "src" && w[1] == "hub")
+        && [
+            "grant.rs",
+            "signers.rs",
+            "owner.rs",
+            "merge.rs",
+            "hooks.rs",
+            "guard.rs",
+        ]
+        .contains(&last.as_str())
+    {
+        return true;
+    }
+    false
+}
+
 /// An override that covers the action. A signed grant is verified again every time. A record
 /// typed at a terminal counts only while this host does not require signed grants.
+#[cfg(test)]
 pub fn covering(trust: &Trust, state: &Path, rule: &str, subject: &str, now: i64) -> Option<Grant> {
+    covering_session(trust, state, rule, subject, None, now)
+}
+
+/// The same, for an action of one harness session: only a `gate.session` grant signed for that
+/// session covers it.
+pub fn covering_session(
+    trust: &Trust,
+    state: &Path,
+    rule: &str,
+    subject: &str,
+    session: Option<&str>,
+    now: i64,
+) -> Option<Grant> {
     let typed = (!required(trust, state, now))
         .then(|| typed_covering(state, rule, subject, now))
         .flatten();
-    typed.or_else(|| signed_covering(trust, state, rule, subject, now))
+    typed.or_else(|| signed_covering(trust, state, rule, subject, session, now))
 }
 
 fn records(state: &Path, rule: &str) -> Vec<Grant> {
@@ -104,7 +158,7 @@ fn verify(trust: &Trust, signed: &Signed, now: i64) -> Result<Doc, String> {
     };
     signers.verify(signed.doc.as_bytes(), &signed.proof, When::Now(now))?;
     let doc = Doc::parse(&signed.doc)?;
-    if doc.act != GATE {
+    if doc.act != GATE && doc.act != GATE_SESSION {
         return Err(format!(
             "it is a grant for {}, not a gate override",
             doc.act
@@ -113,8 +167,14 @@ fn verify(trust: &Trust, signed: &Signed, now: i64) -> Result<Doc, String> {
     if doc.text("host") != super::audit::host_name() {
         return Err(format!("it was signed for host {}", doc.text("host")));
     }
+    if doc.text("rule").is_empty() || !super::is_rule(doc.text("rule")) {
+        return Err(format!("{} is not a gate rule", doc.text("rule")));
+    }
     if NEVER_GRANTABLE.contains(&doc.text("rule")) || doc.text("match").chars().count() < 4 {
         return Err("no grant covers that".to_string());
+    }
+    if doc.act == GATE_SESSION && doc.text("session").trim().is_empty() {
+        return Err("a session grant names no session".to_string());
     }
     if doc.until(GATE_MAX_SECS)? <= now {
         return Err("it is over".to_string());
@@ -127,6 +187,7 @@ fn signed_covering(
     state: &Path,
     rule: &str,
     subject: &str,
+    session: Option<&str>,
     now: i64,
 ) -> Option<Grant> {
     let text = std::fs::read_to_string(signed_file(state)).ok()?;
@@ -139,7 +200,13 @@ fn signed_covering(
             let at = Doc::instant(&doc.created).ok()?;
             // A revocation (`--for 0`) made after the request ends it.
             let withdrawn = revoked.iter().any(|g| g.until == 0 && g.at >= at);
-            let covers = doc.text("rule") == rule && subject.contains(doc.text("match"));
+            let in_session = match doc.act.as_str() {
+                GATE => true,
+                GATE_SESSION => session == Some(doc.text("session")),
+                _ => false,
+            };
+            let covers =
+                in_session && doc.text("rule") == rule && subject.contains(doc.text("match"));
             (covers && !withdrawn).then(|| Grant {
                 rule: rule.to_string(),
                 until: doc.until(GATE_MAX_SECS).unwrap_or_default(),
@@ -190,6 +257,73 @@ impl Prepared {
             .map_err(|e| HubError::Store(format!("cannot store the override: {e}")))?;
         Ok(json!({"ok": true, "installed": self.summary}))
     }
+}
+
+/// How often the gate asks the ledger for approved grants. A denial is rare; the wait keeps a
+/// hook that runs on every tool call from becoming a ledger poll.
+const SYNC_EVERY_MS: i64 = 15_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Bundles a test hands to the sync path instead of a ledger.
+    static TEST_SOURCE: std::cell::RefCell<Option<Vec<Value>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_source(items: Vec<Value>) {
+    TEST_SOURCE.with(|cell| *cell.borrow_mut() = Some(items));
+}
+
+fn install(items: &[Value], trust: &Trust, state: &Path, consume: bool) -> usize {
+    let mut installed = 0;
+    for item in items {
+        let id = item["id"].as_str().unwrap_or_default();
+        let bundle = json!({"doc": item["doc"], "proof": item["proof"]});
+        let Ok(prepared) = prepare(trust, state, &bundle) else {
+            continue;
+        };
+        if consume && crate::hub::grant::declared("grant_consume", json!({"id": id})).is_err() {
+            continue;
+        }
+        if prepared.write().is_ok() {
+            installed += 1;
+        }
+    }
+    installed
+}
+
+/// Installs the approved `gate.override` and `gate.session` grants the ledger holds for this
+/// host (and this session) before the gate refuses a rule. Called from `decide`. Quiet on
+/// failure: a gate that cannot reach the ledger still refuses exactly as before.
+pub fn sync_approved(trust: &Trust, state: &Path, session: Option<&str>, now: i64) -> usize {
+    if !required(trust, state, now) {
+        return 0;
+    }
+    #[cfg(test)]
+    if let Some(items) = TEST_SOURCE.with(|cell| cell.borrow_mut().take()) {
+        return install(&items, trust, state, false);
+    }
+    let stamp = state.join("sync-at");
+    if let Ok(text) = std::fs::read_to_string(&stamp)
+        && let Ok(at) = text.trim().parse::<i64>()
+        && now - at < SYNC_EVERY_MS
+    {
+        return 0;
+    }
+    if let Err(e) =
+        std::fs::create_dir_all(state).and_then(|()| std::fs::write(&stamp, now.to_string()))
+    {
+        eprintln!("stenio gate: cannot record the grant sync time: {e}");
+    }
+    let reply = match crate::hub::grant::declared(
+        "grant_gate_sync",
+        json!({"host": super::audit::host_name(), "session": session}),
+    ) {
+        Ok(reply) => reply,
+        Err(_) => return 0,
+    };
+    let items = reply["items"].as_array().cloned().unwrap_or_default();
+    install(&items, trust, state, true)
 }
 
 pub fn store(state: &Path, grant: &Grant) -> std::io::Result<()> {

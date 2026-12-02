@@ -11,7 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::approve::Page;
-use super::grant::{self, ANSWER, GATE, QUOTA, RELEASE, RESET};
+use super::grant::{
+    self, ADOPT, ANSWER, CLOSE_UNVERIFIED, DISMISS, GATE, GATE_SESSION, QUOTA, RELEASE, RESET,
+    RESUME,
+};
 use super::grant_fixture::{
     Assertion, Fixture, ORIGIN, code, passkey_public, set_mode, ssh_entry, ssh_key, ssh_sign,
 };
@@ -147,6 +150,60 @@ fn g4_a_signed_grant_applies_each_ledger_act() -> Outcome {
     );
     let report = clean(&mut store)?;
     assert_eq!(report["ok"], true, "{report}");
+    Ok(())
+}
+
+/// GB-524: the owner may sign a dismissal, and the question ends as dismissed (never answered).
+#[test]
+fn a_signed_grant_dismisses_a_question() -> Outcome {
+    let f = Fixture::new()?;
+    let mut store = f.store()?;
+    f.enroll(true, "")?;
+    let q = ask(&f, &mut store)?;
+    let (id, doc) = f.request(&mut store, json!({"act": DISMISS, "question": q}), now_ms())?;
+    assert!(doc.contains("question.dismiss"));
+    f.approve(&mut store, &id, &doc)?;
+    let state: String = store.read(|c| {
+        Ok(
+            c.query_row("SELECT state FROM questions WHERE id = ?1", [q], |r| {
+                r.get(0)
+            })?,
+        )
+    })?;
+    assert_eq!(state, "dismissed");
+    assert_eq!(clean(&mut store)?["ok"], true);
+    Ok(())
+}
+
+/// GB-524: the four owner acts that had no grant path are requestable, signed and kept approved
+/// for the host-side command that uses them.
+#[test]
+fn the_missing_owner_acts_have_a_signed_request() -> Outcome {
+    let f = Fixture::new()?;
+    let mut store = f.store()?;
+    f.enroll(true, "")?;
+    let requests = [
+        json!({"act": ADOPT, "queue": "GB", "path": "/vault", "host": "h"}),
+        json!({"act": CLOSE_UNVERIFIED, "row": "GB-1"}),
+        json!({"act": RESUME, "host": "h"}),
+    ];
+    for ask in requests {
+        let act = ask["act"].as_str().unwrap_or_default().to_string();
+        let (id, doc) = f.request(&mut store, ask, now_ms())?;
+        assert!(doc.contains(&act), "{doc}");
+        let done = f.approve(&mut store, &id, &doc)?;
+        assert_eq!(done["state"], "approved", "{act}: {done}");
+    }
+    // A gate.session grant names the session in the signed bytes and carries no rule of its own.
+    let (id, doc) = f.request(
+        &mut store,
+        json!({"act": GATE_SESSION, "rule": "GATE-SELF", "session": "ses-1",
+            "match": "settings.json", "host": crate::gate::this_host(), "for_secs": 600}),
+        now_ms(),
+    )?;
+    assert!(doc.contains("gate.session") && doc.contains("ses-1"));
+    let done = f.approve(&mut store, &id, &doc)?;
+    assert_eq!(done["state"], "approved", "{done}");
     Ok(())
 }
 
@@ -790,6 +847,92 @@ fn the_gate_honours_only_a_verified_override_once_enforced() -> Outcome {
     Ok(())
 }
 
+/// GB-524: `gate::decide` installs an approved grant from the ledger before it refuses, a
+/// match-pinned GATE-SELF grant lifts a configuration edit, and a trust anchor stays refused. A
+/// `gate.session` grant covers only the session it names.
+#[test]
+fn an_approved_gate_grant_is_installed_before_the_refusal() -> Outcome {
+    let f = Fixture::new()?;
+    let mut store = f.store()?;
+    f.enroll(true, "")?;
+    let trust = f.trust()?;
+    let rule = "GATE-SELF";
+    let subject = "write to /home/agent/.claude/settings.json";
+    let ask = json!({"act": GATE, "rule": rule, "match": "settings.json",
+        "host": crate::gate::this_host(), "for_secs": 600});
+    let (id, doc) = f.request(&mut store, ask, now_ms())?;
+    f.approve(&mut store, &id, &doc)?;
+    let bundle = grant::operate(&mut store, "grant_bundle", &args(json!({"id": id})))?;
+    let state = f.dir.join("gate-auto");
+    gate::approved(vec![
+        json!({"id": id, "doc": bundle["doc"], "proof": bundle["proof"]}),
+    ]);
+    assert_eq!(
+        gate::verdict(&trust, &state, rule, subject, None),
+        "override"
+    );
+    assert!(state.join("signed-overrides.jsonl").is_file());
+    assert!(gate::covers(&trust, &state, rule, subject, now_ms()));
+
+    // The trust anchors are not grantable at all, and a GATE-SELF grant never covers one.
+    assert_eq!(
+        code(f.request(
+            &mut store,
+            json!({"act": GATE, "rule": "GATE-TRUST", "match": "src/gate/mod.rs",
+                "host": crate::gate::this_host(), "for_secs": 60}),
+            now_ms()
+        )),
+        "never_grantable"
+    );
+    assert!(!gate::covers(
+        &trust,
+        &state,
+        "GATE-TRUST",
+        "write to /w/STENIO/src/gate/mod.rs",
+        now_ms()
+    ));
+
+    // A session grant is installed the same way and covers only its own session.
+    let ask = json!({"act": GATE_SESSION, "rule": rule, "match": "settings.json",
+        "session": "ses-42", "host": crate::gate::this_host(), "for_secs": 600});
+    let (id, doc) = f.request(&mut store, ask, now_ms())?;
+    f.approve(&mut store, &id, &doc)?;
+    let bundle = grant::operate(&mut store, "grant_bundle", &args(json!({"id": id})))?;
+    let session_state = f.dir.join("gate-session");
+    gate::approved(vec![
+        json!({"id": id, "doc": bundle["doc"], "proof": bundle["proof"]}),
+    ]);
+    assert_eq!(
+        gate::verdict(&trust, &session_state, rule, subject, Some("ses-42")),
+        "override"
+    );
+    assert!(gate::covers_session(
+        &trust,
+        &session_state,
+        rule,
+        subject,
+        Some("ses-42"),
+        now_ms()
+    ));
+    assert!(!gate::covers_session(
+        &trust,
+        &session_state,
+        rule,
+        subject,
+        Some("ses-other"),
+        now_ms()
+    ));
+    assert!(!gate::covers_session(
+        &trust,
+        &session_state,
+        rule,
+        subject,
+        None,
+        now_ms()
+    ));
+    Ok(())
+}
+
 /// A release grant names one release, tag and commit, and is used once.
 #[test]
 fn a_release_grant_covers_one_commit_once() -> Outcome {
@@ -898,6 +1041,40 @@ fn the_approval_page_accepts_only_a_signed_answer() -> Outcome {
         .filter(|s| *s == StatusCode::TOO_MANY_REQUESTS)
         .count();
     assert!(flood >= 20, "{flood}");
+    Ok(())
+}
+
+/// GB-524: `GET /approve` lists every waiting request with its one-click approval link.
+#[test]
+fn the_approval_index_lists_pending_grants() -> Outcome {
+    let f = Fixture::new()?;
+    let mut store = f.store()?;
+    let page = Page::new(f.db(), vec!["hub.test".to_string()], f.trust()?);
+    let good = headers("hub.test", Some(ORIGIN))?;
+    assert_eq!(page.list(&good).status, StatusCode::NOT_FOUND);
+    f.enroll(false, "")?;
+    assert_eq!(page.list(&good).status, StatusCode::OK);
+    assert!(page.list(&good).body.contains("No request is waiting"));
+    let (first, _) = f.quota_request(&mut store, "a")?;
+    let (second, _) = f.quota_request(&mut store, "b")?;
+    let listed = page.list(&good);
+    assert_eq!(listed.status, StatusCode::OK);
+    assert!(
+        listed.body.contains(&format!("/approve/{first}")),
+        "{}",
+        listed.body
+    );
+    assert!(listed.body.contains(&format!("/approve/{second}")));
+    assert!(listed.body.contains("account a") && listed.body.contains("account b"));
+    grant::operate(&mut store, "grant_reject", &args(json!({"id": first})))?;
+    let after = page.list(&good);
+    assert!(!after.body.contains(&format!("/approve/{first}")));
+    assert!(after.body.contains(&format!("/approve/{second}")));
+    let elsewhere = headers("evil.test", Some(ORIGIN))?;
+    assert_eq!(
+        page.list(&elsewhere).status,
+        StatusCode::MISDIRECTED_REQUEST
+    );
     Ok(())
 }
 

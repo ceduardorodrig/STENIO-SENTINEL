@@ -12,8 +12,9 @@ const GUIDE: &str = include_str!("owner-grants.md");
 
 #[derive(Args, Debug)]
 pub struct RequestArgs {
-    /// quota.override, question.answer, row.reset_attempts, gate.override,
-    /// release.without_lease or merge.approve
+    /// quota.override, question.answer, question.dismiss, row.reset_attempts, gate.override,
+    /// gate.session, release.without_lease, merge.approve, backlog.adopt,
+    /// backlog.close_unverified or dispatch.resume
     #[arg(long)]
     act: String,
     /// Why, shown to the owner as text written by an agent
@@ -48,6 +49,12 @@ pub struct RequestArgs {
     matching: Option<String>,
     #[arg(long, help = "gate.override: the host (default: this one)")]
     host: Option<String>,
+    #[arg(long, help = "gate.session: the harness session id")]
+    session: Option<String>,
+    #[arg(long, help = "backlog.adopt: the queue prefix (default: every queue)")]
+    queue: Option<String>,
+    #[arg(long, help = "backlog.adopt: the vault or repository root")]
+    path: Option<String>,
     #[arg(long, help = "release.without_lease: the release name")]
     release: Option<String>,
     #[arg(long, help = "release.without_lease: the tag")]
@@ -108,6 +115,9 @@ impl GrantCmd {
                     rule,
                     matching,
                     host,
+                    session,
+                    queue,
+                    path,
                     release,
                     tag,
                     commit,
@@ -116,13 +126,22 @@ impl GrantCmd {
                 let worker = config::worker_or_env(worker.as_deref())
                     .ok_or_else(|| usage("give --worker".to_string()))?;
                 let for_secs = duration.as_deref().map(super::cli::parse_ttl).transpose()?;
-                let host =
-                    host.or_else(|| (act == super::grant::GATE).then(crate::gate::this_host));
+                let host = host.or_else(|| {
+                    [
+                        super::grant::GATE,
+                        super::grant::GATE_SESSION,
+                        super::grant::ADOPT,
+                        super::grant::RESUME,
+                    ]
+                    .contains(&act.as_str())
+                    .then(crate::gate::this_host)
+                });
                 send(
                     "grant_request",
                     json!({"worker": worker, "act": act, "reason": reason, "account": account,
                         "for_secs": for_secs, "question": question, "answer": answer,
                         "row": row, "rule": rule, "match": matching, "host": host,
+                        "session": session, "queue": queue, "path": path,
                         "release": release, "tag": tag, "commit": commit,
                         "pulls": (!pulls.is_empty()).then_some(pulls)}),
                 )

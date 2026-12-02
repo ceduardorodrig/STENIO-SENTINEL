@@ -25,8 +25,8 @@ const PENDING_TOTAL: i64 = 10;
 const UNAPPROVED_PER_DAY: i64 = 20;
 const DAY_MS: i64 = 24 * 3600 * 1000;
 pub const GATE_MAX_SECS: i64 = 3600;
-/// Rules no grant lifts: the guard itself and secrets.
-pub const NEVER_GRANTABLE: [&str; 2] = ["GATE-SELF", "GATE-SECRET"];
+/// Rules no grant lifts: the trust anchors of the gate and secrets.
+pub const NEVER_GRANTABLE: [&str; 2] = ["GATE-TRUST", "GATE-SECRET"];
 const REASON_CHARS: usize = 400;
 const ANSWER_CHARS: usize = 2000;
 /// The ledger sequence from which owner acts need a grant.
@@ -34,10 +34,15 @@ const LATCH: &str = "grants_required";
 
 pub const QUOTA: &str = "quota.override";
 pub const ANSWER: &str = "question.answer";
+pub const DISMISS: &str = "question.dismiss";
 pub const RESET: &str = "row.reset_attempts";
 pub const GATE: &str = "gate.override";
+pub const GATE_SESSION: &str = "gate.session";
 pub const RELEASE: &str = "release.without_lease";
 pub const MERGE: &str = "merge.approve";
+pub const ADOPT: &str = "backlog.adopt";
+pub const CLOSE_UNVERIFIED: &str = "backlog.close_unverified";
+pub const RESUME: &str = "dispatch.resume";
 const MERGE_PULLS: usize = 20;
 
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS grants(
@@ -118,6 +123,11 @@ impl Doc {
                 self.params.get("question").unwrap_or(&Value::Null),
                 self.text("answer")
             ),
+            DISMISS => format!(
+                "Dismiss question {}: {}",
+                self.params.get("question").unwrap_or(&Value::Null),
+                self.reason
+            ),
             RESET => format!(
                 "Give row {} a new attempt budget ({} used)",
                 self.text("row"),
@@ -129,6 +139,33 @@ impl Doc {
                 self.text("host"),
                 self.text("until"),
                 self.text("match")
+            ),
+            GATE_SESSION => format!(
+                "Lift gate rule {} in session {} on host {} until {}, only for actions that \
+                 contain: {}",
+                self.text("rule"),
+                self.text("session"),
+                self.text("host"),
+                self.text("until"),
+                self.text("match")
+            ),
+            ADOPT => format!(
+                "Accept the changed {} queue file at {} on host {}",
+                if self.text("queue").is_empty() {
+                    "every"
+                } else {
+                    self.text("queue")
+                },
+                self.text("path"),
+                self.text("host")
+            ),
+            CLOSE_UNVERIFIED => format!(
+                "Close row {} as resolved without a replay receipt",
+                self.text("row")
+            ),
+            RESUME => format!(
+                "Turn the dispatcher's stop switch off on host {}",
+                self.text("host")
             ),
             RELEASE => format!(
                 "Release {} tag {} (commit {}) without the release claim",
@@ -231,7 +268,7 @@ pub fn notice_unsigned(store: &Store, what: &str) {
     }
 }
 
-fn table_exists(conn: &Connection) -> HubResult<bool> {
+pub(super) fn table_exists(conn: &Connection) -> HubResult<bool> {
     Ok(conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grants'",
@@ -275,6 +312,22 @@ fn limited<'a>(args: &'a Map<String, Value>, key: &str, max: usize) -> HubResult
     if value.chars().count() > max {
         return Err(HubError::Usage(format!(
             "'{key}' is longer than {max} characters"
+        )));
+    }
+    Ok(value)
+}
+
+/// An optional queue prefix: empty (every queue), or letters and digits.
+fn finite(args: &Map<String, Value>, key: &str, max: usize) -> HubResult<String> {
+    let value = args
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    if value.len() > max || !value.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(HubError::Usage(format!(
+            "'{key}' must be letters and digits, at most {max}"
         )));
     }
     Ok(value)
@@ -324,12 +377,39 @@ fn scope(
                 json!(limited(args, "answer", ANSWER_CHARS)?),
             );
         }
+        DISMISS => {
+            let id = args
+                .get("question")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| HubError::Usage("missing argument 'question'".to_string()))?;
+            let (sha, _, state) = question_digest(conn, id)?;
+            if !["waiting", "defaulted", "retired"].contains(&state.as_str()) {
+                return Err(HubError::refused(
+                    "answered",
+                    format!("question {id} is already {state}"),
+                    "stenio hub questions",
+                ));
+            }
+            p.insert("question".into(), json!(id));
+            p.insert("question_sha256".into(), json!(sha));
+        }
         RESET => {
             let row = resource::row_id(given(args, "row")?)?;
             p.insert("attempts".into(), json!(ledger::row_attempts(conn, &row)?));
             p.insert("row".into(), json!(row));
         }
-        GATE => {
+        ADOPT => {
+            p.insert("queue".into(), json!(finite(args, "queue", 8)?));
+            p.insert("path".into(), json!(limited(args, "path", 400)?));
+            p.insert("host".into(), json!(limited(args, "host", 80)?));
+        }
+        CLOSE_UNVERIFIED => {
+            p.insert("row".into(), json!(resource::row_id(given(args, "row")?)?));
+        }
+        RESUME => {
+            p.insert("host".into(), json!(limited(args, "host", 80)?));
+        }
+        GATE | GATE_SESSION => {
             let rule = limited(args, "rule", 40)?;
             if !crate::gate::is_rule(rule) {
                 return Err(HubError::Usage(format!(
@@ -352,6 +432,9 @@ fn scope(
             p.insert("rule".into(), json!(rule));
             p.insert("match".into(), json!(matching));
             p.insert("host".into(), json!(limited(args, "host", 80)?));
+            if act == GATE_SESSION {
+                p.insert("session".into(), json!(limited(args, "session", 160)?));
+            }
             secs = Some(lasting(args, GATE_MAX_SECS)?);
         }
         MERGE => {
@@ -385,7 +468,8 @@ fn scope(
         }
         other => {
             return Err(HubError::Usage(format!(
-                "unknown act '{other}': {QUOTA}, {ANSWER}, {RESET}, {GATE}, {RELEASE} or {MERGE}"
+                "unknown act '{other}': {QUOTA}, {ANSWER}, {DISMISS}, {RESET}, {ADOPT}, \
+                 {CLOSE_UNVERIFIED}, {GATE}, {GATE_SESSION}, {RELEASE}, {MERGE} or {RESUME}"
             )));
         }
     }
@@ -469,7 +553,7 @@ pub fn request_at(store: &mut Store, args: &Map<String, Value>, now: i64) -> Hub
         if let Some(secs) = secs {
             p.insert("until".into(), json!(iso(now + secs * 1000)));
         }
-        let uses = u8::from(act != GATE);
+        let uses = u8::from(act != GATE && act != GATE_SESSION);
         let doc = Doc {
             v: 1,
             id: random_id()?,
@@ -614,6 +698,20 @@ fn apply(tx: &Transaction<'_>, doc: &Doc, now: i64) -> HubResult<()> {
             }
             ledger::answer_tx(tx, id, doc.text("answer"), "grant", Some(&doc.id))
         }
+        DISMISS => {
+            let id = doc
+                .params
+                .get("question")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| scope_error("no question".to_string()))?;
+            let (sha, _, _) = question_digest(tx, id)?;
+            if sha != doc.text("question_sha256") {
+                return Err(scope_error(format!(
+                    "question {id} is not the one that was signed"
+                )));
+            }
+            super::owner::end_question_tx(tx, id, None, &doc.reason, Some(&doc.id)).map(|_| ())
+        }
         RESET => {
             let row = resource::row_id(doc.text("row"))?;
             let used = ledger::row_attempts(tx, &row)?;
@@ -698,7 +796,7 @@ pub fn submit_at(store: &mut Store, id: &str, proof: &Proof, now: i64) -> HubRes
     let fingerprint = signer.fingerprint().map_err(HubError::Store)?;
     let proof_text = serde_json::to_string(proof)
         .map_err(|e| HubError::Store(format!("cannot store a signature: {e}")))?;
-    let now_applies = [QUOTA, ANSWER, RESET, MERGE].contains(&doc.act.as_str());
+    let now_applies = [QUOTA, ANSWER, DISMISS, RESET, MERGE].contains(&doc.act.as_str());
     let (state, kind) = if now_applies {
         ("consumed", "grant_consumed")
     } else {
@@ -780,11 +878,67 @@ fn bundle(store: &mut Store, id: &str) -> HubResult<Value> {
     })
 }
 
+/// Approved gate grants for one host and, when given, one harness session: the gate installs
+/// them on its own before it refuses a matching rule. Only a grant whose signed document names
+/// this host (and this session, for `gate.session`) is returned.
+fn gate_pending(store: &mut Store, args: &Map<String, Value>) -> HubResult<Value> {
+    let host = given(args, "host")?;
+    let session = args.get("session").and_then(Value::as_str);
+    let now = now_ms();
+    let items = store.write(|tx| {
+        if !table_exists(tx)? {
+            return Ok(Vec::new());
+        }
+        expire(tx, now)?;
+        let mut stmt = tx.prepare(
+            "SELECT id, doc, proof FROM grants \
+             WHERE state = 'approved' AND act IN (?1, ?2) ORDER BY created",
+        )?;
+        let found = stmt.query_map([GATE, GATE_SESSION], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in found {
+            let (id, doc, proof) = item?;
+            let (Some(doc), Some(proof)) = (doc, proof) else {
+                continue;
+            };
+            let Ok(parsed) = Doc::parse(&doc) else {
+                continue;
+            };
+            if parsed.text("host") != host
+                || NEVER_GRANTABLE.contains(&parsed.text("rule"))
+                || parsed.text("match").chars().count() < 4
+            {
+                continue;
+            }
+            if parsed.act == GATE_SESSION && session.is_none_or(|s| parsed.text("session") != s) {
+                continue;
+            }
+            match parsed.until(GATE_MAX_SECS) {
+                Ok(until) if until > now => {}
+                _ => continue,
+            }
+            let proof: Value = match serde_json::from_str(&proof) {
+                Ok(proof) => proof,
+                Err(_) => continue,
+            };
+            out.push(json!({"id": id, "doc": doc, "proof": proof}));
+        }
+        Ok(out)
+    })?;
+    Ok(json!({"ok": true, "items": items}))
+}
+
 /// An approval does not wait forever: a gate override ends with its effect, a release grant a
 /// day after it was asked for.
 fn check_unused(doc: &Doc, now: i64) -> HubResult<()> {
     let end = match doc.act.as_str() {
-        GATE => doc.until(GATE_MAX_SECS),
+        GATE | GATE_SESSION => doc.until(GATE_MAX_SECS),
         _ => Doc::instant(&doc.created).map(|at| at + DAY_MS),
     }
     .map_err(scope_error)?;
@@ -967,6 +1121,7 @@ pub fn operate(store: &mut Store, op: &str, args: &Map<String, Value>) -> HubRes
         }
         "grant_reject" => reject(store, given(args, "id")?),
         "grant_bundle" => bundle(store, given(args, "id")?),
+        "grant_gate_sync" => gate_pending(store, args),
         "grant_consume" => consume(store, given(args, "id")?),
         "grant_signers" => list_signers(store),
         other => Err(HubError::Usage(format!("unknown operation '{other}'"))),
