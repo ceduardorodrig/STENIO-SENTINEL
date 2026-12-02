@@ -10,7 +10,7 @@ use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
     HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, owner, quota, receipt,
-    remote, route, server, skill, view,
+    remote, route, server, skill, spec, view,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -344,9 +344,8 @@ enum Cmd {
         who: Who,
         #[arg(
             long,
-            value_parser = ["tree", "pr-diff"],
             default_value = "tree",
-            help = "tree: replay proof; pr-diff: blind review of a pull request diff"
+            help = "tree: replay proof; pr-diff: blind review of a pull request diff; or Goldfish spec stage"
         )]
         stage: String,
         #[arg(long, help = "tree: the row the proof belongs to")]
@@ -370,10 +369,17 @@ enum Cmd {
             help = "pr-diff: diff file, or `-` for the input (default: read from the forge)"
         )]
         diff: Option<std::path::PathBuf>,
-        #[arg(long, value_parser = ["pass", "fail"], help = "pr-diff: the review verdict")]
+        #[arg(long, help = "Verdict of the review stage (default: pass on exit 0, else fail)")]
         verdict: Option<String>,
+        #[arg(long, help = "Spec file to pin to (default: the row's requires_spec)")]
+        spec: Option<std::path::PathBuf>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Spec approval gate: only rows explicitly marked `requires_spec` are judged
+    Spec {
+        #[command(subcommand)]
+        command: SpecCmd,
     },
     /// Fail unless the newest receipt of a row still matches its tree
     Closable {
@@ -490,6 +496,44 @@ enum Cmd {
     Route(route::Request),
 }
 
+#[derive(Subcommand, Debug)]
+pub enum SpecCmd {
+    /// Record the SHA-256 of a row's current spec
+    Draft {
+        #[command(flatten)]
+        who: Who,
+        #[arg(long)]
+        row: String,
+        #[arg(
+            long,
+            help = "Queue root (default: the nearest one above this directory)"
+        )]
+        path: Option<PathBuf>,
+    },
+    /// Approve the spec as it is now; a later edit invalidates this approval
+    Approve {
+        #[command(flatten)]
+        who: Who,
+        #[arg(long)]
+        row: String,
+        #[arg(
+            long,
+            help = "Queue root (default: the nearest one above this directory)"
+        )]
+        path: Option<PathBuf>,
+    },
+    /// Show the current hash, the newest draft and approval, and the review stages
+    Status {
+        #[arg(long)]
+        row: String,
+        #[arg(
+            long,
+            help = "Queue root (default: the nearest one above this directory)"
+        )]
+        path: Option<PathBuf>,
+    },
+}
+
 /// Seconds from `90`, `90s`, `20m` or `2h`.
 pub fn parse_ttl(raw: &str) -> HubResult<u64> {
     let raw = raw.trim();
@@ -571,16 +615,10 @@ fn record_receipt(
     head: Option<&str>,
     diff: Option<&std::path::Path>,
     verdict: Option<&str>,
+    spec_file: Option<&std::path::Path>,
     command: &[String],
 ) -> HubResult<Value> {
     match stage {
-        "tree" => {
-            let row =
-                row.ok_or_else(|| HubError::Usage("--row is required for --stage tree".into()))?;
-            let tree =
-                tree.ok_or_else(|| HubError::Usage("--tree is required for --stage tree".into()))?;
-            receipt::run(book, worker, row, tree, command)
-        }
         "pr-diff" => {
             let repo = repo
                 .ok_or_else(|| HubError::Usage("--repo is required for --stage pr-diff".into()))?;
@@ -588,9 +626,14 @@ fn record_receipt(
                 pr.ok_or_else(|| HubError::Usage("--pr is required for --stage pr-diff".into()))?;
             receipt::run_pr_diff(book, worker, repo, pr, tree, head, diff, verdict, command)
         }
-        other => Err(HubError::Usage(format!(
-            "unknown receipt stage '{other}': tree or pr-diff"
-        ))),
+        other => {
+            let row =
+                row.ok_or_else(|| HubError::Usage("--row is required for tree/spec receipts".into()))?;
+            let tree =
+                tree.ok_or_else(|| HubError::Usage("--tree is required for tree/spec receipts".into()))?;
+            let stage_arg = if other == "tree" { None } else { Some(other) };
+            receipt::run(book, worker, row, tree, command, stage_arg, verdict, spec_file)
+        }
     }
 }
 
@@ -836,6 +879,7 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             head,
             diff,
             verdict,
+            spec: spec_file,
             command,
         } => record_receipt(
             &mut receipt::Ledger::Served(server),
@@ -848,8 +892,10 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             head.as_deref(),
             diff.as_deref(),
             verdict.as_deref(),
+            spec_file.as_deref(),
             &command,
         ),
+        Cmd::Spec { command } => spec_remote(send, command),
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Served(server), &row),
         Cmd::Quota { command } => match command {
             QuotaCmd::Refresh => send("quota_refresh", json!({})),
@@ -933,6 +979,51 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Guard | Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide => Err(HubError::Usage(
             "this command runs only on this machine".to_string(),
         )),
+    }
+}
+
+/// Spec commands against a served ledger: this machine hashes the file, the server records the
+/// event and answers the history.
+fn spec_remote<F>(send: F, command: SpecCmd) -> HubResult<Value>
+where
+    F: Fn(&str, Value) -> HubResult<Value>,
+{
+    match command {
+        SpecCmd::Draft { who, row, path } => {
+            let (_, payload) = spec::payload(&row, path.as_deref())?;
+            send(
+                "spec_put",
+                json!({"worker": who.id()?, "kind": spec::DRAFTED, "payload": payload}),
+            )?;
+            Ok(json!({"ok": true, "event": spec::DRAFTED, "payload": payload}))
+        }
+        SpecCmd::Approve { who, row, path } => {
+            let (_, payload) = spec::payload(&row, path.as_deref())?;
+            send(
+                "spec_put",
+                json!({"worker": who.id()?, "kind": spec::APPROVED, "payload": payload}),
+            )?;
+            Ok(json!({"ok": true, "event": spec::APPROVED, "payload": payload}))
+        }
+        SpecCmd::Status { row, path } => {
+            let mut out = send("spec_state", json!({"row": row}))?;
+            match spec::discover(&row, path.as_deref())? {
+                Some(found) => {
+                    out["required"] = json!(true);
+                    out["spec"] = json!(found.recorded);
+                    out["spec_path"] = json!(found.spec_path.display().to_string());
+                    let (current, _) = spec::sha256(&found.spec_path)?;
+                    let approved = out["approved"]["sha256"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    out["current_sha256"] = json!(current);
+                    out["approved_current"] = json!(approved == current);
+                }
+                None => out["required"] = json!(false),
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -1131,6 +1222,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             head,
             diff,
             verdict,
+            spec: spec_file,
             command,
         } => record_receipt(
             &mut receipt::Ledger::Local(&mut open()?),
@@ -1143,8 +1235,22 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             head.as_deref(),
             diff.as_deref(),
             verdict.as_deref(),
+            spec_file.as_deref(),
             &command,
         ),
+        Cmd::Spec { command } => match command {
+            SpecCmd::Draft { who, row, path } => {
+                let (_, payload) = spec::payload(&row, path.as_deref())?;
+                spec::record(&mut open()?, &who.id()?, spec::DRAFTED, &payload)?;
+                Ok(json!({"ok": true, "event": spec::DRAFTED, "payload": payload}))
+            }
+            SpecCmd::Approve { who, row, path } => {
+                let (_, payload) = spec::payload(&row, path.as_deref())?;
+                spec::record(&mut open()?, &who.id()?, spec::APPROVED, &payload)?;
+                Ok(json!({"ok": true, "event": spec::APPROVED, "payload": payload}))
+            }
+            SpecCmd::Status { row, path } => spec::state(&mut open()?, &row, path.as_deref()),
+        },
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Local(&mut open()?), &row),
         Cmd::ResetAttempts { row, reason } => {
             owner::at_owner_terminal()?;

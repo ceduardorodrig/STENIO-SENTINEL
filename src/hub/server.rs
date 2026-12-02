@@ -27,7 +27,7 @@ use super::resource::{self, Resource};
 use super::signers::Trust;
 use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
 use super::{
-    HubError, HubResult, audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt, view,
+    HubError, HubResult, audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt, spec, view,
 };
 
 /// How long the queue write claim of one engine write lasts if its end never arrives.
@@ -523,6 +523,18 @@ pub fn dispatch(
                 .ok_or_else(|| HubError::Usage("missing argument 'pr'".to_string()))?;
             return receipt::latest_pr(&mut store, &required(&args, "repo")?, pr);
         }
+        "spec_put" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            let payload = args
+                .get("payload")
+                .filter(|p| p.is_object())
+                .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
+            let kind = required(&args, "kind")?;
+            spec::record(&mut store, &worker, &kind, payload)?;
+            return Ok(json!({"ok": true}));
+        }
+        "spec_state" => return spec::history(&mut store, &required(&args, "row")?),
         "claim_holder" => {
             ledger::sweep_now(&mut store)?;
             let name = Resource::parse(&required(&args, "resource")?)?.name;
