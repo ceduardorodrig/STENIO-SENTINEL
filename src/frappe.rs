@@ -7546,6 +7546,43 @@ mod tests {
         );
     }
 
+    // ── FRAPPE-UI-ONLY-HIDE (GB-039) ───────────────────────────────────────
+    /// One `Member` DocType with the given field and permission rows.
+    fn ui_only_hide_app(field: &str, perms: &str) -> Vec<(String, String)> {
+        app_tree(vec![(
+            "app/demo/doctype/member/member.json",
+            format!(
+                "{{\"doctype\":\"DocType\",\"name\":\"Member\",\"fields\":[{field}],\"permissions\":[{perms}]}}"
+            ),
+        )])
+    }
+
+    /// A role-based hide at permlevel 0 is UI only; the same field at permlevel 1 moves the
+    /// decision into the permission rows and is accepted.
+    #[test]
+    fn ui_only_hide_flags_level_zero_role_hides_only() {
+        let writer = r#"{"role":"Member","read":1,"write":1}"#;
+        let depends = r#"{"fieldname":"salary","fieldtype":"Currency","depends_on":"eval:frappe.user_roles.includes('Member')"}"#;
+        let mandatory = r#"{"fieldname":"salary","fieldtype":"Currency","mandatory_depends_on":"eval:frappe.user_roles.includes('Member')"}"#;
+        let level_one = r#"{"fieldname":"salary","fieldtype":"Currency","permlevel":1,"depends_on":"eval:frappe.user_roles.includes('Member')"}"#;
+        for (tag, field) in [("ui-depends-on", depends), ("ui-mandatory", mandatory)] {
+            let got = audit_rule(tag, &ui_only_hide_app(field, writer), "FRAPPE-UI-ONLY-HIDE");
+            assert_eq!(got.len(), 1, "{tag}: {got:?}");
+            assert!(got[0].message.contains("permlevel 0"), "{}", got[0].message);
+            assert!(got[0].message.contains("`Member`"), "{}", got[0].message);
+        }
+        let level_one_perms = r#"{"role":"Member","read":1,"write":1},{"role":"Member","permlevel":1,"read":1,"write":0}"#;
+        assert!(
+            audit_rule(
+                "ui-level-one",
+                &ui_only_hide_app(level_one, level_one_perms),
+                "FRAPPE-UI-ONLY-HIDE",
+            )
+            .is_empty(),
+            "permlevel 1 is not UI-only enforcement"
+        );
+    }
+
     // ── FRAPPE-PUBLISHED-CONTENT-FOLLOWS-THE-IMAGE (GB-142) ────────────────
     // The publisher in the shape the app has it: a file of the package, read inside `execute()`,
     // written into a Single's long-text field. Line 9 is the write the finding points at.

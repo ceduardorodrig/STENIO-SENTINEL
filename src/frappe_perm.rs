@@ -13,6 +13,7 @@ mod permlevel_row;
 mod permlevel_write;
 mod public_drift;
 mod public_reason;
+mod ui_only_hide;
 mod whitelist_guest;
 
 pub use whitelist_guest::guarded_by_helper;
@@ -56,6 +57,7 @@ pub static RULES: &[&Rule] = &[
     &permlevel_write::RULE,
     &docperm_row::RULE,
     &permlevel_row::RULE,
+    &ui_only_hide::RULE,
 ];
 
 /// Roles that carry no identity of their own (house policy, same list as `FRAPPE-PERMISSION-SCOPE`).
