@@ -735,6 +735,13 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     } else {
         Some(join(args, &id, &prepared.plan.work)?)
     };
+    let worker = claim.as_ref().map(|(w, _)| w.clone());
+    // The sandbox may end in any way, including a timeout: no claim may outlive it. The guard is
+    // created as soon as the join claimed, so a later refusal cannot leave the claim behind.
+    let mut cleanup = worker.as_deref().map(|worker| ClaimCleanup {
+        worker: worker.to_string(),
+        reason: "run ended".to_string(),
+    });
     if prepared.network == crate::backlog::NetworkProfile::Infrastructure {
         let (worker, fence) = claim
             .as_ref()
@@ -752,7 +759,6 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
             &prepared.queues,
         )?;
     }
-    let worker = claim.as_ref().map(|(w, _)| w.clone());
     let manifest = state.join("audit.jsonl");
     append(
         &manifest,
@@ -844,6 +850,16 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     let code = supervise(&prepared, args, worker.as_deref())?;
     // A signal may have ended the child before the loop saw it.
     let stopped = STOP.load(Ordering::SeqCst);
+    if let Some(cleanup) = &mut cleanup {
+        cleanup.reason = if stopped {
+            "run stopped"
+        } else if code == 124 {
+            "run timed out"
+        } else {
+            "run ended"
+        }
+        .to_string();
+    }
     append(&manifest, json!({"event": "end", "exit": code}));
     if let Some((worker, fence)) = &claim {
         let fence = fence.to_string();
@@ -865,24 +881,30 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
         if let Some(branch) = &prepared.branch {
             event.extend(["--branch", branch]);
         }
-        // The agent may have handed the work back, which ends the claim.
+        // The agent may have handed the work back, which ends the claim. The cleanup guard below
+        // releases whatever is left, whatever the exit (GB-508, GB-523).
         let recorded = hub(&event);
         if let Err(e) = &recorded
             && !e.contains("stale_fence")
         {
             eprintln!("stenio run: no final checkpoint ({e})");
         }
-        if stopped {
-            // The owner stopped the run: nothing stays claimed in its name.
-            release_all(worker);
-        } else if recorded.is_ok()
-            && args.ledger.row.is_none()
-            && let Err(e) = hub(&["release", "--worker", worker, "--fence", &fence])
-        {
-            eprintln!("stenio run: {e}");
-        }
     }
     Ok(code)
+}
+
+/// Releases every claim the run's worker still holds when the supervisor ends. The sandbox is
+/// gone, so nothing may outlive it: the row and tree of the join, a `repo:` claim taken for a
+/// merge, and any other fence the agent opened (GB-523).
+struct ClaimCleanup {
+    worker: String,
+    reason: String,
+}
+
+impl Drop for ClaimCleanup {
+    fn drop(&mut self) {
+        release_all(&self.worker, &self.reason);
+    }
 }
 
 /// The fences a worker still holds, from the pages of `hub status`.
@@ -898,7 +920,7 @@ fn held_fences(page: &Value, worker: &str) -> Vec<i64> {
     fences
 }
 
-fn release_all(worker: &str) {
+fn release_all(worker: &str, reason: &str) {
     let mut fences = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -921,13 +943,7 @@ fn release_all(worker: &str) {
     for fence in fences {
         let fence = fence.to_string();
         if let Err(e) = hub(&[
-            "release",
-            "--worker",
-            worker,
-            "--fence",
-            &fence,
-            "--reason",
-            "run stopped",
+            "release", "--worker", worker, "--fence", &fence, "--reason", reason,
         ]) {
             eprintln!("stenio run: {e}");
         }
