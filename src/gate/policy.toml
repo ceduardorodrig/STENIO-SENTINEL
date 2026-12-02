@@ -124,6 +124,12 @@ commands = [
     "hermes config set|edit|unset", "hermes hooks revoke|accept",
 ]
 
+# The verifier's own trust anchors: no grant lifts this rule, and a write to one of these paths
+# never becomes GATE-SELF (which a match-pinned owner grant can lift).
+[[rule]]
+id = "GATE-TRUST"
+why = "changes a trust anchor of the owner gate (the signer file, the engine binary, or the gate and grant engine sources); no grant lifts it"
+
 # Hosts are declared in the host file: small_hosts = ["name"].
 [[rule]]
 id = "GATE-LOAD"

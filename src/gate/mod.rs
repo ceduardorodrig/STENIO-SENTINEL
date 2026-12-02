@@ -69,6 +69,46 @@ pub(crate) mod testing {
         grant::covering(trust, state, rule, subject, now).is_some()
     }
 
+    pub fn covers_session(
+        trust: &Trust,
+        state: &Path,
+        rule: &str,
+        subject: &str,
+        session: Option<&str>,
+        now: i64,
+    ) -> bool {
+        grant::covering_session(trust, state, rule, subject, session, now).is_some()
+    }
+
+    /// What the next `decide` would install, instead of asking a ledger.
+    pub fn approved(items: Vec<serde_json::Value>) {
+        grant::test_source(items);
+    }
+
+    /// The verdict of `decide` for one finding, with the sync path of `decide` included.
+    pub fn verdict(
+        trust: &Trust,
+        state: &Path,
+        rule: &'static str,
+        subject: &str,
+        session: Option<&str>,
+    ) -> String {
+        let Ok(mut policy) = super::policy::Policy::embedded() else {
+            return "no-policy".to_string();
+        };
+        policy.trust = trust.clone();
+        let found = vec![super::Finding {
+            repo: None,
+            rule,
+            detail: subject.to_string(),
+            segment: subject.to_string(),
+            cwd: state.to_path_buf(),
+        }];
+        super::decide(&policy, found, state, session, || Ok(Vec::new()))
+            .verdict
+            .to_string()
+    }
+
     pub fn install(
         trust: &Trust,
         state: &Path,
@@ -241,6 +281,7 @@ fn decide(
     policy: &policy::Policy,
     found: Vec<Finding>,
     state: &Path,
+    session: Option<&str>,
     lease: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Decision {
     let rules: Vec<&'static str> = {
@@ -276,20 +317,35 @@ fn decide(
         ));
     }
     let now = crate::hub::now_ms();
+    // An approval the owner made on the phone is installed here, before the refusal, so the
+    // agent does not need a second command or a terminal.
+    let uncovered = found.iter().any(|f| {
+        !covers(f)
+            && grant::covering_session(&policy.trust, state, f.rule, &f.segment, session, now)
+                .is_none()
+    });
+    if uncovered {
+        let installed = grant::sync_approved(&policy.trust, state, session, now);
+        if installed > 0 {
+            notes.push(format!(
+                "installed {installed} approved owner grant(s) from the ledger"
+            ));
+        }
+    }
     let mut overridden = false;
     let denied: Vec<Finding> = found
         .into_iter()
         .filter(|f| !covers(f))
-        .filter(
-            |f| match grant::covering(&policy.trust, state, f.rule, &f.segment, now) {
+        .filter(|f| {
+            match grant::covering_session(&policy.trust, state, f.rule, &f.segment, session, now) {
                 Some(g) => {
                     overridden = true;
                     notes.push(format!("owner override of {}: {}", f.rule, g.reason));
                     false
                 }
                 None => true,
-            },
-        )
+            }
+        })
         .collect();
     let verdict = if !denied.is_empty() {
         "deny"
@@ -655,7 +711,10 @@ fn hook() -> i32 {
             cwd: PathBuf::from(&action.cwd),
         });
     }
-    let mut decision = decide(&policy, found, &state_dir(), || {
+    let session = config::Config::load()
+        .ok()
+        .and_then(|c| hooks::session_of(&c, &payload));
+    let mut decision = decide(&policy, found, &state_dir(), session.as_deref(), || {
         hooks::publish_leases(&payload)
     });
     decision.notes.extend(judged.notes);

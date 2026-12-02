@@ -105,81 +105,102 @@ pub fn end_question(
         grant::unsigned_allowed(store, "question.dismiss")?;
     }
     ledger::sweep_now(store)?;
+    store.write(|tx| end_question_tx(tx, id, worker, reason, None))
+}
+
+/// The same end of a question, inside a transaction. A signed grant calls it with its own id so
+/// the record names what the owner approved.
+pub(super) fn end_question_tx(
+    tx: &Connection,
+    id: i64,
+    worker: Option<&str>,
+    reason: &str,
+    signed: Option<&str>,
+) -> HubResult<Value> {
+    if reason.trim().is_empty() {
+        return Err(HubError::Usage("--reason must not be empty".to_string()));
+    }
     let now = now_ms();
-    store.write(|tx| {
-        let found: Option<(String, String, i64, String)> = tx
-            .query_row(
-                "SELECT state, worker, asked, IFNULL(row, '') FROM questions WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let Some((state, asker, asked, row)) = found else {
-            return Err(HubError::refused(
-                "unknown_question",
-                format!("question {id} does not exist"),
-                "stenio hub questions",
-            ));
-        };
-        let open: &[&str] = match worker {
-            Some(_) => &["waiting"],
-            None => &["waiting", "defaulted", "retired"],
-        };
-        if !open.contains(&state.as_str()) {
-            return Err(HubError::refused(
-                "answered",
-                format!("question {id} is already {state}"),
-                "stenio hub questions",
-            ));
-        }
-        if let Some(who) = worker {
-            ledger::worker(tx, who)?;
-            if who != asker {
-                let beat: Option<i64> = tx
-                    .query_row(
-                        "SELECT last_beat FROM workers WHERE id = ?1",
-                        [&asker],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let holds = ledger::claims(tx, "WHERE released IS NULL AND holder = ?1", [&asker])?
-                    .iter()
-                    .any(|c| c.live(now));
-                if holds || now - asked < STALE_MS || beat.is_some_and(|b| now - b < STALE_MS) {
-                    return Err(HubError::refused(
-                        "not_stale",
-                        format!(
-                            "question {id} belongs to {asker} and is not stale (older than 24h, \
-                             asker silent as long and without a claim)"
-                        ),
-                        "leave it; the owner ends it with: stenio hub dismiss --id <n> --reason <why>",
-                    ));
-                }
+    let found: Option<(String, String, i64, String)> = tx
+        .query_row(
+            "SELECT state, worker, asked, IFNULL(row, '') FROM questions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((state, asker, asked, row)) = found else {
+        return Err(HubError::refused(
+            "unknown_question",
+            format!("question {id} does not exist"),
+            "stenio hub questions",
+        ));
+    };
+    let open: &[&str] = match worker {
+        Some(_) => &["waiting"],
+        None => &["waiting", "defaulted", "retired"],
+    };
+    if !open.contains(&state.as_str()) {
+        return Err(HubError::refused(
+            "answered",
+            format!("question {id} is already {state}"),
+            "stenio hub questions",
+        ));
+    }
+    if let Some(who) = worker {
+        ledger::worker(tx, who)?;
+        if who != asker {
+            let beat: Option<i64> = tx
+                .query_row(
+                    "SELECT last_beat FROM workers WHERE id = ?1",
+                    [&asker],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let holds = ledger::claims(tx, "WHERE released IS NULL AND holder = ?1", [&asker])?
+                .iter()
+                .any(|c| c.live(now));
+            if holds || now - asked < STALE_MS || beat.is_some_and(|b| now - b < STALE_MS) {
+                return Err(HubError::refused(
+                    "not_stale",
+                    format!(
+                        "question {id} belongs to {asker} and is not stale (older than 24h, \
+                         asker silent as long and without a claim)"
+                    ),
+                    "leave it; the owner ends it with: stenio hub dismiss --id <n> --reason <why>",
+                ));
             }
         }
-        let state = if worker.is_some() { "retired" } else { "dismissed" };
-        tx.execute(
-            "UPDATE questions SET state = ?1, answered = ?2 WHERE id = ?3",
-            params![state, now, id],
-        )?;
-        let name = if row.is_empty() {
-            String::new()
-        } else {
-            format!("row:{row}")
-        };
-        append(
-            tx,
-            NewEvent {
-                worker: worker.unwrap_or("owner"),
-                run: None,
-                kind: &format!("question_{state}"),
-                resource: &name,
-                payload: json!({"id": id, "reason": reason, "asker": asker}),
-            },
-        )?;
-        Ok(json!({"ok": true, "question": id, "state": state,
-            "holds_merges": worker.is_some()}))
-    })
+    }
+    let state = if worker.is_some() {
+        "retired"
+    } else {
+        "dismissed"
+    };
+    tx.execute(
+        "UPDATE questions SET state = ?1, answered = ?2 WHERE id = ?3",
+        params![state, now, id],
+    )?;
+    let name = if row.is_empty() {
+        String::new()
+    } else {
+        format!("row:{row}")
+    };
+    let mut payload = json!({"id": id, "reason": reason, "asker": asker});
+    if let Some(grant) = signed {
+        payload["grant"] = json!(grant);
+    }
+    append(
+        tx,
+        NewEvent {
+            worker: worker.unwrap_or("owner"),
+            run: None,
+            kind: &format!("question_{state}"),
+            resource: &name,
+            payload,
+        },
+    )?;
+    Ok(json!({"ok": true, "question": id, "state": state,
+        "holds_merges": worker.is_some()}))
 }
 
 /// The live approvals of one repository: pull request, head and event number, newest first.

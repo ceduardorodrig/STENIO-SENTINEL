@@ -25,6 +25,8 @@ pub const TEARDOWN: &str = "GATE-TEARDOWN";
 /// A command that can starve a host declared small.
 pub const LOAD: &str = "GATE-LOAD";
 pub const SELF: &str = "GATE-SELF";
+/// The signer file, the engine binary and the gate/grant engine sources: no grant lifts these.
+pub const TRUST: &str = "GATE-TRUST";
 /// Something that would run, or the list that judges it, could not be read.
 pub const UNREAD: &str = "GATE-UNREAD";
 pub const MERGE: &str = "GATE-MERGE";
@@ -616,7 +618,9 @@ impl<'a> Judge<'a> {
         }
         for path in self.resolve(word) {
             let text = path.display().to_string();
-            if self.guard_file(&path) {
+            if super::grant::is_trust_anchor(&path) {
+                self.deny(TRUST, format!("write to trust anchor {text}"));
+            } else if self.guard_file(&path) {
                 if self.settings_file(&path) {
                     self.note(format!(
                         "edit of the operational settings file {text} (recorded; removal stays denied)"
@@ -658,7 +662,9 @@ impl<'a> Judge<'a> {
         }
         for path in paths::spellings(paths::absolute(&expanded, &self.cwd)) {
             let text = path.display().to_string();
-            if self.guard_file(&path) {
+            if super::grant::is_trust_anchor(&path) {
+                self.deny(TRUST, format!("removal of trust anchor {text}"));
+            } else if self.guard_file(&path) {
                 self.deny(SELF, format!("removal of {text}"));
             }
             self.kept(&path);
@@ -1392,7 +1398,12 @@ impl<'a> Judge<'a> {
                 let skip = usize::from(!dash_mode);
                 for file in operands(&args, &["--reference"]).into_iter().skip(skip) {
                     for path in self.resolve(file) {
-                        if self.guard_file(&path) {
+                        if super::grant::is_trust_anchor(&path) {
+                            self.deny(
+                                TRUST,
+                                format!("permission change of trust anchor {}", path.display()),
+                            );
+                        } else if self.guard_file(&path) {
                             self.deny(SELF, format!("permission change of {}", path.display()));
                         }
                         if recursive && (self.root_dir(&path) || self.backed_up(&path)) {
