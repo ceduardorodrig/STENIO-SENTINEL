@@ -605,13 +605,20 @@ fn net_cases() -> Vec<(&'static str, bool)> {
         ),
         (
             "isolate-stop-releases-own-fences",
+            // Every claim of the worker is collected, whatever its resource (repo:, tree:, row:,
+            // branch:) and fence, and no claim of another worker is (GB-523).
             held_fences(
-                &json!({"items": [{"kind": "claim", "holder": "w-1", "fence": 4},
-                    {"kind": "claim", "holder": "w-1", "fence": 4},
-                    {"kind": "claim", "holder": "w-2", "fence": 5},
+                &json!({"items": [{"kind": "claim", "holder": "w-1", "fence": 4,
+                        "resource": "row:GB-001"},
+                    {"kind": "claim", "holder": "w-1", "fence": 4,
+                        "resource": "tree:/srv/task/work"},
+                    {"kind": "claim", "holder": "w-1", "fence": 9,
+                        "resource": "repo:o/n"},
+                    {"kind": "claim", "holder": "w-2", "fence": 5,
+                        "resource": "repo:o/n"},
                     {"kind": "question", "holder": "w-1", "fence": 6}]}),
                 "w-1",
-            ) == [4],
+            ) == [4, 9],
         ),
         (
             "isolate-net-forwards-no-host-port",

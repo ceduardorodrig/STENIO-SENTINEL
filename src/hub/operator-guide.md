@@ -77,6 +77,24 @@ row. A row of any other queue — and a run with no row — keeps the `code` pro
 internet and nothing internal. Nothing else internal is reachable in either profile, and without a
 declaration the two are identical.
 
+## Spec-gated rows (GB-513)
+
+Only a row whose backlog row carries `requires_spec` is gated; every other row is claimed exactly
+as before. `requires_spec` alone names `specs/<ID>.md` inside the queue directory;
+`requires_spec=<path>` (or `requires_spec: <path>`) names another file relative to that directory
+or an absolute path. On such a row:
+
+    stenio hub spec draft --row <ID>            # record the spec SHA-256
+    stenio hub spec approve --row <ID>          # approve exactly that content
+    stenio hub spec status --row <ID>           # current hash, approval, review stages
+    stenio hub receipt --row <ID> --tree . --stage spec-review --verdict approve -- CMD
+
+`stenio hub claim` refuses `spec_unapproved` until the spec on disk hashes to the newest approval,
+and refuses again as soon as the spec is edited; re-approve the new content to open the row. A
+missing spec is `spec_missing`, never an implicit approval. The queue root is the open run's
+vault, the current tree, or the one vault the open runs agree on; a claim made outside the vault
+runs from the vault or inside the open run (a served ledger uses its own working directory).
+
 ## Join (once per session, keep the worker id)
 
 | Harness | Command (or MCP `hub_join`) |

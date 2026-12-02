@@ -1,11 +1,13 @@
 //! Replay receipts (GB-354): a proof bound to the tree it ran on. The engine runs the command,
 //! records commit, tree fingerprint, exit and output hash, and a later check refuses the receipt
-//! when the tree moved. A command that changes the tree proves nothing about it.
+//! when the tree moved. A command that changes the tree proves nothing about it. A tree that is
+//! not a Git checkout (GB-519, the Obsidian vault) is fingerprinted by the content hash of its
+//! delivered files, so a changed file turns the receipt stale just as a moved HEAD does.
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::remote::{self, Remote};
@@ -13,11 +15,17 @@ use super::store::{NewEvent, Store, append};
 use super::{HubError, HubResult, config, ledger, resource};
 
 pub const KIND: &str = "receipt";
-/// Untracked files above this total are not hashed: the receipt is refused instead.
+/// A Git checkout: HEAD plus every difference from it.
+pub const VCS_GIT: &str = "git";
+/// A plain directory: the content hash of its delivered files.
+pub const VCS_CONTENT: &str = "content";
+/// Files above this total are not hashed: the receipt is refused instead.
 const UNTRACKED_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
+    /// `git` for a checkout, `content` for a plain directory such as the Obsidian vault.
+    pub vcs: String,
     pub commit: String,
     pub tree: String,
 }
@@ -39,9 +47,29 @@ fn git(dir: &Path, args: &[&str]) -> HubResult<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// The fingerprint of a tree: a Git checkout by HEAD and its differences, a plain directory
+/// (the Obsidian vault) by the content hash of its delivered files.
+pub fn snapshot(dir: &Path) -> HubResult<Snapshot> {
+    if is_git_tree(dir)? {
+        git_snapshot(dir)
+    } else {
+        content_snapshot(dir)
+    }
+}
+
+fn is_git_tree(dir: &Path) -> HubResult<bool> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map_err(|e| HubError::Usage(format!("cannot run git: {e}")))?;
+    Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
 /// HEAD plus a hash of every difference from it: status, staged and unstaged changes and the
 /// content of untracked files. Ignored files (build output) are left out.
-pub fn snapshot(dir: &Path) -> HubResult<Snapshot> {
+fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
     refuse_hidden(dir)?;
     let commit = String::from_utf8_lossy(&git(dir, &["rev-parse", "HEAD"])?)
         .trim()
@@ -82,9 +110,87 @@ pub fn snapshot(dir: &Path) -> HubResult<Snapshot> {
         hash.update(Sha256::digest(&body));
     }
     Ok(Snapshot {
+        vcs: VCS_GIT.to_string(),
         commit,
         tree: hex(&hash.finalize()),
     })
+}
+
+/// A tree without Git: every delivered file by its relative path and content hash, in a stable
+/// order. Hidden entries (`.git`, `.obsidian` and other editor state) are not delivered content
+/// and are left out; symlinks are hashed by their target, never followed outside the tree.
+fn content_snapshot(dir: &Path) -> HubResult<Snapshot> {
+    let mut files = collect_files(dir)?;
+    files.sort();
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    for path in files {
+        let name = path
+            .strip_prefix(dir)
+            .unwrap_or(&path)
+            .as_os_str()
+            .as_encoded_bytes();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+        hash.update(name.len().to_le_bytes());
+        hash.update(name);
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&path)
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+            let target = target.as_os_str().as_encoded_bytes();
+            hash.update(b"link");
+            hash.update(target.len().to_le_bytes());
+            hash.update(target);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        total += meta.len();
+        if total > UNTRACKED_LIMIT {
+            return Err(HubError::refused(
+                "tree_too_large",
+                "the delivered files exceed 64 MiB, so the tree cannot be fingerprinted",
+                "fingerprint a smaller directory",
+            ));
+        }
+        let body = std::fs::read(&path)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+        hash.update(b"file");
+        hash.update(Sha256::digest(&body));
+    }
+    Ok(Snapshot {
+        vcs: VCS_CONTENT.to_string(),
+        commit: String::new(),
+        tree: hex(&hash.finalize()),
+    })
+}
+
+/// Every regular file and symlink below `dir`, in a tree without hidden (editor or VCS) state.
+fn collect_files(dir: &Path) -> HubResult<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let entries = std::fs::read_dir(&current)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", current.display())))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", current.display())))?;
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -186,13 +292,18 @@ pub fn latest_of(store: &mut Store, row: &str) -> HubResult<Value> {
     Ok(json!({"ok": true, "receipt": receipt}))
 }
 
-/// Runs `command` in `dir` and records the receipt of that run for the row.
+/// Runs `command` in `dir` and records the receipt of that run for the row. `stage` and
+/// `verdict` name a Goldfish review stage; `spec` pins the receipt to one spec file (otherwise
+/// the spec named by the row's `requires_spec` metadata is used when it is visible here).
 pub fn run(
     book: &mut Ledger<'_>,
     worker: &str,
     row: &str,
     dir: &Path,
     command: &[String],
+    stage: Option<&str>,
+    verdict: Option<&str>,
+    spec: Option<&Path>,
 ) -> HubResult<Value> {
     let name = row_name(row)?;
     book.check_holder(worker, &name)?;
@@ -204,7 +315,37 @@ pub fn run(
     }
     // A command that must not be stored is refused before it runs.
     super::hygiene::check(&json!({"command": command}))?;
-    let payload = measure(&dir, command)?;
+    let mut payload = measure(&dir, command)?;
+    if let Some(stage) = stage {
+        let stage = stage.trim();
+        if stage.is_empty() {
+            return Err(HubError::Usage("--stage must not be empty".to_string()));
+        }
+        payload["stage"] = json!(stage);
+        let verdict = match verdict {
+            Some(verdict) => verdict.trim().to_string(),
+            None if payload["exit"] == json!(0) => "pass".to_string(),
+            None => "fail".to_string(),
+        };
+        if verdict.is_empty() {
+            return Err(HubError::Usage("--verdict must not be empty".to_string()));
+        }
+        payload["verdict"] = json!(verdict);
+    } else if let Some(verdict) = verdict {
+        payload["verdict"] = json!(verdict.trim());
+    }
+    let spec_path = match spec {
+        Some(path) => Some(path.to_path_buf()),
+        None => super::spec::discover(row, None)
+            .ok()
+            .flatten()
+            .map(|found| found.spec_path),
+    };
+    if let Some(path) = spec_path {
+        let (sha, _) = super::spec::sha256(&path)?;
+        payload["spec_sha256"] = json!(sha);
+        payload["spec"] = json!(path.display().to_string());
+    }
     finish(book, worker, &name, payload)
 }
 
@@ -267,8 +408,8 @@ pub fn measure(dir: &Path, command: &[String]) -> HubResult<Value> {
     let exit = out.status.code().unwrap_or(-1);
     let authoritative = before == after;
     Ok(json!({
-        "clone": dir.display().to_string(), "commit": after.commit, "tree_hash": after.tree,
-        "hash_before": before.tree, "command": command, "exit": exit,
+        "clone": dir.display().to_string(), "vcs": after.vcs, "commit": after.commit,
+        "tree_hash": after.tree, "hash_before": before.tree, "command": command, "exit": exit,
         "output_sha256": hex(&output.finalize()), "authoritative": authoritative,
     }))
 }
@@ -290,20 +431,33 @@ fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
 /// A receipt names its command, the tree it ran on and what came out.
 pub fn check_shape(receipt: &Value) -> HubResult<()> {
     let text = |key: &str| receipt[key].as_str().is_some_and(|v| !v.is_empty());
-    let complete = ["clone", "commit", "tree_hash", "output_sha256"]
-        .iter()
-        .all(|k| text(k))
+    // A receipt without `vcs` was recorded before content receipts existed: it is a Git one.
+    let vcs = receipt["vcs"].as_str().unwrap_or(VCS_GIT);
+    let complete = matches!(vcs, VCS_GIT | VCS_CONTENT)
+        && text("clone")
+        && (vcs == VCS_CONTENT || text("commit"))
+        && text("tree_hash")
+        && text("output_sha256")
         && receipt["command"].as_array().is_some_and(|c| !c.is_empty())
         && receipt["exit"].is_i64()
         && receipt["authoritative"].is_boolean();
-    if complete {
-        return Ok(());
+    if !complete {
+        return Err(HubError::refused(
+            "incomplete_receipt",
+            "the receipt lacks its command, tree, exit or output hash",
+            "run `stenio hub receipt` again",
+        ));
     }
-    Err(HubError::refused(
-        "incomplete_receipt",
-        "the receipt lacks its command, tree, exit or output hash",
-        "run `stenio hub receipt` again",
-    ))
+    for key in ["stage", "verdict"] {
+        if receipt.get(key).is_some() && !text(key) {
+            return Err(HubError::refused(
+                "incomplete_receipt",
+                format!("the receipt has an empty {key}"),
+                "run `stenio hub receipt` again",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Files Git was told not to compare would hide a change from the fingerprint.
@@ -344,13 +498,31 @@ fn judge(receipt: &Value) -> HubResult<()> {
         ));
     }
     let clone = text("clone");
+    let vcs = receipt["vcs"].as_str().unwrap_or(VCS_GIT);
     let now = if receipt["sandboxed"] == json!(true) {
         // Git is not run on the host in a task directory: its configuration is the agent's.
         crate::isolate::tree_of(Path::new(&clone)).map_err(HubError::Usage)?
     } else {
         snapshot(Path::new(&clone))?
     };
+    if now.vcs != vcs {
+        return Err(HubError::refused(
+            "stale_receipt",
+            format!(
+                "the tree changed kind ({} -> {}) since the receipt",
+                vcs, now.vcs
+            ),
+            again,
+        ));
+    }
     if now.commit != text("commit") || now.tree != text("tree_hash") {
+        if vcs == VCS_CONTENT {
+            return Err(HubError::refused(
+                "stale_receipt",
+                "the delivered files changed since the receipt",
+                again,
+            ));
+        }
         let what = if now.commit == text("commit") {
             "the working tree changed"
         } else {
@@ -376,8 +548,10 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
         ));
     };
     judge(&receipt)?;
-    Ok(json!({"ok": true, "row": name, "commit": receipt["commit"],
-        "command": receipt["command"]}))
+    Ok(
+        json!({"ok": true, "row": name, "vcs": receipt["vcs"], "commit": receipt["commit"],
+        "tree_hash": receipt["tree_hash"], "command": receipt["command"]}),
+    )
 }
 
 /// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
@@ -404,4 +578,64 @@ pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Vec<String>>> {
         }
     }
     Ok(Some(unverified))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!(
+            "stenio-receipt-{}-{label}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn a_non_git_tree_is_fingerprinted_by_its_delivered_files() {
+        let dir = scratch("content");
+        std::fs::create_dir_all(dir.join("notes")).expect("notes");
+        std::fs::create_dir_all(dir.join(".obsidian")).expect(".obsidian");
+        std::fs::write(dir.join("notes/note.md"), "one\n").expect("note");
+        std::fs::write(dir.join(".obsidian/workspace.json"), "panel one").expect("workspace");
+        let first = snapshot(&dir).expect("content snapshot");
+        assert_eq!(first.vcs, VCS_CONTENT);
+        assert!(first.commit.is_empty());
+
+        // Editor state is not delivered content: opening the vault keeps the receipt valid.
+        std::fs::write(dir.join(".obsidian/workspace.json"), "panel two").expect("workspace");
+        assert_eq!(snapshot(&dir).expect("again").tree, first.tree);
+
+        // A delivered file that changes makes the fingerprint differ, so the receipt goes stale.
+        std::fs::write(dir.join("notes/note.md"), "two\n").expect("note");
+        assert_ne!(snapshot(&dir).expect("changed").tree, first.tree);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_content_receipt_is_complete_without_a_commit() {
+        let content = json!({
+            "clone": "/vault", "vcs": VCS_CONTENT, "commit": "", "tree_hash": "aa",
+            "output_sha256": "bb", "command": ["true"], "exit": 0, "authoritative": true,
+        });
+        assert!(check_shape(&content).is_ok());
+
+        // A receipt recorded before content receipts existed stays a Git one.
+        let older = json!({
+            "clone": "/clone", "commit": "abc", "tree_hash": "aa",
+            "output_sha256": "bb", "command": ["true"], "exit": 0, "authoritative": true,
+        });
+        assert!(check_shape(&older).is_ok());
+        let mut thin = content;
+        thin["output_sha256"] = json!("");
+        assert!(check_shape(&thin).is_err());
+    }
 }
