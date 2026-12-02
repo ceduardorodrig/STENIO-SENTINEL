@@ -13,13 +13,19 @@
 ## 📑 Table of Contents
 
 - 🎯 [Overview & Purpose](#-overview--purpose)
-- 🧠 [The AI Coding Problem (Why StenioSentinel?)](#-the-ai-coding-problem-why-steniosentinel)
 - ⚡ [Key Capabilities](#-key-capabilities)
-- 📐 [Architecture Diagram](#-architecture-diagram)
+- 📐 [Architecture](#-architecture)
 - 🚀 [Installation & Quick Start](#-installation--quick-start)
 - 🛠️ [CLI Command Reference](#️-cli-command-reference)
+- 🧪 [Isolated Runs for Unattended Agents](#-isolated-runs-for-unattended-agents)
+- 🛰️ [Sentinel Discovery](#-sentinel-discovery)
+- 🔐 [Signed Owner Grants](#-signed-owner-grants)
 - 🔍 [Built-in Rule Catalog & Scopes](#-built-in-rule-catalog--scopes)
-- 🗺️ [Roadmap (v4.0.0 Migration)](ROADMAP.md)
+- 🖥️ [Host & Operations Checks](#-host--operations-checks)
+- 📄 [Document Rules](#-document-rules)
+- 🌐 [English by Default](#-english-by-default)
+- 🧱 [Security Model & Limits](#-security-model--limits)
+- 🗺️ [Roadmap](ROADMAP.md)
 - 📜 [License](#-license)
 - 📬 [Author & Community](#-author--community)
 
@@ -27,82 +33,93 @@
 
 ## 🎯 Overview & Purpose
 
-**StenioSentinel** is a deterministic, ultra-fast static analysis engine, live container inspector, relational schema auditor, and architectural governance sentinel developed in pure **Rust 2024**. 
+**StenioSentinel** is a deterministic, ultra-fast static analysis engine, live container inspector, relational schema auditor, and architectural governance sentinel written in pure **Rust 2024**.
 
-Built to pair with autonomous AI agents (Claude Code, Gemini CLI, Cursor, Codex, OpenCode, and local LLMs), StenioSentinel acts as an unyielding **Quality Gate (Rule 0)**. It enforces architectural sovereignty, catches silent bypasses, validates documentation integrity, prevents runtime panic risks, and eliminates code duplication — scanning thousands of files in under **10 to 200 milliseconds**.
+It pairs with autonomous AI agents (Claude Code, Gemini CLI, Cursor, Codex, OpenCode, and local LLMs) as an unyielding **Quality Gate (Rule 0)**. It enforces architectural sovereignty, catches silent bypasses, validates documentation integrity, prevents runtime panic risks, and eliminates code duplication — scanning thousands of files in **1 to 200 milliseconds**.
+
+Beyond the static scan, the same binary provides a shared work ledger, a verified-merge path for pull requests, signed owner grants, an unprivileged sandbox for unattended agents, read-only infrastructure discovery, and a command gate for harnesses that run with automatic approval.
 
 ---
 
 ## ⚡ Key Capabilities
 
 ### 1. Sub-Millisecond Multi-Threaded Engine
-Leveraging Rayon and the memory-mapped `ignore` walker, StenioSentinel traverses directories concurrently while honoring `.gitignore` and Syncthing `.stignore` rules. Full audits complete in **1ms to 200ms**.
+Rayon and the memory-mapped `ignore` walker traverse directories concurrently while honouring `.gitignore` and Syncthing `.stignore` rules. Full audits complete in **1 ms to 200 ms**; single-file checks stay in the sub-millisecond range.
 
-### 2. Knowledge Graph Engine (`--graph`, `--graph-orphans`)
-Constructs a directed graph of all Markdown documents and cross-links via `petgraph`. Computes network density, cyclic clusters (Tarjan's SCC), top referenced knowledge hubs, unreferenced orphan notes, and exports Graphviz DOT topologies (`--graph-dot`).
+### 2. Rule 0 Quality Gate & Anti-Bypass
+Rule 0 enforces that no agent claims completion without passing static verification. Unhandled `unwrap`/`expect`, skipped tests, suppressed lint flags, architectural drift, and broken documentation are blocking errors. A run with at least one `ERROR` exits `1` in every scope; `--advisory` is the explicit report-only mode.
 
-### 3. Docker Live Drift Inspector (`--docker`)
-Connects directly to the local Docker socket (`/var/run/docker.sock`) via `bollard` in **19ms**. Inspects container exit states (catches dead/exited containers with error codes) and alerts on insecure `0.0.0.0` wildcard port exposures vs. loopback/Tailscale binds.
+### 3. Didactic Remediation (`--explain`)
+Every rule has a rationale, bad and good examples, and an exact remediation recipe:
 
-### 4. Native MCP SSE Network Server (`--mcp-sse`)
-Built on `axum` and `tokio`, exposes a local Model Context Protocol (MCP) server over Server-Sent Events (SSE) and JSON-RPC 2.0 (`/sse`, `/message`, `/health`). Allows OpenCode, Claude Code, and remote agents on the Tailnet to invoke all 10 Stenio tools remotely without personal API keys.
+```bash
+stenio --explain <RULE_ID>
+```
 
-Transport security (MCP 2026-07-28, [Streamable HTTP, Security & Endpoint](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)):
-
-- `--mcp-host` is an IP literal, default `127.0.0.1`; anything else stops the start.
-- `Host` must be loopback, the bound IP or listed in `STENIO_MCP_ALLOWED_HOSTS` (comma separated, no port), otherwise 403. A server bound to `0.0.0.0` (the container) needs the list for remote clients.
-- A request carrying an `Origin` header gets 403 unless it is listed in `STENIO_MCP_ALLOWED_ORIGINS`. No CORS headers are sent.
-- With `STENIO_MCP_TOKEN` set (at least 32 characters, from an env file, never a flag), every route except `/health` needs `Authorization: Bearer <token>`. Without it a non-loopback bind starts with a warning and is not authenticated.
-- The container runs as UID 1000 and needs no Docker socket; `stenio_docker` reports an error there.
+### 4. Knowledge Graph Engine (`--graph`, `--graph-orphans`, `--graph-dot`)
+Builds a directed graph of Markdown documents and cross-links with `petgraph`: network density, cyclic clusters (Tarjan SCC), most-referenced hubs, unreferenced orphan notes, and Graphviz DOT export.
 
 ### 5. Local Offline Semantic Search (`--semantic`)
-Pure Rust in-memory TF-IDF vectorizer and cosine similarity ranking (<250ms). Answers natural language queries over the entire vault/codebase offline, with zero external API calls, zero token costs, and zero cloud leaks.
+Pure-Rust in-memory TF-IDF vectorizer and cosine ranking (<250 ms). Answers natural-language queries over the vault or codebase offline, with no API keys, token costs, or cloud leakage.
 
-### 6. Mandatory Quality Gate & Anti-Bypass (Rule 0)
-Rule 0 enforces that no AI agent can claim task completion without passing Stênio's static verification. Unhandled unwraps, skipped tests, and suppressed linter flags are treated as critical blocking failures.
+### 6. Live Infrastructure Inspection
+- `--docker`: connects to `/var/run/docker.sock` through `bollard`, catches dead/exited containers and insecure `0.0.0.0` binds.
+- `--health`, `--gaming`: NVMe, RAM, GPU, services, session-aware VRAM and game-stack diagnostics.
+- `--mesh`: concurrent Tailscale/WireGuard socket probes across homelab nodes.
+- `--ports`: local and remote attack-surface audit against the canonical port catalogue.
+- `--reconcile`, `--tools`: compare observed reality (containers, units, sockets, binaries) with the declared documents and versioned state.
+- `stenio hostops`: static operations lints plus read-only probes, including the boot abrupt-end audit (`BOOT-ABRUPT-END-AUDIT`, GB-155) that pairs wtmp boots with clean-shutdown records.
 
-### 7. Interactive Didactic Remediation (`--explain`)
-Whenever a rule violation occurs, agents and developers can execute:
-```bash
-stenio --explain <RULE_ID>
-```
-Stênio prints the rule's rationale, bad code examples, good code examples, and the exact remediation recipe.
+### 7. MCP Interface (`--mcp`, `--mcp-sse`)
+A stdio server and an HTTP/SSE server expose the engine to OpenCode, Claude Code, Antigravity, Cursor, and remote agents. The HTTP transport speaks JSON-RPC 2.0 over Server-Sent Events (`/sse`, `/message`, `/health`) and follows the MCP 2026-07-28 [Streamable HTTP security guidance](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http):
 
-### 8. Tailscale Mesh & Homelab Observability (`--mesh`, `--health`)
-Performs concurrent asynchronous socket probes across distributed infrastructure nodes (Tailscale / WireGuard) in under **30ms to 100ms**, delivering instant health telemetry of NVMe storage, RAM, and GPU accelerators (NVIDIA RTX).
-```bash
-stenio --explain <RULE_ID>
-```
-Stênio prints the rule's rationale, bad code examples, good code examples, and the exact remediation recipe.
+- `--mcp-host` is an IP literal, default `127.0.0.1`; anything else stops the start.
+- `Host` must be loopback, the bound IP, or listed in `STENIO_MCP_ALLOWED_HOSTS` (comma separated, no port), otherwise `403`. A server bound to `0.0.0.0` needs the list for remote clients.
+- A request carrying an `Origin` header gets `403` unless it is listed in `STENIO_MCP_ALLOWED_ORIGINS`. No CORS headers are sent.
+- With `STENIO_MCP_TOKEN` set (at least 32 characters, from an env file, never a flag), every route except `/health` needs `Authorization: Bearer <token>`. Without it a non-loopback bind starts with a warning and is unauthenticated.
+- The container runs as UID 1000 and needs no Docker socket; `stenio_docker` reports an error there.
 
-### 4. Surgical Auto-Fixing (`--fix`)
-Fixes common formatting issues, tag discrepancies, and syntax divergences atomically on disk without manual intervention.
+### 8. Frappe Application Governance
+`--scope frappe` covers DocType integrity, permissions, translations, desk assets, release ordering, and test parity. Recent rules include `FRAPPE-UI-ONLY-HIDE` (GB-039): a field hidden from a role only by `depends_on` or `mandatory_depends_on` is still writable through `doc.save()`, so the rule requires a server-side permission boundary.
 
-### 5. Tailscale Mesh & Homelab Observability (`--mesh`, `--health`)
-Performs concurrent asynchronous socket probes across distributed infrastructure nodes (Tailscale / WireGuard) in under **30ms to 100ms**, delivering instant health telemetry of NVMe storage, RAM, and GPU accelerators (NVIDIA RTX).
+### 9. Shared Work Ledger & Verified Merges
+`stenio hub` is a local SQLite ledger of claims, fences, runs, questions, quota, receipts, and memory. `stenio hub merge` merges only an open, clean, non-fork pull request whose checks the engine verified green on the exact head, and records who, what, and how to undo. Blind diff-review receipts (`--stage pr-diff`, GB-522) bind a review to the exact head and diff hash; `--require-review` makes one mandatory.
+
+### 10. Signed Owner Grants (`stenio hub grant`)
+Owner acts — quota override, answer or dismissal, attempt reset, gate override or session, release without claim, merge approval, backlog adoption or unverified close, dispatcher resume — can be requested by an agent and signed by the owner with an SSH key or passkey. A grant has a scope, expires, is used once, and is re-verified by `hub audit`. Match-pinned `gate.override`/`gate.session` grants may lift `GATE-SELF` for configuration and hook edits (GB-524); the signer file, engine binary, and gate/grant sources remain `GATE-TRUST`, which no grant lifts.
+
+### 11. Isolated Runs for Unattended Agents (`stenio run`)
+An unprivileged [bubblewrap](https://github.com/containers/bubblewrap) sandbox with its own network namespace, persistent dependency caches, read-only toolchains, and supervisor-held credentials. The gate still judges every command the sandbox asks to run.
+
+### 12. Sentinel Discovery (`stenio sentinel`)
+Read-only discovery of hosts, services, units, ports, backups, versions, and checkouts from bounded local snapshots. It compares reality with intent, reports coverage, and exits `3` with the blind list when something was not observed. Unknown, stale, or unreachable is never reported as healthy.
+
+### 13. Repair, Generation & Hygiene
+`--fix` applies surgical repairs; `--typegen` generates TypeScript types from Rust DTOs; `--context` emits canonical Markdown context for LLMs; `--watch` audits saved files through inotify; `--clean` and `--dry-run` reclaim disk safely; `--deploy` drives the Sumænimá deployment flow.
 
 ---
 
-## 📐 Architecture Diagram
+## 📐 Architecture
 
 ```mermaid
 flowchart TD
     subgraph INPUT ["📂 Workspaces & Targets"]
-        CODE["Rust / TypeScript / Go Code"]
+        CODE["Rust / TypeScript / Python / Go Code"]
         DOCS["Markdown Docs & Vault Notes"]
         INFRA["Compose, Systemd, SOPS Envs"]
+        LEDGER["Backlog Queues & Work Ledger"]
     end
 
     subgraph ENGINE ["🛡️ StenioSentinel Core (Rust 2024)"]
         direction TB
-        PARSER["Rayon Multi-Threaded Scanner<br/>(ignores .stversions, target, gitignored)"]
-        
+        PARSER["Rayon Multi-Threaded Scanner<br/>(honours .gitignore and .stignore)"]
+
         subgraph AUDITORS ["Parallel Audit Subsystems"]
             RUST_RULE["🦀 Rust Sovereignty & Unwraps"]
-            DRY_RULE["🔄 DRY Token Hash Engine"]
-            DOC_RULE["📑 Link & Disclaimer Sentinel"]
-            GOV_RULE["⚖️ Agent Laws & Governance"]
-            INFRA_RULE["🔒 SOPS & Port Sentinel"]
+            DRY_RULE["🔄 DRY Token & AST Engines"]
+            DOC_RULE["📑 Link, Backlog & Disclaimer Sentinel"]
+            GOV_RULE["⚖️ Agent Laws, Gate & Language"]
+            INFRA_RULE["🔒 Docker, Ports, SOPS & Topology"]
         end
 
         PARSER --> AUDITORS
@@ -111,9 +128,12 @@ flowchart TD
     subgraph GATE ["🚦 Quality Gate (Rule 0)"]
         DECISION{"Any Blocking Errors?"}
         AUDITORS --> DECISION
-        DECISION -- "Yes (Violations Found)" --> FAIL["❌ Task Blocked<br/>Exit Code 1 + Didactic Suggestion"]
-        DECISION -- "No (100% Clean)" --> PASS["✅ Quality Gate Approved<br/>Exit Code 0 (<20ms)"]
+        DECISION -- "Yes" --> FAIL["❌ Task Blocked<br/>Exit 1 + Didactic Remediation"]
+        DECISION -- "No" --> PASS["✅ Gate Approved<br/>Exit 0"]
     end
+
+    LEDGER --> HUB["🧾 `stenio hub`<br/>claims · receipts · merges · grants"]
+    HUB --> GATE
 ```
 
 ---
@@ -122,34 +142,38 @@ flowchart TD
 
 ### Build from Source (Cargo)
 
-Ensure you have Rust 1.85+ installed (Rust 2024 edition compatible):
+Requires Rust 1.85+ (Rust 2024 edition):
 
 ```bash
-# Clone the repository
 git clone https://github.com/ceduardorodrig/STENIO-SENTINEL.git
 cd STENIO-SENTINEL
 
-# Build optimized release binary
-cargo build --release
-
-# Install to user PATH
+cargo build --release --locked
 cp target/release/stenio ~/.cargo/bin/
 ```
 
 ### Quick Run
 
 ```bash
-# Run contextual audit on current directory
+# Audit the current directory with the configured scope
 stenio
 
-# Audit specific directory or repository
+# Audit a specific tree, scope, tag or single rule
 stenio --path /path/to/project
+stenio --scope all --path /path/to/project
+stenio --tag sec --path /path/to/project
+stenio --only RUST-NO-UNWRAP --path src/
 
-# Run git diff staged audit (pre-commit hook)
-stenio --diff
+# Pre-delivery gate and Git-diff scan
+stenio --gate
+stenio --diff staged
 
-# Explain any rule
+# Understand a finding
 stenio --explain DOC-VIBE-DISCLAIMER
+
+# Shared ledger and operator guide
+stenio hub guide
+stenio hub status
 ```
 
 ---
@@ -157,104 +181,122 @@ stenio --explain DOC-VIBE-DISCLAIMER
 ## 🛠️ CLI Command Reference
 
 ```text
-StenioSentinel v4.14.0 — Universal AI Governance & Static Sentinel
+StenioSentinel v5.7.0 — Universal AI Governance & Static Sentinel
 
 Usage: stenio [OPTIONS]
 
 Options:
-      --path <PATH>          Target directory to scan [default: .]; when given, every scope scans exactly this tree, prints paths relative to it and names it in the header (`Scan target:`, GB-271)
-      --scope <SCOPE>        Audit scope: [hub, homelab, vault, doc, cv, all]
-      --rule <RULE_ID>       Execute only a specific rule by ID
-      --diff [<REF>]         Audit only files modified relative to git ref (e.g., HEAD~1 or staged)
-      --compact              One line per violation, then always one summary line `stenio: PASS|FAIL rules=N files=M violations=V ... exit=C` (GB-266; `--explain COMPACT-PASS-SUMMARY`)
-      --fix                  Apply automatic surgical repairs to violations
-      --fast                 Fast mode (skip deep cross-linking and token hash checks)
-      --clean                Sanitize debug artifacts, leftover test files, and reclaim disk
-      --mesh                 Concurrent socket probe across Tailscale network nodes
-      --health               Full-spectrum system diagnostic (NVMe, RAM, GPU, services)
-      --graph                Audit knowledge graph topology (nodes, edges, hubs, density)
-      --graph-orphans        List all unreferenced orphan documents in the vault
-      --graph-dot            Export the vault knowledge graph in Graphviz DOT format
-      --docker               Audit live Docker containers, failed services, and wildcard binds (bollard)
-      --mcp-sse              Run Model Context Protocol HTTP Server-Sent Events daemon
-      --mcp-host <HOST>      Host IP for MCP SSE server [default: 0.0.0.0]
-      --mcp-port <PORT>      Port for MCP SSE server [default: 9099]
-      --semantic <QUERY>     Local offline semantic search over vault documents (TF-IDF vectorizer)
-      --top-k <N>            Number of top semantic matches to return [default: 5]
-      --typegen              Generate TypeScript types from Rust DTO structs
-      --explain <RULE_ID>    Explain why a rule exists with bad/good examples
-      --self-test            Run built-in synthetic rule integrity tests
-      --history              Also scan `git log -p --all` of --path for credential shapes (default off)
-  -h, --help                 Print help
-  -V, --version              Print version
+  -s, --scope <SCOPE>   Audit scope: all, hub, homelab, mnemocine, vault, docs, cv, fork, derived,
+                        mirror, snapshot, generated, frappe, project, rust [default: configured or by path]
+  -t, --tag <TAG>       Filter rules by tag (sec, arch, frontend, infra, gov, gpu, doc, db, custom)
+      --path <PATH>     Root path [default: .]; prints relative paths and names the tree (`Scan target:`)
+      --only <RULE_ID>  Run one rule; --list enumerates every active rule
+      --diff [<REF>]    Audit Git-modified files (e.g. HEAD~1 or staged)
+      --fast            Scan only Git-modified files
+      --compact         One line per violation plus `stenio: PASS|FAIL ... exit=C`
+      --json / --github-format              Structured output / GitHub Actions annotations
+      --strict / --advisory                ERROR always fails; --advisory reports without failing
+      --gate            Pre-delivery quality gate
+      --fix / --dry     Surgical repairs / duplication audit
+      --learn <JSON> / --config <FILE>     Persist a rule / override steniocheck.toml
+      --history         Scan `git log -p --all` for credential shapes
+      --self-test       Synthetic rule integrity suite
+      --health / --gaming / --mesh / --ports / --reconcile / --sources <FILE> / --tools
+      --graph / --graph-orphans / --graph-dot
+      --semantic <QUERY> / --top-k <N>     Offline TF-IDF search and result count [default: 5]
+      --docker          Live container, failed-service and wildcard-bind audit
+      --mcp / --mcp-sse / --mcp-host <HOST> [default: 127.0.0.1] / --mcp-port <PORT> [default: 9099]
+      --typegen / --context / --watch
+      --clean [<MODE>] / --dry-run / --deploy [<TARGET>]
+      --guardian / --pre-commit <install|check>
+      --backlog / --search <TERM> / --next-id <PREFIX> / --backlog-new <PREFIX> / --backlog-name <NAME>
+      --explain [<RULE_ID>] / --list
+  -h, --help / -V, --version
 ```
 
----
+Subcommands: `opportunity add`, `hub`, `run`, `sentinel`, `sweep`, `compare-engines`, `backlog`, `backlog close`, and `preflight`.
 
-### Frappe release flow (v4.15.0)
+- `--scope` selects the rule set; `--path` fixes the tree; `--only`, `--tag`, and `--list` narrow or enumerate rules. Unknown values exit `2`.
+- The nearest `steniocheck.toml` up to the repository root applies, and `--config` is honoured by every audit. A broken or missing configuration exits `2`; an unknown key is `SCAN-CONFIG-UNKNOWN-KEY` (error), an unused declared key is `SCAN-CONFIG-UNUSED-KEY` (warning). `stenio config show [--path D] [--config F]` prints every effective key, value, source, and effect.
+- `.steniocheck-whitelist-registry.json` keys are exact relative paths; an empty key or non-object exits `2`, and an entry naming no file is `SCAN-EXEMPTION-STALE`.
+- `--diff`, `--fast`, and `--history` exit `2` when Git fails or the tree is not a work tree. Staged content is audited from a private temporary checkout of the index when the working copy differs; `--fix` then exits `2`.
+
+### Frappe Release Flow
 
 Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project name in the engine; `--config <file>` overrides).
 
-- `stenio --scope frappe [--path <app root>]`: every rule tagged `Frappe` in the rule table below (the count lives in the table, not in this sentence).
-- `stenio --scope frappe --fix`: before the audit, adds `search_fields` (first Data, else Link field) to a DocType FRAPPE-LINK-TITLE flags, bumping its `modified`, and appends every msgid FRAPPE-DOCTYPE-LABEL-TRANSLATED misses to the catalogue with an empty `msgstr` under a `# stenio-fix: translation needed` comment; a second run changes nothing (GB-024).
-- `stenio pre-release --repo <app root> --tag vX [--prev vY] [--after-build] [--tagged]`: frappe, fork and custom-rule scopes in parallel, `__version__` = tag, tag unused (or at HEAD with `--tagged`), clean tree, HEAD = origin/main, FULL/TEXT-ONLY classification (fail-safe FULL), new msgids translated and cased, no credential shape in the diff, Dockerfile `APP_REF`, built image `.built-from`.
-- `stenio pre-release --repo <this repository> --tag vX [--tagged]`: on the engine tree it checks the `Cargo.toml` version and the tag, then runs every `run:` step of `.github/workflows/ci.yml` locally (GB-247).
-- `stenio binary-parity --installed <bin> [--built <bin>]`: same bytes and every subcommand answers (GB-067); a `release-engine` step.
-- `stenio drift --repo <scripts dir> --deployed <dir>`: behaviour differences between versioned scripts and their deployed copies, comments ignored (GB-295).
-- `stenio --backlog --next-id <HB|SB|MB|GB>`: next free id counting the active file and the archive; `stenio backlog --fix` adds missing ids to the `pending:` frontmatter (DOC-BACKLOG-DRIFT) without touching other keys (v4.16.0). Since v4.18.0 the documented subcommand form (`stenio backlog --next-id GB`) defaults `--path` to the vault root found from the working directory (else the standard vault), so it works from any directory (GB-031).
-- `stenio backlog close <ID>... --note "..." [--state resolved|discarded] [--file batch.tsv] [--date YYYY-MM-DD] [--path <vault>] [--dry-run]`: moves rows from `backlog.md` to `backlog-archive.md` (columns follow the archive header) and removes the ids from every `pending:` list in the same operation. All ids are validated before the first write; a duplicated, unknown or already archived id refuses the whole batch. Batch lines are `ID<TAB>note` or `ID<TAB>state<TAB>note`.
-- `stenio opportunity add --title '<RULE-ID>' --evidence ... --desired ... --acceptance ... [--origin 'agent, harness'] [--priority 🟠] [--ref <doc>] [--duplicate-of <id>] [--queue <P>] [--json] [--path <vault>] [--dry-run]`: the one command every agent uses to log a Stenio opportunity. Allocates the next `GB-` id and refuses a title that is already open, and also refuses a *semantic* duplicate of an open row (GB-265: two or more shared title words covering 60% of the shorter title, or six shared evidence words) naming the candidate ids; `--duplicate-of <id>` is the deliberate override and is recorded in the row as `Related: <id>`; inserts the formatted row after the last `GB` row of `governance/backlog.md` (read, insert one line, guarded write; refused if the file changed meanwhile; no `.bak`), adds the id to `pending:` of the `--ref` document (default `governance/stenio-troubleshooting.md`); the row links that document from the directory of the queue file that receives the row, and a name that exists only next to that file is resolved there, so `--ref egm-method-with-stenio.md` with the queue `governance/backlog.md` links `egm-method-with-stenio.md`, not `../egm-method-with-stenio.md` (GB-520); runs the backlog audit and prints the id (v4.17.0). `--queue HB|MB|SB` writes that queue instead (`--ref` is then required; `pending:` only in linked queues); `--json` prints the id or the refusal; a dry run reports the same ledger refusal as the real run.
-- `stenio verify-host --host H --config <toml> --repo-root <dir>`: `[[parity.files]]` (host, path, repo) compared by sha256 over ssh (PASS/FAIL/DRIFT with both hashes) plus restart policies of all containers (v4.16.0). With `[parity] stenio_container = "<name>"` it also compares the engine version inside that container with the local binary and fails on DRIFT (v4.18.0, GB-030). With `unit_restarts_max` it fails on a service above that many restarts or unable to execute its program (status 203), and with `failed_units_max` on more failed units than that, grouped by unit pattern (4.62.0, GB-424, GB-425). `release-engine` also runs one vault scan inside the redeployed container (4.62.0, GB-459).
-- `stenio verify-release --host H --tag T [--project-dir D] [--repo R] [--public-url https://…] [--repo-compose F] [--host-compose F] [--protected-record 'DocType:name:modified'] [--expect-main]`: read-only post-deploy checks over ssh from a fixed command allowlist; one PASS/FAIL/WARN line each, exit 1 on any FAIL. Since v4.18.0 it prints two backup lines: `backup-age` (newest `bench backup`) and `backup-age-scheduled` (newest dump matched by `[frappe] scheduled_backup_glob`, limit `scheduled_backup_max_age_hours`, default 26 h), so a fresh manual backup never masks a stopped timer (GB-032). Since v4.26.0 it also compares two artifacts nobody was comparing: `host-name` reads `host_name` from the site's `site_config.json` (through the backend container) and FAILs naming both values when it is not the declared public URL — `--public-url`, else `[frappe] public_url`, else WARN: the engine does not know the Funnel and never invents a host (GB-127); and `compose-parity` compares the environment **keys** of the repository compose (`--repo-compose`, default `<repo>/compose/frappe/compose.yml` then `<repo>/../miracena-infra/compose/frappe/compose.yml`) with the host's (`--host-compose`, default `<project-dir>/compose.yml`), naming at most 10 keys per side, values never compared (GB-096). Since v4.31.0 the `services` check polls: `--wait-secs N` (default 120, 0 = one single read) re-reads every 5 s until every service is healthy or the deadline passes, the verdict is the last read, and the line ends `(waited Ns)` or `(not converged after Ns)` while still naming the services that did not converge (GB-045). Since v4.32.0 `compose-hash` also compares the SHA-256 of the repository compose with the content read from the host (the same `cat` the parity check uses, no new remote command): PASS prints both 12-hex prefixes, FAIL names both when they differ, WARN when either side cannot be read. The comparison is byte-exact, with no whitespace or line-ending normalisation, because the deploy copies the file as it is and `release.sh` step 9 hashes the same bytes; it closes the gap where `compose-parity` (keys only) passed a changed healthcheck, command or image (GB-229).
-- `stenio release-engine --tag vX [--repo .] [--host kuaray] [--container miracena-stenio] [--compose-dir /srv/data/miracena] [--service stenio] [--image-repo ghcr.io/ceduardorodrig/stenio-sentinel] [--wait-secs N] [--build-timeout-secs N] [--install-dir D] [--skip-ci] [--dry-run]`: the release pass from tag to both hosts — local tag at HEAD, tag pushed to origin, the three GitHub runs (`gh run list`, waits), `cargo build --release --locked`, install with a rollback copy `stenio.prev-<old>` (FAIL before overwriting a binary that reports no version; SKIP saying so when the installed binary already was the new version), kuaray image retag/pull (exact version, retagged to the moving major the compose file references)/`compose up`, container version parity, `rollout` and `rollout-parity` (the released binary on every target of `deploy/rollout.toml`, or `--rollout <file>`: scp, version check, rollback copy `<path>.prev-<old>`, swap, restart and health, restore and stop on the first failure, then version and sha256 parity; skipped after a failed step or without a declaration), `rollback-kept` (FAIL unless `stenio.prev-<old>` and, when the retag ran, the kuaray `prev-<old>` tag exist; GB-274), `--self-test`, the agent-hook fixture runner (`hook-fixtures`: `N/N cases` and `MUTATION OK`, SKIP when the vault has no such script; GB-275) and the `vault`/`homelab` scopes (21 steps, the list `--dry-run` prints); one PASS/FAIL/SKIP line per step, exit 1 on any FAIL (v4.18.0, GB-034; the major retag since v4.18.1).
-- `stenio sweep [--days 7] [--owner <login>]...`: network sweep of GitHub through `gh api` (GB-267, GB-264 a and c). Enumerates the authenticated account and every org of `gh api user/orgs`, then for each non-archived repository: the latest completed run of every workflow on every branch and tag inside the window when it is not success/skipped/neutral (a failure already superseded by a later run of the same workflow and ref is history), open PRs with failing check runs, the open Dependabot alert count, alerts whose package no open Dependabot PR mentions, and lockfile paths touched by two or more open PRs of which one is `dirty`. Prints one `owner=` line per owner with counts derived from the repositories iterated, then `PASS sweep` or `FAIL sweep` with `owners declared=N iterated=N`; a gh call that fails is `unverified` and fails the sweep (alerts disabled on a repo are `n/a`, not a failure). `--explain sweep`. Offline logic is proven by `--self-test` on canned gh JSON (v4.36.0 candidate).
-- `stenio compare-engines --old <bin> --new <bin> [--owner <login>]... [--repo <owner/name>]... [--tree PATH[=scope,...]]... [--trees <list>]...` (GB-290; since 4.56.0 also local checkouts, read only, and the `--gate` verdict of every target: it fails on an added error line, a passing run that starts failing, an exit code other than 0 or 1, or a declared tree that is missing): shallow-clones (`timeout 60 gh repo clone`, a hung clone is reported and fails the run unless allowed) every non-archived repository of the owners, reads each repo's CI scope(s) from its workflows (`--scope`, the stenio-check `scope:` input, scripts a step calls; `all` by default), runs both binaries with `--scope <s> --strict --compact` and prints per target `old_err`/`new_err` plus the `[ERROR]` lines the new engine adds. A target is the default branch and every other remote branch the workflows trigger on (`push` / `pull_request` branch filters, `owner/name@branch` in the report; a trigger without a filter selects every branch; a selected branch with no branch-triggered workflow of its own is listed as `NOCI` and not compared, GB-298). Exit 1 when any target gains an ERROR line, or an engine run or a branch listing fails; the final line carries `repos=N ci_branches=N targets declared=N compared=N skipped=N no_ci=N` derived from the lists iterated. Proven by `--self-test` with two fake shell-script engines and a stubbed `gh`. Not yet a `release-engine` step.
-- `stenio frappe-drift --repo <dir with the Dockerfile> [--runtime-frappe X] (--latest X | --latest-file F | --online)`: compares the `ARG BASE_IMAGE=<img>:vX.Y.Z` pin with the newest stable release of the same major (`FAIL behind: pin -> latest`) and, with `--runtime-frappe`, with the Frappe version the running image reports (`FAIL pin-vs-runtime`); one line, exit 0 PASS / 1 FAIL / 2 no pin or no latest; offline through `--latest`/`--latest-file`, the GitHub releases API through `--online` (v4.30.1, GB-242).
-- `stenio secrets-drift --store S [--master M] [--mirror HOST=F] [--consumer L=F] [--require KEY] [--decrypt]`: compares key names (always) and values (same-form files, or `--decrypt`) across the master env, the encrypted store, host mirrors and consumers; reports keys and hosts only, silent and exit 0 when consistent (GB-177).
-- `stenio secret-dumps --root DIR [--allow PREFIX]`: scans scratch space for files named after a secret key or carrying a credential (`SEC-SECRET-WRITTEN-TO-DISK`); paths, lines and key names only (GB-226). Without `--root` it scans the harness scratch roots `~/.hermes/{cache,tmp,logs}` for environment snapshots that carry values (GB-189). Compare env files by name with `stenio secrets-drift`, never by dumping values.
-- `stenio secret-identities [--env L=F] [--auth-json F] [--store F] [--decrypt] [--same A=B]`: fails when one credential value lives under two names or a provider is not provisioned in the store; prints names and sources only (`SEC-ONE-VALUE-MANY-NAMES`, GB-227).
-- `stenio redact --store F [--decrypt] [--tool N]` (stdin filter, `[REDACTED:NAME]`, exit 3 on replacement, 2 means drop the output) and `stenio redact --store F --scan PATH` (finds stored values in transcripts and state databases, names only); engine findings of secret rules no longer echo any value (GB-184).
-- `stenio secrets-helper-check [--min N] [--state F] [--copy P --vault D] -- <helper>`: counts what a secrets helper yields and fails with one warning when it is zero or fewer than known, without printing output (`SECRETS-HELPER-HAS-NO-FALLBACK`, GB-164).
-- `stenio secrets-guard --repo <path> [--baseline <file>] [--scope mirror]`: gate for a repository that mirrors configs. FAIL when (a) a tracked file has a SEC-PLAINTEXT-SECRET finding and its path is not in the baseline (one repo-relative path per line, `#` comments), (b) a tracked-but-ignored path (`git ls-files -ci --exclude-standard`) is credential-shaped or carries a finding outside the baseline (harmless ones are only counted), (c) a tracked path is credential-shaped (`*.env` except examples, `.env.*`, `*.pem`, `*.key`, `*.kdbx`, `*.p12`, `*.pfx`, `*.ovpn`, `id_rsa*`/`id_ed25519*`, `secrets.*.{yml,yaml,json,env}` except sops `*.enc.*`); the baseline never excuses (c). A baseline entry may be `path count=N` (more than N findings in that file fails; bare `path` stays accepted but is reported unbounded, and `--require-counts` fails it). `--history` also judges every commit of `git log --all` (credential-shaped paths added and secret lines added), failing on any `commit:path` not listed in `--history-baseline`. Prints paths, line numbers and rule ids only, never a value or snippet; last line `stenio: PASS|FAIL secrets-guard ...`, exit 1 on FAIL (v4.40.0, GB-285).
-- MCP: `stenio_pre_release`, `stenio_verify_release` and `stenio_verify_host` are tools of the MCP server (stdio and `--mcp-sse`), so an agent on any harness calls them instead of shelling out; arguments are validated and run as an argv vector, and the tool returns the exit code plus the PASS/FAIL lines (v4.18.0, GB-022).
-- Unattended guarantees (v5.1.0): `GATE-MERGE` denies raw merging into a default branch (`gh pr merge`, the merge and ref APIs, a push to `main`/`master`; since 5.2.0 the agent path is `stenio hub merge`) unless `merge_allowed = ["owner/name"]` in `gate.toml` or a held `release:` claim naming the repository; `GATE-QUEUE` denies shell, script and file-tool writes to backlog queue files; `backlog close` resolves a row only with a replay receipt; `stenio backlog verify|adopt` compares queue files with the ledger (`DOC-BACKLOG-OUTSIDE-ENGINE`); `hub guide` and `hub join` deliver the standing exclusions (`exclusions.toml`), enforced as `GATE-EXCLUDED` where they list commands or paths. All of it reads text and is not a sandbox.
-- Plain-language operation (v5.2.0): `stenio hub guide` (MCP `hub_guide`) is the one operator guide: Portuguese or English requests mapped to commands, what only the owner can do, how to undo. `stenio hub skill` prints the short harness skill that points to it; `stenio hub skill --check` (also appended to the guide) reports a missing or edited copy.
-- Shared memory (after v5.2.0): `stenio hub memory add|list|expire|index|check` (MCP `hub_memory`, `hub_memory_add`) keeps decisions, owner instructions and lessons as one Markdown file each (source, date, author, scope, supersede/expire) in `<vault>/governance/memory/` (override: `$STENIO_MEMORY_DIR` or `dir` in `~/.config/stenio/memory.toml`), with their hashes indexed as ledger events. Secret shapes, hidden characters and non-English text are refused; `hub guide` and `hub join` deliver the relevant entries. An entry grants no permission, and the filters read text: they cannot prove a value is not a secret or that an author is who it says.
-- Model routing (after v5.2.0): `stenio hub route --size s|m|l --risk low|medium|high [--harness <name>]` (MCP `hub_route`) recommends the cheapest adequate harness and model from `src/hub/routing.toml` (override: `$STENIO_ROUTING_CONFIG` or `~/.config/stenio/routing.toml`), checks the declared live catalogue, ranks the spared accounts last, drops exhausted ones and reports unread quota as unknown. A recommendation only.
-- Verified merges (v5.2.0, owner decision 2026-11-28, widened 2026-11-29): `stenio hub merge --repo <owner/name> --pr <n>` (MCP `hub_merge`) merges only when the engine reads an open, clean, non-fork pull request with every check, status and workflow run successful on the exact head, required checks present, and the caller holding `repo:<owner/name>`; it pins that head, records who, what, any open owner question (as a recorded warning, since 2026-11-29) and how to undo (`stenio hub merges`). Since the 2026-11-29 decision (GB-496) a pull request that changes tests, scripts, ordinary CI jobs, code ownership or git hooks merges when its checks are green — the gate blocks only what cannot be undone. It still refuses, without the owner's recorded approval of that exact head (`stenio hub approve-merge`): a change to a protection itself (the gate `src/gate/`, the sandbox `src/isolate/` with the agent hook and harness scripts, the ledger hooks and guard, the harness hook and consent files, the merge verifier `src/hub/merge.rs`, the grant verifier `src/hub/grant.rs`/`src/hub/signers.rs`, the owner's recorded approvals `src/hub/owner.rs`, the engine's `.stenio*` check configuration) or the workflow that provides the checks (the base branch workflow that must run for every pull request); and it refuses, whatever the files: a repository without checks, a pending or skipped result, a deploy branch, an unchecked head, or a merge that publishes or deploys (or cannot be judged) without the `release:`/`deploy:` claim. `gh pr merge`, the merge API and pushes to a default branch stay denied (`GATE-MERGE`) and point here. It does not see external tools that pull a branch, and trusts the `gh` of the machine. Since GB-510 the owner's `stenio hub approve-merge` also runs on the owner's workstation: the local `gh` reads each head and its files, and only the pinned approval is sent to the ledger host, which needs no `gh`, forge login or forge token. Since GB-522 an ordinary pull request may also carry a blind diff-review receipt (`stenio hub receipt --stage pr-diff --repo <owner/name> --pr <n> -- <reviewer>`): the reviewer reads only the diff, the receipt binds the exact head and diff hash, and `hub merge` always judges one that exists (a failed or stale review refuses); `--require-review` or `[merge] require_diff_review = true` makes it mandatory. A `guards_itself` or `publishes` refusal carries a structured `grant_request` with the exact `stenio hub grant request --act merge.approve --pr <owner/name>#<n>@<head>` command, and `--request-grant` asks for it in the same step; the merge happens only after the owner signs.
-- Operational settings editable (owner decision 2026-11-29): the gate records every command and file action it judges; since GB-496 an unattended agent may edit the four Stenio operational settings files — `~/.config/stenio/hub-remote.toml` (the hub client address), `memory.toml`, `dispatch.toml`, `digest.toml` — and the write proceeds with the verdict `allow` and a note naming the file; removal, moving away and permission changes of those files, and any write to gate policy files (`gate.toml`, `exclusions.toml`), the harness hook and permission files, the signer files and `run.toml`, stay `GATE-SELF`; the signer file, the engine binary and the gate/grant engine sources are `GATE-TRUST`, which no grant lifts. A host `gate.toml` cannot widen the list, only add protections.
-- Sandbox network (v5.5.0): `stenio run` gives the public internet and refuses the host's internal networks by default, keeps dependency caches, mounts toolchains and the Hermes environment, takes the owner's per-harness settings and keeps the Antigravity login.
-- Sandbox instructions (v5.4.0): a run gives its harness the operator skill, and `hub backlog` inside a run searches the supervisor's vault queues.
-- Sandbox review (v5.3.0): the gate judges the command after `--` of a `stenio run` that has `--rw` or `--net host`; a sandbox cannot claim a tree through a link or publish from a git directory that holds links.
-- Deleting jobs (v5.2.1): `GATE-BACKUP` also denies `config-backup`, the homelab backup, mirror and sync scripts and `systemctl start` of their units, and `rclone bisync`; `rsync` and `config-backup` dry runs pass. The lists are command names, so an unlisted script still passes.
-- Takeover without a checkpoint (v5.2.0): the heartbeat hook records branch, HEAD, changed paths and last event of the claimed trees; the next claimant receives them (a written checkpoint stays first).
-- `stenio gate hook|check|report|override|policy` (v4.52.0): the command gate for agents that run with automatic approval. `hook` is a harness hook for shell commands and file tools (Claude Code, Hermes, OpenCode: exit 2 and the reason on stderr; Antigravity: `{"decision":"deny"}`, otherwise `ask`, never `allow`). It denies only the list in `src/gate/policy.toml` (`stenio gate policy`): `GATE-DESTROY` (recursive delete, move or re-own of protected directories; anything under backup and version trees; git history directories), `GATE-STORAGE` (format, wipe, repartition, shred), `GATE-BACKUP` (snapshots, backups, volumes, remote data), `GATE-HISTORY` (force push, remote ref deletion, history rewrite), `GATE-SECRET` (a secret printed or written in clear text, or a secret file opened), `GATE-POWER`, `GATE-DB`, `GATE-PUBLISH` (publish, deploy, release, tag push: allowed to a caller holding a live `release:<name>` or `deploy:<name>` claim whose name is a word of the command, of its directory or of a Git remote path there, denied when the ledger cannot answer), `GATE-TEARDOWN` (stack and service removal, `terraform destroy`, `kubectl delete`, `helm uninstall`: no lease lifts it), `GATE-LOAD` (4.62.0: `journalctl` over `ssh` on a host named in `small_hosts` of the host file without both `--since` and `--lines`), `GATE-SELF` (the guard, harness hook and permission files, owner-only commands, and the stenio configuration and state files — except that since the 2026-11-29 decision the four operational settings files `hub-remote.toml`, `memory.toml`, `dispatch.toml`, `digest.toml` may be edited, recorded with a note, while their removal and every other stenio configuration file stay denied; since GB-524 a match-pinned `gate.override` or `gate.session` grant the owner signed may lift a `GATE-SELF` configuration or hook edit), `GATE-TRUST` (the signer file `owner-signers.toml`, the engine binary and the `src/gate/` plus `src/hub/{grant,signers,owner,merge,hooks,guard}.rs` sources: no grant lifts it) and `GATE-UNREAD` (something that would run was not judged: a shell script over 512 KiB or a SQL file over 16 MiB, a file that cannot be read, a shell fed by a special file, nesting beyond 12 levels, too much text or a judgement longer than 6 seconds, a tool call over 32 MiB; bytes that are not UTF-8 are replaced and the rest is judged). Everything else proceeds. Text sent to `ssh` (here-document, redirected local file, pipe) is judged as the remote shell receives it; common wrappers, a program held in a known variable, `for` loops over known words and subshell directories are followed. The list is evaluated locally and needs no ledger. `$XDG_CONFIG_HOME/stenio/gate.toml` may add `protected_trees`, `protected_roots`, `guard_files`, `secret_files`, `small_hosts` and set `audit_dir`; it cannot remove an entry. A file with a mistake keeps its usable entries, is reported on every judged call and in the audit, makes `gate check` exit 1, and until it is fixed every recursive delete outside the scratch areas is denied as `GATE-UNREAD`. Every judged command and edit is appended to a hash-chained JSON line file per host and day (`$STENIO_GATE_AUDIT_DIR`, `audit_dir`, else `$XDG_STATE_HOME/stenio/gate/audit`) with secrets redacted by pattern; `stenio gate report --since 24h` summarises it and exits 1 on a broken chain, on a folder with no record, and on a record that lost its end (each record has a `.head` anchor with its line count and last hash; a folder still being synchronised can fail until both files arrive). Secrets given in tool password flags (`curl -u`, `redis-cli -a`, `docker login -p` and similar) are redacted. `stenio gate override --rule <ID> --for 1h --reason <why> [--match <text>]` is the owner's: it needs a terminal, refuses inside an agent session, expires within 24h and is logged; `--match` is compared with the denied command alone (its words with known variables replaced and quotes removed, preceded by the `ssh` host, container or script that runs it), not with the whole command line. `stenio gate check --command <text>|--script <file>|--write <file>|--read <file>` judges without running or recording. **Limits: it reads text, it is not a sandbox.** It does not see a deletion or a command computed by an interpreter or built at run time (only literal commands passed to `system`/`run`/`terminal` and `rmtree` in inline code), a script written and run by the same command, a script named through an unknown variable, a download piped into a shell, a script that is not shell, aliases, shell functions, `base64 | sh`, `git` aliases, `docker run`, `docker inspect`, a program that prints or deletes by itself, MCP and browser tools, sub-processes of an allowed program, a harness that does not call the hook or ignores its answer, or a hook that crashes or times out (every harness then proceeds). In scripts, secret reads, secret-variable echoes and unknown-variable deletes are not judged. A process of the same Unix user can edit the grants and the audit file; the chain and the anchor show edits and cuts, they do not prevent them and cannot show a record removed together with its anchor.
-- Fail closed (v4.53.0): a `steniocheck.toml` that exists but cannot be parsed, or a `--config` that does not exist, exits 2 in every command (a broken one deeper in the tree is `SCAN-CONFIG-INVALID`); `--learn` serializes and re-parses before replacing the file; `--diff`, `--fast` and `--history` exit 2 when Git fails or the tree is not a work tree, and list changed and untracked files relative to `--path` (NUL separated); no file name or line of content exempts a consumer file (`fixtures/`, `archive/`, `cold-storage/` and the engine rule sources are judged by the credential rules only); `#[cfg(test)]` covers only its item; an unknown `--only`, `--tag` or `--scope` exits 2 and `--only` filters every finding; a file a rule should read and cannot is `SCAN-FILE-UNREADABLE`; `--fix` counts only what reached the disk (`SCAN-FIX-NOT-WRITTEN`, exit 1); `--pre-commit check` exits 1 on an error.
-- One pipeline (v4.54.0): the command line scan, `--gate`, `--pre-commit check` and the MCP tools `stenio_scan`, `stenio_diff` and `stenio_gate` run the same audits; the nearest `steniocheck.toml` up to the repository root applies and `--config` is honoured by every audit; an unknown configuration key is `SCAN-CONFIG-UNKNOWN-KEY` (error), a declared key no code applies is `SCAN-CONFIG-UNUSED-KEY` (warning), and `stenio config show [--path D] [--config F]` prints every key the file sets with its effect, file and line; `.steniocheck-whitelist-registry.json` keys are exact relative paths (an empty key or a non-object exits 2, an entry naming no file is `SCAN-EXEMPTION-STALE`); `cargo test` holds a positive and a negative fixture for each rule of the catalogue (`INFRA-TOPOLOGY-COMPLIANCE` is listed and has no emitter).
-- What is judged (v4.55.0): a full scan, `--gate` and `stenio_scan` also read every dot file and dot folder that Git does not ignore, and every tracked one, for the `SEC-SECRET*` rules whatever the extension, plus the `SEC-PLAINTEXT-SECRET` key-name heuristic for dotenv files (not `.example`, `.sample` or `.template`; `.git` and `.stversions` are skipped; no value is printed). `--diff staged` and `--pre-commit check` audit the staged content: when the working copy differs from the index, a private temporary checkout of the index is audited (configuration still comes from the working copy; `--fix` then exits 2). `--dry` and the duplication findings of `--gate` are identical for an unchanged tree. `general.name` and `general.version` are reported as `SCAN-CONFIG-UNUSED-KEY`.
-- Since 4.56.0 the `SEC-PLAINTEXT-SECRET` key-name heuristic judges every dotenv file the scan walks (`prod.env`, `secrets.env`), not only the dot ones.
-- Since 4.57.0 `stenio config show` prints every effective value with its source (`file:line` or `built-in default`).
-- `INFRA-TOPOLOGY-COMPLIANCE` (enforced since 4.57.0): with a `[topology]` table (`authorized_hub_nodes`, `edge_nodes`, `backend_nodes`, `dev_gpu_nodes`), a `DEPLOY_TARGET`, `DEPLOY_HOST` or `DEPLOY_NODES` assignment in `.sh`, `.ini`, `.yml` or `.yaml` that names an undeclared host is an error; without the table the rule judges nothing. Variables are not resolved.
-- **5.0.0 (breaking):** a run with at least one ERROR exits 1 in every scope, with `--only`, `--path` and every output mode, without `--strict` (still accepted). `--advisory` is the explicit report-only mode (exit 0; a failed `--fix` still exits 1; refused with `--gate` and `--pre-commit`). Warnings alone exit 0. The stenio-check action gains `advisory`; the container image major tag becomes `:5` (`:4` stays on the last 4.x), and the action track is `@v2` (`@v1` stays on 4.x).
-- Since 4.58.0 the ledger refuses text with a secret shape or an invisible or bidirectional character (nothing is stored) and labels answers that carry worker text as `untrusted`; `stenio hub receipt --row R --tree DIR -- CMD` records commit, tree fingerprint, exit and output hash, and `stenio hub closable` and `stenio backlog close` refuse a stale, failed or tree-changing receipt (4.59.0: also for clients of a served ledger; 4.58.0 receipts worked only on the ledger host and `backlog close` failed there). A tree that is not a Git checkout, such as the Obsidian vault, is fingerprinted by the content hash of its delivered files; hidden editor and VCS state is left out, and a changed file turns the receipt stale.
-- Unreleased (GB-513): a backlog row that carries `requires_spec` (optionally `=<path>`) is a spec-gated, large/risky row — `stenio hub spec draft` and `spec approve` record `spec.drafted` / `spec.approved` pinned to the spec SHA-256, `stenio hub claim` refuses until the current hash is approved and refuses again as soon as the spec is edited, and `stenio hub receipt --stage S --verdict V` records a Goldfish review stage. Rows without the token keep the old claim path with no extra step.
-- Since 4.59.0: `stenio <subcommand> --help` names the subcommand on its first line (`backlog` and `preflight` print their own text), the `--scope` help is derived from the accepted scopes, `GOV-LOG-EN-PRINT-COVERAGE` cites the pattern line, and the version stated by the gate banner, this README and `AGENTS.md` comes from `Cargo.toml` (a stale one fails the self-test).
-- 4.59.1: the container image builds again (the page version check moved to `cargo test`, and pull requests now build the image), and `binary-parity` accepts the help of `preflight`.
-- Since 4.60.0 the quota gate is the declared `[quota]` policy of the hub configuration, shipped as: refuse only an exhausted window (`stop_percent = 100`), warn from `advisory_percent = 80` (checkpoint; do not start a release that cannot be finished), with `[[quota.limit]]` entries per account or window; `stenio config show` and `hub status` print the values in force. A served ledger applies the declaration of its own host.
-- Since 4.60.0 a closed output pipe ends a command quietly (status 141); the `stenio-check` action serves the release of its own commit (`@v1` stays on 4.x, `@v2` is 5.x), so a consumer changes major only by changing its pin.
-- Since 4.61.0: a claim without a row joins a run only by `--run` or through the run its coordinator holds claims in; refused claims and hand-backs are `refused` events (a write refused for secret or hidden text still stores nothing), `join` records the session, and `export --run` holds the joins and refusals of its members; a takeover receives the newest checkpoint of the resource with its author and host; commands infer the worker of a bound session; every gate audit entry names the harness.
-- Since 4.61.0 a run without `--path` inside a Git checkout audits that checkout; the default Hub tree answers only outside every checkout and the run warns that it audits another directory. A gate rule id before prose is not a secret.
-- Since 4.62.0: a `STENIO_HUB_CONFIG` file may tighten the shipped limits, never loosen them; a quota reading does not fall inside its window; the served ledger believes only the workers of the calling client; a receipt must name its command, tree and output, and a checkout with assume-unchanged or skip-worktree files cannot be fingerprinted; a row handed back `done` stays closed outside a new run that lists it; `backlog close` names the rows that have no receipt; `hub answer` on a local ledger needs a terminal, and owner acts record who ran them as unverified; a named ledger that does not exist writes no queue; a full scan that selects no file exits 2. Also: a claim of new work is judged by the account of the worker and by the account declared for its harness; a served client with an `accounts` list in the client file pushes only those readings; the quota override is read from its recorded event; `hub audit` compares every result column, the questions, the overrides and the session bindings; claims released without a result and `blocked` hand-backs spend a separate budget (`attempts.churn`, 6); `backup --check` refuses a snapshot that does not hold the history of the live ledger; the gate lifts `GATE-PUBLISH` only for a lease that names the target and has the new `GATE-TEARDOWN` rule.
-- `compare-engines` (4.59.0) counts the frappe scope `ERROR [RULE]` lines, and a clone that fails or exceeds `--clone-timeout` (180 s) fails the comparison unless `--allow-skip owner/name` names it.
-- Since 4.59.0 a `$VAR` reference before a command (`NAME="$VAR" cmd`) is not a literal secret.
-- The scan and the gate report the same errors under `--scope all` (tested on every rule fixture, 4.57.0). Under a narrower scope the gate also judges governance, documentation and the queues, and it alone adds duplication and engine integrity.
-- A binary file that no rule reads is left after its first block (4.57.0): a vault scan went from about 1 GB of peak memory to 83 MB.
-- `stenio hub <command> [--json]`: the shared work ledger (v4.46.0), a local SQLite file written only by the engine (`$STENIO_HUB_DB`, else `$XDG_STATE_HOME/stenio/hub.db`; refused on network filesystems and synchronised folders). Commands: `join`, `run start|show|close`, `claim` (all or nothing, one fence per call, leases with expiry and takeover), `beat` (`--from-hook` for harness hooks), `release`, `status`, `event` (checkpoint handed to the successor), `handback` (refused for a stale fence; recorded, not replayed), `ask`/`answer`/`questions`, `backlog`, `quota refresh|put|show` (a source that cannot be read is `unknown`, never 0%), `audit` (hash chain plus state tables), `export` (JSON lines), `guide`. Exit codes: 0 done, 1 refused, 2 usage, 3 ledger unavailable. `backlog close` and `opportunity add` lock the queue directories and refuse to write while another worker holds `backlog:<prefix>:write` (`claim --path <root>` binds the claim to one queue directory). `handback` without `--row` returns a fence that holds no row. A claim of a row or slot reads the account's declared quota source when no fresh sample exists. Policy and quota sources are declared in `src/hub/defaults.toml` (override: `$STENIO_HUB_CONFIG` or `~/.config/stenio/hub.toml`). Since v4.51.0 the harness hook `guard` also refuses a file edit (every path argument and every file of a patch) inside the live `tree:` claim of another worker; `join` binds the declared session variable of its harness (`[session.harness]`) and warns when the worker is not bound; a row left to expire or handed back `failed` three times (`[attempts]`) is refused until the owner runs `reset-attempts`. Limits: one ledger per server or host and one Unix user, so edits are detected, not prevented.
-- MCP over **stdio** also offers `hub_join`, `hub_status`, `hub_claim`, `hub_beat`, `hub_release`, `hub_event`, `hub_handback`, `hub_ask`, `stenio_quota` and `stenio_backlog` (`structuredContent`, `isError`, paged); the HTTP server does not. Every tool result now carries `isError`: a rejected gate, a scan with errors, a missing path, invalid arguments, an unknown tool or a failed subcommand.
-- `stenio digest [--since 24h] [--lang en|pt-BR] [--send] [--test]`: what was done and by whom (harness, model, host), merges, blocks, incidents and what needs the owner, from the ledger, the gate record and the dispatcher record. Reads only; `--send` publishes to the ntfy topic of `~/.config/stenio/digest.toml` (silent priorities 1 and 2). Sentences come from `src/hub/locales/`. Example: `templates/digest.toml.example`; timer units: `deploy/digest/` (shipped disabled). Agent-written text is cut, stripped and redacted; the dispatcher section covers the machine that runs the digest.
-- `stenio dispatch status|once|stop|resume`: starts headless harness sessions for the ready rows of the open runs. Disabled until `~/.config/stenio/dispatch.toml` says `enabled = true`; every session runs through `stenio run` of the same binary and nothing starts unless `stenio run probe` proves its limits; it also needs measured quota room, a ledger fleet slot, no stop file and a caller outside any harness session. Time limit, stop switch (`stop`; `resume` is owner only, at a terminal) and a chained record under `~/.local/state/stenio/dispatch/`. Hermes is refused (killing it does not end its turn). The caller's environment still selects the ledger. Example: `templates/dispatch.toml.example`; units: `deploy/dispatch/`.
+- `stenio --scope frappe [--path <app root>]` runs every rule tagged `Frappe`.
+- `stenio --scope frappe --fix` adds `search_fields` to a DocType that `FRAPPE-LINK-TITLE` flags (bumping `modified`), and appends missing msgids to the catalogue with an empty `msgstr` under `# stenio-fix: translation needed`. A second run changes nothing.
+- `stenio pre-release --repo <app root> --tag vX [--prev vY] [--after-build] [--tagged]` runs the frappe, fork, and custom-rule scopes in parallel and checks `__version__`, tag usage, clean tree, `HEAD = origin/main`, FULL/TEXT-ONLY classification, translated msgids, credential shapes in the diff, Dockerfile `APP_REF`, and the built image marker.
+- `stenio pre-release --repo <this repository> --tag vX [--tagged]` checks the `Cargo.toml` version and tag, then runs every `run:` step of `.github/workflows/ci.yml` locally.
+- `stenio frappe-drift --repo <dir with the Dockerfile> [--runtime-frappe X] (--latest X | --latest-file F | --online)` compares the pinned `BASE_IMAGE` with the newest stable release of the same major and, optionally, with the running image.
 
-### Isolated runs for unattended agents (`stenio run`)
+### Release Verification & Operations
+
+- `stenio verify-host --host H --config <toml> --repo-root <dir>`: `[[parity.files]]` hashes over SSH, container restart policies, engine-version parity (`stenio_container`), unit restart limits (`unit_restarts_max`), and failed-unit limits (`failed_units_max`).
+- `stenio verify-release --host H --tag T [--project-dir D] [--repo R] [--public-url https://…] [--repo-compose F] [--host-compose F] [--protected-record 'DocType:name:modified'] [--expect-main] [--wait-secs N]`: read-only post-deploy checks over SSH, one PASS/FAIL/WARN line each, exit `1` on any FAIL. Covers backup age (manual and scheduled), host-name parity, compose key parity, compose hash parity, and polling service convergence.
+- `stenio release-engine --tag vX [--repo .] [--host H] [--container C] [--compose-dir D] [--service S] [--image-repo R] [--wait-secs N] [--build-timeout-secs N] [--install-dir D] [--rollout <file>] [--skip-ci] [--dry-run]`: tag-to-hosts release with rollback copies, image retag/pull, rollout parity across `deploy/rollout.toml` targets, rollback retention, self-test, hook fixtures, and vault/homelab scopes.
+- `stenio binary-parity --installed <bin> [--built <bin>]`: same bytes and every subcommand answers. `stenio drift --repo <scripts dir> --deployed <dir>`: behaviour differences between versioned and deployed scripts, comments ignored.
+- `stenio sweep [--days 7] [--owner <login>]...`: GitHub network sweep through `gh api` for red runs, failing PR checks, Dependabot alerts without a PR, and conflicting lockfile PRs. A failed `gh` call is `unverified` and fails the sweep.
+- `stenio compare-engines --old <bin> --new <bin> [--owner <login>]... [--repo <owner/name>]... [--tree PATH[=scope,...]]... [--trees <list>]... [--clone-timeout N] [--allow-skip owner/name]`: shallow-clones each repository, reads its CI scope, runs both engines, and fails when the new engine adds an `ERROR`, a passing run starts failing, an exit code is outside `0|1`, or a declared tree is missing. Branches the workflows trigger on are compared too.
+- MCP tools mirror the release path: `stenio_pre_release`, `stenio_verify_release`, and `stenio_verify_host` run the same argv-validated checks and return the exit code plus PASS/FAIL lines.
+
+### Secrets & Environment Guards
+
+- `stenio secrets-drift --store S [--master M] [--mirror HOST=F] [--consumer L=F] [--require KEY] [--decrypt]`: key and value drift across the master env, encrypted store, host mirrors, and consumers. Reports keys and hosts only.
+- `stenio secret-dumps --root DIR [--allow PREFIX]`: scans scratch space for files named after a secret key or carrying a credential (`SEC-SECRET-WRITTEN-TO-DISK`). Without `--root` it scans the harness scratch roots.
+- `stenio secret-identities [--env L=F] [--auth-json F] [--store F] [--decrypt] [--same A=B]`: one credential value under two names, or a provider not provisioned in the store (`SEC-ONE-VALUE-MANY-NAMES`).
+- `stenio redact --store F [--decrypt] [--tool N]` filters stdin to `[REDACTED:NAME]` (exit `3` on replacement, `2` drops output); `stenio redact --store F --scan PATH` finds stored values in transcripts and state databases, names only.
+- `stenio secrets-helper-check [--min N] [--state F] [--copy P --vault D] -- <helper>` counts what a helper yields without printing it (`SECRETS-HELPER-HAS-NO-FALLBACK`).
+- `stenio secrets-guard --repo <path> [--baseline <file>] [--scope mirror] [--history] [--history-baseline <file>] [--require-counts]`: gate for mirrored configuration repositories. It fails on tracked plaintext secrets outside the baseline, credential-shaped ignored paths (`git ls-files -ci --exclude-standard`), credential-shaped tracked paths, and (with `--history`) committed secret lines. The baseline never excuses credential-shaped paths, and the output is paths, lines, and rule ids only.
+
+### Backlog Queues & Opportunities
+
+- `stenio --backlog --next-id <HB|SB|MB|GB>` prints the next free id across the queue and its archive. `stenio backlog --fix` adds missing ids to `pending:` frontmatter without touching other keys.
+- `stenio backlog close <ID>... --note "..." [--state resolved|discarded] [--file batch.tsv] [--date YYYY-MM-DD] [--path <vault>] [--dry-run]` moves rows from `backlog.md` to `backlog-archive.md`, removes the ids from every `pending:` list in the same operation, and refuses the whole batch on any unknown, duplicated, or already archived id.
+- `stenio opportunity add --title '<RULE-ID>' --evidence ... --desired ... --acceptance ... [--origin 'agent, harness'] [--priority 🟠] [--ref <doc>] [--duplicate-of <id>] [--queue <P>] [--json] [--path <vault>] [--dry-run]` allocates the next `GB-` id, refuses an open or semantically duplicate title (unless `--duplicate-of`), inserts the formatted row after the last `GB` row, and adds the id to the referenced document's `pending:` list.
+- `stenio --scope homelab` audits the linked homelab queue with the same lifecycle model; `backlog-queues.toml` declares every queue, prefix, and network profile.
+
+### Shared Work Ledger (`stenio hub`)
+
+The ledger is a local SQLite file written only by the engine (`$STENIO_HUB_DB`, else `$XDG_STATE_HOME/stenio/hub.db`; refused on network filesystems and synchronised folders). Exit codes: `0` done, `1` refused, `2` usage, `3` ledger unavailable.
+
+- `stenio hub <command> [--json]`: `join`, `run start|show|close`, `claim`, `beat` (`--from-hook`), `release`, `status`, `event`, `handback`, `ask`/`answer`/`questions`, `backlog`, `quota refresh|put|show`, `audit`, `export`, `guide`. A claim without a row joins a run only by `--run`; `export --run` includes the joins and refusals of its members.
+- Claims are all-or-nothing with one fence per call, leases, and takeover. A row left to expire or handed back `failed` three times is refused until the owner runs `reset-attempts`. `backlog close` and `opportunity add` lock queue directories and refuse while another worker holds `backlog:<prefix>:write`.
+- `stenio hub receipt --row R --tree DIR -- CMD` records commit, tree fingerprint, exit, and output hash; `--stage S --verdict V` records a review stage; `--spec` pins the spec. `stenio hub closable` and `backlog close` refuse a stale, failed, or tree-changing receipt.
+- `stenio hub spec draft|approve|status`: a row carrying `requires_spec` (optionally `=<path>`) is spec-gated; claim refuses until the current spec SHA-256 is approved, and editing the spec invalidates the approval.
+- `stenio hub memory add|list|expire|index|check` keeps decisions, owner instructions, and lessons in `<vault>/governance/memory/` (override: `$STENIO_MEMORY_DIR` or `~/.config/stenio/memory.toml`). Secret shapes, hidden characters, and non-English text are refused.
+- `stenio hub route --size s|m|l --risk low|medium|high [--harness <name>]` recommends the cheapest adequate harness and model from `src/hub/routing.toml`; it is advisory only.
+- `stenio hub merge --repo <owner/name> --pr <n>` merges only a verified green head and records the decision (`stenio hub merges`). `--require-review` or `[merge] require_diff_review = true` demands a blind diff-review receipt; `--request-grant` asks the owner for the exact `stenio hub grant request --act merge.approve --pr <owner/name>#<n>@<head>` grant when a protected change is refused.
+- `stenio digest [--since 24h] [--lang en|pt-BR] [--send] [--test]`: what was done and by whom, merges, blocks, incidents, and what needs the owner. `--send` publishes to the ntfy topic of `~/.config/stenio/digest.toml` (examples and units in `deploy/digest/`).
+- `stenio dispatch status|once|stop|resume`: headless sessions for ready rows. Disabled until `~/.config/stenio/dispatch.toml` says `enabled = true`; every session runs through `stenio run`, needs measured quota room, a fleet slot, no stop file, and a caller outside any harness session. `resume` is owner-only at a terminal (`deploy/dispatch/`).
+- Limits: one ledger per server or host and one Unix user, so edits are detected, not prevented. Unknown quota is never `0%`.
+
+### Gate for Unattended Agents (`stenio gate`)
+
+`stenio gate hook|check|report|override|policy` is the command gate for agents that run with automatic approval.
+
+- `hook` is a harness hook for shell commands and file tools (Claude Code, Hermes, OpenCode: exit `2` and the reason on stderr; Antigravity: `{"decision":"deny"}`, otherwise `ask`, never `allow`).
+- `check --command <text>|--script <file>|--write <file>|--read <file>` judges without running or recording. `report --since 24h` summarises the hash-chained audit and exits `1` on a broken chain, a folder with no record, or a lost end anchor.
+- `override --rule <ID> --for 1h --reason <why> [--match <text>]` is owner-only: it needs a terminal, refuses inside an agent session, expires within 24 hours, and is logged. `--match` is compared with the denied command alone.
+- `policy` prints the rule list. The gate denies only what is declared in `src/gate/policy.toml`: `GATE-DESTROY`, `GATE-STORAGE`, `GATE-BACKUP`, `GATE-HISTORY`, `GATE-SECRET`, `GATE-POWER`, `GATE-DB`, `GATE-PUBLISH`, `GATE-TEARDOWN`, `GATE-LOAD`, `GATE-SELF`, `GATE-TRUST`, `GATE-MERGE`, `GATE-QUEUE`, `GATE-EXCLUDED`, and `GATE-UNREAD`. Everything else proceeds.
+- `GATE-PUBLISH` accepts a caller holding a live `release:<name>` or `deploy:<name>` claim that names the target. `GATE-SELF` covers the guard, harness hook and permission files, owner-only commands, and Stenio configuration/state files; since the 2026-11-29 decision the four operational settings files (`hub-remote.toml`, `memory.toml`, `dispatch.toml`, `digest.toml`) may be edited and recorded, while their removal and every other configuration file stay denied. A match-pinned grant (GB-524) may lift a configuration or hook edit. `GATE-TRUST` (the signer file, engine binary, and gate/grant sources) is lifted by no grant.
+- `$XDG_CONFIG_HOME/stenio/gate.toml` may add `protected_trees`, `protected_roots`, `guard_files`, `secret_files`, `small_hosts`, and set `audit_dir`; it cannot remove an entry. A broken file keeps its usable entries, is reported on every judged call, makes `gate check` exit `1`, and until fixed denies recursive deletes outside scratch areas as `GATE-UNREAD`.
+- Every judged command and edit is appended to a hash-chained JSON line file per host and day (`$STENIO_GATE_AUDIT_DIR`, `audit_dir`, else `$XDG_STATE_HOME/stenio/gate/audit`) with secrets redacted by pattern. Every gate entry names the harness.
+- **Limits:** it reads text, it is not a sandbox. It does not see a deletion or command computed by an interpreter or built at run time, a script written and run by the same command, a script named through an unknown variable, a download piped into a shell, a non-shell script, aliases, shell functions, `base64 | sh`, git aliases, `docker run`, `docker inspect`, a program that prints or deletes by itself, MCP or browser tools, sub-processes of an allowed program, a harness that does not call the hook or ignores its answer, or a hook that crashes or times out. A process of the same Unix user can edit the grants and the audit file; the chain and anchor show edits and cuts, they do not prevent them and cannot show a record removed together with its anchor.
+
+### Configuration, Fail-Closed Behaviour & One Pipeline
+
+- The command-line scan, `--gate`, `--pre-commit check`, and the MCP tools `stenio_scan`, `stenio_diff`, and `stenio_gate` run the same audits.
+- `#[cfg(test)]` covers only its item; a file a rule should read and cannot is `SCAN-FILE-UNREADABLE`; `--fix` counts only what reached disk (`SCAN-FIX-NOT-WRITTEN`, exit `1`); `--pre-commit check` exits `1` on an error.
+- A full scan, `--gate`, and `stenio_scan` read every dot file and dot folder Git does not ignore, and every tracked one, for the `SEC-SECRET*` rules regardless of extension, plus the `SEC-PLAINTEXT-SECRET` key-name heuristic for dotenv files. No value is printed.
+- Since 5.0.0, a run with at least one `ERROR` exits `1` in every scope, with `--only`, `--path`, and every output mode, without `--strict`. `--advisory` is report-only; warnings alone exit `0`.
+- A closed output pipe ends a command quietly (status `141`). A full scan that selects no file exits `2`.
+- `INFRA-TOPOLOGY-COMPLIANCE` reads a `[topology]` table and flags a `DEPLOY_TARGET`, `DEPLOY_HOST`, or `DEPLOY_NODES` assignment naming an undeclared host; without the table it judges nothing.
+
+---
+
+## 🧪 Isolated Runs for Unattended Agents (`stenio run`)
 
 A text gate judges commands it can read. `stenio run` limits what a process can do at all, with
 [bubblewrap](https://github.com/containers/bubblewrap) and no privilege:
@@ -328,7 +370,7 @@ supervisor refuses a claim of a row of another queue, and a run that releases th
 network until it ends. No CPU, memory or disk quota.
 Linux only; Ubuntu 24.04 needs an AppArmor profile that lets `bwrap` create user namespaces.
 
-## Sentinel: discovery and read-only infrastructure facts (`stenio sentinel`)
+## 🛰️ Sentinel Discovery (`stenio sentinel`)
 
 Discover, compare with intent, report coverage. Exit 0 clean, 1 findings, 3 incomplete (the blind list names every object that was not observed; findings take precedence). Unknown, stale or unreachable is never reported as healthy.
 
@@ -360,7 +402,7 @@ remote = "forge.example/owner/repo"
 reason = "deployment source"
 ```
 
-### Signed owner grants (`stenio hub grant`)
+## 🔐 Signed Owner Grants (`stenio hub grant`)
 
 Off until the owner enrolls a signer in a root-owned `owner-signers.toml`; then an agent can ask for
 one owner act (quota override, answer or dismissal, attempt reset, gate override or session, release
@@ -418,16 +460,6 @@ It does not stop whoever can become root on the verifying host. Steps: `stenio h
 | `FRAPPE-WHITELIST-NO-CALLER` | Frappe | **WARN** | A whitelisted function whose dotted path no `.js`/`.html`/`.json` (report, card, chart) or other app code names; module and function named apart (a JS helper, `from m import f`) count and whole-line comments are ignored; `[frappe] whitelist_external` exempts an endpoint called from outside (GB-054). |
 | `FRAPPE-CURRENCY-THRESHOLD-UNSET` | Frappe | **ERROR** | A threshold comparison over a Currency field resolved against the app's DocType JSONs (`(x or 0) >= LIMIT`, `flt(x) >= LIMIT`, the mirrored form, or an attribute read) with no earlier branch for the empty value: Frappe stores an unfilled Currency as 0.0, so an empty value silently reads zero (GB-123/GB-133). A zero-test (`x <= 0`, `x > 0`) and a name that is not Currency are never accused. |
 | `FRAPPE-PERMISSION-SCOPE` | Frappe | **ERROR** | A DocType (not a child table, not a Single) with a field that identifies a person — a Link whose `options` is `Member`/`User`, or a fieldname from the person vocabulary — that grants `read`/`write` to a broad role (`Miracena Member`, `Miracena Freelancer`, `Desk User`, `All`, `Guest`) while `hooks.py` registers neither `permission_query_conditions` nor `has_permission` for it. The allowlist is data (`permissions-public.txt` at the root of the app, one DocType per line with the reason after `#`); a missing file is an empty allowlist. `if_owner` does not silence it: the flag narrows one permission row, not the DocType. |
-| `FRAPPE-DOCTYPE-DECLARED-EVERYWHERE` | Frappe | **ERROR** | Every non-child DocType must appear in each registry the app has: `MATRIX` of tests/w5_permissions.py, `const INFO` of public/js/<app>.js, a translated msgid in the pt_BR catalogue, and a sidebar link or an allowlist (`sidebar_allowlist` file or a test `NO_SIDEBAR`). One finding per DocType lists every gap. Stale names in `MATRIX` and `INFO` are reported too. A registry the app does not have is not judged. (GB-208) |
-| `FRAPPE-PATCH-ORDER-DEPENDENCY` | Frappe | **ERROR** | A patch listed in patches.txt reads `DocType.field` (get_all, get_list, get_value, count, exists with a literal DocType) that a patch listed LATER writes with `frappe.db.set_value`, and the reader does not write it itself. (GB-201) |
-| `MIRACENA-DOCTYPE-NO-RULES` | Frappe | **ERROR** | A key of `RULES` (including `rules[...] =` extensions) names no DocType JSON of the app and no Frappe core DocType. The opposite direction, a DocType without an entry, is FRAPPE-RULES-COVERAGE. (GB-160) |
-| `FRAPPE-SIDEBAR-ALLOWLIST-PARITY` | Frappe | **WARN** | A `NO_SIDEBAR` collection in a test module names a DocType that the `[frappe] sidebar_allowlist` file lacks. (GB-027) |
-| `FRAPPE-PRIVACY-LIST-NAMES-EXIST` | Frappe | **ERROR** | Module-level DocType collections named `*PERSONAL*`, `*PRIVACY*` or `EXCLUDED` (two or more entries that are app DocTypes) must name only existing DocTypes; and every such list must be covered by the app's block list (`*PERSONAL_NAMES` / `*PERSONAL_SOURCES` outside tests). (GB-210) |
-| `FRAPPE-TEST-VERDICT` | Frappe | **ERROR** | Every module of the rehearsal list (or, without a reachable rehearsal script, every `tests/*.py` with `run()` that has half of the contract) must, inside `run()`, print `<module> OK` or `<module> N FAILED` and raise `SystemExit(1)` (or `sys.exit(1 ...)`) on failure. (GB-057) |
-| `FRAPPE-TEST-CLEANUP-DEFERRED` | Frappe | **ERROR** | A test inserts a DocType whose name is deterministic (`autoname` `field:` or `format:` without a series) with no protection at the insert: no enclosing `try`/`finally` that deletes, no earlier `exists`/delete of that DocType in the same function, and no run-unique identity in the module (`fixture.mail(`, `fixture.TAG`, `generate_hash`, `uuid`). Inserts expected to be refused (`_fails(`, `assertRaises`) are ignored. (GB-043) |
-| `FRAPPE-ACCESS-LOG-SYNC-ASSERT` | Frappe | **ERROR** | A test function reads `Access Log` (count, exists, get_all, get_list, get_value) and neither sets `frappe.in_test = True` (or calls `toggle_test_mode(True)`) nor flushes the deferred queue. Applies to Frappe 16 or later (Dockerfile `BASE_IMAGE`; every version when unpinned). (GB-065) |
-| `FRAPPE-DEAD-EXCEPT` | Frappe | **ERROR** | An `except` clause names a Frappe exception that the pinned Frappe major (Dockerfile `BASE_IMAGE`; every version when unpinned) no longer raises. Versioned table: `assign_to.DuplicateToDoError`, dead since Frappe 15. (GB-063) |
-| `TEST-NO-MASKED-LITERAL` | Frappe | **ERROR** | A quoted string in a Python module under `<app>/tests` carries a redaction mask: four or more asterisks, three or more asterisks glued to a digit, letter, `+` or `@`, or an upper-case `[REDACTED]`. (GB-061) |
 | `FRAPPE-DOCTYPE-DECLARED-EVERYWHERE` | Frappe | **ERROR** | Every non-child DocType must appear in each registry the app has: `MATRIX` of tests/w5_permissions.py, `const INFO` of public/js/<app>.js, a translated msgid in the pt_BR catalogue, and a sidebar link or an allowlist (`sidebar_allowlist` file or a test `NO_SIDEBAR`). One finding per DocType lists every gap. Stale names in `MATRIX` and `INFO` are reported too. A registry the app does not have is not judged. (GB-208) |
 | `FRAPPE-PATCH-ORDER-DEPENDENCY` | Frappe | **ERROR** | A patch listed in patches.txt reads `DocType.field` (get_all, get_list, get_value, count, exists with a literal DocType) that a patch listed LATER writes with `frappe.db.set_value`, and the reader does not write it itself. (GB-201) |
 | `MIRACENA-DOCTYPE-NO-RULES` | Frappe | **ERROR** | A key of `RULES` (including `rules[...] =` extensions) names no DocType JSON of the app and no Frappe core DocType. The opposite direction, a DocType without an entry, is FRAPPE-RULES-COVERAGE. (GB-160) |
@@ -506,7 +538,7 @@ It does not stop whoever can become root on the verifying host. Steps: `stenio h
 | `GOV-AGENT-LAWS` | Gov | **ERROR** | Validates agent constitution and governance rules in `AGENTS.md`. |
 | `VAULT-TAG-TAXONOMY` | Docs | **WARN** | Restricts tags to canonical taxomony cataloged in `_tags.md`. |
 
-### Host and operations checks (`stenio hostops`)
+## 🖥️ Host & Operations Checks (`stenio hostops`)
 
 Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETWORK` and `BACKUP-ARTIFACT-VERIFY`, which keep their ERROR there outside mirrored repository checkouts), with `stenio --only <RULE_ID> --path <dir>` and with `stenio hostops lint --path <dir>` (declared severity). Probes are read-only and run on request; they exit 1 on findings and 2 when the input cannot be read. `stenio --explain <RULE_ID>` has the details.
 
@@ -526,7 +558,7 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 
 ---
 
-## Document rules (`src/docrules/`)
+## 📄 Document Rules (`src/docrules/`)
 
 One file per rule, each carrying its audit, mutation proof (`--self-test`) and reference (`stenio --explain <ID>`).
 They run on any `--path` (a directory or one document) and stay silent where they have nothing to judge.
@@ -553,7 +585,7 @@ They run on any `--path` (a directory or one document) and stay silent where the
 | `DOC-OFFSET-SANITY` | error | declared flash size against partition ranges |
 | `LANG-ENGLISH-REQUIRED` | error | new or changed Portuguese in any tree (see below) |
 
-## English by default (`LANG-ENGLISH-REQUIRED`, `stenio language`)
+## 🌐 English by Default (`LANG-ENGLISH-REQUIRED`, `stenio language`)
 
 New or changed Portuguese is an error in every scope, in `--gate`, `--scope frappe` and the MCP
 `stenio_scan`, `stenio_diff` and `stenio_gate` tools. Judged: Markdown, text and HTML (frontmatter
@@ -586,6 +618,21 @@ prints the ledger totals.
 
 ---
 
+## 🧱 Security Model & Limits
+
+StenioSentinel is deliberately explicit about what each mechanism can and cannot prove.
+
+- **The static engine reads text.** It does not execute the code it audits, so a rule proves only the pattern it matches. `--explain <RULE_ID>` states each rule's exact scope and blind spots.
+- **The command gate is not a sandbox.** `stenio gate` judges the commands and file writes a harness presents to it; an interpreter, an unknown variable, a downloaded script, a harness that ignores the hook, or a process of the same Unix user can step outside the judgement. The hash chain and anchor reveal edits and cuts; they do not prevent them.
+- **`stenio run` is the sandbox.** It is only as strong as the kernel and the arguments. `--with-credential` lets the agent read that credential; the public internet can receive anything the run can read; caches are shared between sandboxed runs, so one run can poison what a later one builds. Never run `git` or build tools in a task directory on the host. No CPU, memory, or disk quota is enforced. Linux only; Ubuntu 24.04 needs an AppArmor profile that lets `bwrap` create user namespaces.
+- **The ledger detects, it does not prevent.** One ledger per server or host and one Unix user means concurrent edits are visible in the audit, not impossible. Unknown quota is reported as unknown, never as `0%`.
+- **Verified merges prove only what the checks prove.** The engine reads the forge's check results on the exact head; it cannot see an external tool that pulls a branch and trusts the `gh` of the machine.
+- **Grants are scoped and single-use.** The signer file, engine binary, and gate/grant sources remain `GATE-TRUST`; a grant cannot lift them. A grant does not stop whoever can become root on the verifying host.
+- **Secrets are never echoed.** Secret rules report paths, line numbers, and key names only; redaction replaces values with `[REDACTED:NAME]`.
+- **Language and documentation checks are textual.** They judge new or changed Portuguese and declared counts; a generated or quoted span may be outside their reach, and the ledger records debt rather than pretending it is gone.
+
+---
+
 ## 📜 License
 
 Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE).
@@ -602,7 +649,11 @@ For proprietary integrations, enterprise compliance, or sovereign deployments wi
 
 ---
 
-🛡️ Human-in-the-Loop Agentic Engineering
+<div align="center">
 
-Developed by Carlos Eduardo Rodrigues with AI coding agents.
-Every change is verified by the deterministic quality gate StenioSentinel.
+### 🛡️ Human-in-the-Loop Agentic Engineering
+
+Developed by [Carlos Eduardo Rodrigues](https://github.com/ceduardorodrig) with AI coding agents.
+Every change is verified by the deterministic quality gate [StenioSentinel](https://github.com/ceduardorodrig/STENIO-SENTINEL).
+
+</div>
