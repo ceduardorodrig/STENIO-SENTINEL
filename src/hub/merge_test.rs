@@ -367,9 +367,80 @@ pub fn cases() -> Vec<(String, bool)> {
                     f,
                     "repos/o/r/actions/runs",
                     json!({"total_count": 0, "workflow_runs": []}),
-                )
+                );
+                set(
+                    f,
+                    "repos/o/r/actions/workflows/ci.yml/runs",
+                    json!({"total_count": 0, "workflow_runs": []}),
+                );
             },
             "check_missing",
+        ),
+        (
+            "run only in the workflow's own listing",
+            REPO,
+            |f| {
+                set(
+                    f,
+                    "repos/o/r/actions/runs",
+                    json!({"total_count": 0, "workflow_runs": []}),
+                );
+                set(
+                    f,
+                    "repos/o/r/actions/workflows/ci.yml/runs",
+                    json!({"total_count": 1, "workflow_runs": [{"name": "ci", "status": "completed",
+                        "conclusion": "success", "path": ".github/workflows/ci.yml"}]}),
+                );
+            },
+            "merged",
+        ),
+        (
+            "run path reported with a leading ./",
+            REPO,
+            |f| {
+                set(
+                    f,
+                    "repos/o/r/actions/runs",
+                    json!({"total_count": 1, "workflow_runs": [{"name": "ci", "status": "completed",
+                        "conclusion": "success", "path": "./.github/workflows/ci.yml"}]}),
+                );
+            },
+            "merged",
+        ),
+        (
+            "the workflow's own listing is unreadable",
+            REPO,
+            |f| {
+                set(
+                    f,
+                    "repos/o/r/actions/runs",
+                    json!({"total_count": 0, "workflow_runs": []}),
+                );
+                set(
+                    f,
+                    "repos/o/r/actions/workflows/ci.yml/runs",
+                    json!("BROKEN"),
+                );
+            },
+            "unreadable",
+        ),
+        (
+            "the workflow's own listing shows a failed run",
+            REPO,
+            |f| {
+                set(
+                    f,
+                    "repos/o/r/actions/runs",
+                    json!({"total_count": 0, "workflow_runs": []}),
+                );
+                set(
+                    f,
+                    "repos/o/r/actions/workflows/ci.yml/runs",
+                    json!({"total_count": 1, "workflow_runs": [{"name": "ci", "status": "completed",
+                        "conclusion": "failure", "path": ".github/workflows/ci.yml"}]}),
+                );
+            },
+            "check_failed",
         ),
         (
             "required check absent",
