@@ -3,18 +3,27 @@
 //! when the tree moved. A command that changes the tree proves nothing about it. A tree that is
 //! not a Git checkout (GB-519, the Obsidian vault) is fingerprinted by the content hash of its
 //! delivered files, so a changed file turns the receipt stale just as a moved HEAD does.
+//!
+//! `--stage pr-diff` (GB-522) records a blind diff review instead: the reviewer reads only the
+//! pull request diff on its input, and the receipt binds the repository, pull request, exact head
+//! and diff hash. `hub merge` judges that receipt, so a passing review of the verified head is the
+//! gate an ordinary pull request crosses without a human step.
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use super::merge::Forge;
 use super::remote::{self, Remote};
 use super::store::{NewEvent, Store, append};
 use super::{HubError, HubResult, config, ledger, resource};
 
 pub const KIND: &str = "receipt";
+/// The blind review stage; the replay proof of a tree is the `tree` stage.
+pub const PR_DIFF: &str = "pr-diff";
 /// A Git checkout: HEAD plus every difference from it.
 pub const VCS_GIT: &str = "git";
 /// A plain directory: the content hash of its delivered files.
@@ -202,6 +211,12 @@ fn row_name(row: &str) -> HubResult<String> {
     Ok(format!("row:{id}"))
 }
 
+/// The ledger name of the blind review of one pull request. It is not a claimable resource: the
+/// worker holds `repo:<owner/name>` while it reviews, and `hub merge` reads this name back.
+pub fn pr_resource(repo: &str, pr: u64) -> String {
+    format!("pr:{}#{pr}", repo.to_ascii_lowercase())
+}
+
 /// The worker must hold the row: a receipt is part of working on it.
 fn require_holder(conn: &Connection, worker: &str, name: &str) -> HubResult<()> {
     ledger::worker(conn, worker)?;
@@ -255,6 +270,18 @@ impl Ledger<'_> {
         }
     }
 
+    fn put_pr(&mut self, worker: &str, repo: &str, pr: u64, payload: &Value) -> HubResult<()> {
+        match self {
+            Ledger::Local(store) => record_pr(store, worker, repo, pr, payload),
+            Ledger::Served(server) => server
+                .call(
+                    "pr_receipt_put",
+                    json!({"worker": worker, "repo": repo, "pr": pr, "payload": payload}),
+                )
+                .map(|_| ()),
+        }
+    }
+
     fn latest(&mut self, name: &str) -> HubResult<Option<Value>> {
         match self {
             Ledger::Local(store) => store.read(|conn| latest(conn, name)),
@@ -285,9 +312,43 @@ pub fn record(store: &mut Store, worker: &str, row: &str, payload: &Value) -> Hu
     })
 }
 
+/// Stores a receipt of a pull request its worker's repository claim covers.
+pub fn record_pr(
+    store: &mut Store,
+    worker: &str,
+    repo: &str,
+    pr: u64,
+    payload: &Value,
+) -> HubResult<()> {
+    check_shape(payload)?;
+    let held = format!("repo:{}", repo.to_ascii_lowercase());
+    let name = pr_resource(repo, pr);
+    store.write(|tx| {
+        require_holder(tx, worker, &held)?;
+        append(
+            tx,
+            NewEvent {
+                worker,
+                run: None,
+                kind: KIND,
+                resource: &name,
+                payload: payload.clone(),
+            },
+        )?;
+        Ok(())
+    })
+}
+
 /// The newest receipt of a row, `null` when it has none.
 pub fn latest_of(store: &mut Store, row: &str) -> HubResult<Value> {
     let name = row_name(row)?;
+    let receipt = store.read(|conn| latest(conn, &name))?;
+    Ok(json!({"ok": true, "receipt": receipt}))
+}
+
+/// The newest blind review of a pull request, `null` when it has none.
+pub fn latest_pr(store: &mut Store, repo: &str, pr: u64) -> HubResult<Value> {
+    let name = pr_resource(repo, pr);
     let receipt = store.read(|conn| latest(conn, &name))?;
     Ok(json!({"ok": true, "receipt": receipt}))
 }
@@ -351,7 +412,12 @@ pub fn run(
 
 fn finish(book: &mut Ledger<'_>, worker: &str, name: &str, payload: Value) -> HubResult<Value> {
     book.put(worker, name, &payload)?;
-    let ok = payload["authoritative"] == json!(true) && payload["exit"] == json!(0);
+    let passed = if payload["stage"] == json!(PR_DIFF) {
+        payload["verdict"] == json!("pass")
+    } else {
+        payload["exit"] == json!(0)
+    };
+    let ok = payload["authoritative"] == json!(true) && passed;
     let mut answer = payload;
     answer["ok"] = json!(ok);
     answer["row"] = json!(name);
@@ -386,6 +452,179 @@ pub fn run_with(
     payload["command"] = json!(command);
     payload["sandboxed"] = json!(true);
     finish(&mut book, worker, &name, payload)
+}
+
+/// A blind review of one pull request diff (GB-522). The reviewer runs with the diff on its
+/// input, so it sees the change and nothing about the author. The receipt binds the repository,
+/// pull request, exact head and diff hash; `hub merge` judges it before merging.
+pub fn run_pr_diff(
+    book: &mut Ledger<'_>,
+    worker: &str,
+    repo: &str,
+    pr: u64,
+    tree: Option<&Path>,
+    head: Option<&str>,
+    diff: Option<&Path>,
+    forced: Option<&str>,
+    command: &[String],
+) -> HubResult<Value> {
+    if !(super::merge::plain(repo) && repo.matches('/').count() == 1 && pr > 0) {
+        return Err(HubError::Usage(
+            "give --repo owner/name and --pr N".to_string(),
+        ));
+    }
+    if command.is_empty() {
+        return Err(HubError::Usage("give a command after `--`".to_string()));
+    }
+    super::hygiene::check(&json!({"command": command}))?;
+    book.check_holder(worker, &format!("repo:{}", repo.to_ascii_lowercase()))?;
+    let head = match head {
+        Some(head) => checked_head(head)?,
+        None => forge_head(repo, pr)?,
+    };
+    let diff = match diff {
+        Some(path) if path == Path::new("-") => {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| HubError::Usage(format!("cannot read stdin: {e}")))?;
+            text
+        }
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?,
+        None => forge_diff(repo, pr)?,
+    };
+    let payload = measure_review(tree, command, &diff, forced)?;
+    let mut payload = payload;
+    payload["stage"] = json!(PR_DIFF);
+    payload["repo"] = json!(repo.to_ascii_lowercase());
+    payload["pr"] = json!(pr);
+    payload["head"] = json!(head);
+    payload["diff_sha256"] = json!(hex(&Sha256::digest(diff.as_bytes())));
+    finish_pr(book, worker, repo, pr, payload)
+}
+
+fn finish_pr(
+    book: &mut Ledger<'_>,
+    worker: &str,
+    repo: &str,
+    pr: u64,
+    payload: Value,
+) -> HubResult<Value> {
+    book.put_pr(worker, repo, pr, &payload)?;
+    let ok = payload["authoritative"] == json!(true)
+        && payload["verdict"] == json!("pass")
+        && payload["exit"] == json!(0);
+    let mut answer = payload;
+    answer["ok"] = json!(ok);
+    answer["resource"] = json!(pr_resource(repo, pr));
+    Ok(answer)
+}
+
+fn checked_head(head: &str) -> HubResult<String> {
+    let head = head.trim();
+    if (7..=64).contains(&head.len()) && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(head.to_ascii_lowercase());
+    }
+    Err(HubError::Usage(
+        "--head must be a commit hash of 7 to 64 hexadecimal digits".to_string(),
+    ))
+}
+
+fn forge_head(repo: &str, pr: u64) -> HubResult<String> {
+    let path = format!("repos/{repo}/pulls/{pr}");
+    match super::merge::Gh.get(&path) {
+        Ok(Some(body)) => body["head"]["sha"]
+            .as_str()
+            .map(checked_head)
+            .transpose()?
+            .ok_or_else(|| {
+                HubError::refused(
+                    "unreadable",
+                    format!("{path} has no head commit"),
+                    "give --head with the full commit",
+                )
+            }),
+        Ok(None) => Err(HubError::refused(
+            "unreadable",
+            format!("{path} was not found"),
+            "give --head and --diff, or read the pull request with gh",
+        )),
+        Err(e) => Err(HubError::refused("unreadable", e, "give --head and --diff")),
+    }
+}
+
+fn forge_diff(repo: &str, pr: u64) -> HubResult<String> {
+    let path = format!("repos/{repo}/pulls/{pr}");
+    super::merge::Gh
+        .diff(&path)
+        .map_err(|e| HubError::refused("unreadable", e, "give --diff <file> or --diff -"))
+}
+
+/// The reviewer's verdict: an explicit `--verdict`, else a JSON `verdict` on its output, else its
+/// exit code. A reviewer that says fail but exits 0 still fails the review.
+fn review_verdict(exit: i32, stdout: &[u8], forced: Option<&str>) -> &'static str {
+    if let Some(word) = forced {
+        if word.eq_ignore_ascii_case("pass") {
+            return "pass";
+        }
+        if word.eq_ignore_ascii_case("fail") {
+            return "fail";
+        }
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout) {
+        if let Some(word) = map.get("verdict").and_then(Value::as_str) {
+            if word.eq_ignore_ascii_case("pass") {
+                return "pass";
+            }
+            if word.eq_ignore_ascii_case("fail") {
+                return "fail";
+            }
+        }
+    }
+    if exit == 0 { "pass" } else { "fail" }
+}
+
+/// Runs the reviewer with the diff on its input and hashes what came out.
+fn measure_review(
+    dir: Option<&Path>,
+    command: &[String],
+    diff: &str,
+    forced: Option<&str>,
+) -> HubResult<Value> {
+    let Some((program, args)) = command.split_first() else {
+        return Err(HubError::Usage("give a command after `--`".to_string()));
+    };
+    let mut runner = Command::new(program);
+    runner
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = dir {
+        runner.current_dir(dir);
+    }
+    let mut child = runner
+        .spawn()
+        .map_err(|e| HubError::Usage(format!("cannot run {program}: {e}")))?;
+    if let Some(mut input) = child.stdin.take() {
+        input
+            .write_all(diff.as_bytes())
+            .map_err(|e| HubError::Usage(format!("cannot write the diff to {program}: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| HubError::Usage(format!("cannot wait for {program}: {e}")))?;
+    let mut output = Sha256::new();
+    output.update(out.stdout.len().to_le_bytes());
+    output.update(&out.stdout);
+    output.update(&out.stderr);
+    let exit = out.status.code().unwrap_or(-1);
+    let verdict = review_verdict(exit, &out.stdout, forced);
+    Ok(json!({
+        "command": command, "exit": exit, "output_sha256": hex(&output.finalize()),
+        "verdict": verdict, "authoritative": true, "reviewer": program,
+    }))
 }
 
 /// Runs `command` in `dir` between two fingerprints of the tree.
@@ -428,9 +667,34 @@ fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
         .transpose()
 }
 
-/// A receipt names its command, the tree it ran on and what came out.
+/// A receipt names its command, what it ran on and what came out.
 pub fn check_shape(receipt: &Value) -> HubResult<()> {
     let text = |key: &str| receipt[key].as_str().is_some_and(|v| !v.is_empty());
+    let hex = |key: &str| {
+        receipt[key]
+            .as_str()
+            .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if receipt["stage"] == json!(PR_DIFF) {
+        let complete = text("repo")
+            && receipt["pr"].as_u64().is_some_and(|n| n > 0)
+            && receipt["head"].as_str().is_some_and(|h| {
+                (7..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            && hex("diff_sha256")
+            && receipt["command"].as_array().is_some_and(|c| !c.is_empty())
+            && receipt["exit"].is_i64()
+            && ["pass", "fail"].contains(&receipt["verdict"].as_str().unwrap_or_default())
+            && receipt["authoritative"].is_boolean();
+        if complete {
+            return Ok(());
+        }
+        return Err(HubError::refused(
+            "incomplete_receipt",
+            "the review receipt lacks its repository, pull request, head, diff hash or verdict",
+            "run `stenio hub receipt --stage pr-diff` again",
+        ));
+    }
     // A receipt without `vcs` was recorded before content receipts existed: it is a Git one.
     let vcs = receipt["vcs"].as_str().unwrap_or(VCS_GIT);
     let complete = matches!(vcs, VCS_GIT | VCS_CONTENT)
@@ -456,6 +720,54 @@ pub fn check_shape(receipt: &Value) -> HubResult<()> {
                 "run `stenio hub receipt` again",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Whether a blind review proves exactly this pull request head (GB-522). A review of another
+/// head proves nothing; a failed one blocks the merge until a new review is recorded.
+pub fn judge_pr(receipt: &Value, repo: &str, pr: u64, head: &str) -> HubResult<()> {
+    check_shape(receipt)?;
+    let again = format!(
+        "run `stenio hub receipt --stage pr-diff --repo {repo} --pr {pr}` again on the final head"
+    );
+    if receipt["stage"] != json!(PR_DIFF) {
+        return Err(HubError::refused(
+            "review_unreadable",
+            format!("the newest receipt of {repo}#{pr} is not a blind diff review"),
+            again,
+        ));
+    }
+    let same = receipt["repo"]
+        .as_str()
+        .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+        && receipt["pr"].as_u64() == Some(pr);
+    if !same {
+        return Err(HubError::refused(
+            "review_scope",
+            format!("the review receipt names another pull request than {repo}#{pr}"),
+            again,
+        ));
+    }
+    if receipt["head"].as_str() != Some(head) {
+        return Err(HubError::refused(
+            "stale_receipt",
+            format!(
+                "the review is for head {}, not the verified head {head}",
+                receipt["head"].as_str().unwrap_or("unknown")
+            ),
+            again,
+        ));
+    }
+    if receipt["verdict"] != json!("pass") || receipt["exit"] != json!(0) {
+        return Err(HubError::refused(
+            "review_failed",
+            format!(
+                "the blind review of {repo}#{pr} at {head} did not pass (verdict {})",
+                receipt["verdict"].as_str().unwrap_or("unknown")
+            ),
+            again,
+        ));
     }
     Ok(())
 }
@@ -583,6 +895,63 @@ pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HEAD: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+
+    fn review(verdict: &str, head: &str) -> Value {
+        json!({"stage": PR_DIFF, "repo": "o/r", "pr": 7, "head": head,
+            "diff_sha256": "a".repeat(64), "command": ["goldfish", "review"],
+            "exit": if verdict == "pass" { 0 } else { 1 }, "verdict": verdict,
+            "output_sha256": "b".repeat(64), "authoritative": true})
+    }
+
+    #[test]
+    fn a_review_verdict_comes_from_the_flag_json_or_exit() {
+        assert_eq!(review_verdict(0, b"", None), "pass");
+        assert_eq!(review_verdict(1, b"", None), "fail");
+        assert_eq!(review_verdict(0, br#"{"verdict":"fail"}"#, None), "fail");
+        assert_eq!(review_verdict(1, br#"{"verdict":"pass"}"#, None), "pass");
+        assert_eq!(review_verdict(0, b"", Some("fail")), "fail");
+    }
+
+    #[test]
+    fn a_pr_review_receipt_has_its_own_shape() {
+        assert!(check_shape(&review("pass", HEAD)).is_ok());
+        let mut thin = review("pass", HEAD);
+        thin["diff_sha256"] = json!("");
+        assert_eq!(code(check_shape(&thin)), "incomplete_receipt");
+        // An old tree receipt is still valid under its own shape.
+        assert!(
+            check_shape(&json!({"clone": "/t", "commit": HEAD, "tree_hash": "c",
+            "output_sha256": "d", "command": ["true"], "exit": 0,
+            "authoritative": true}))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_review_proves_only_its_exact_head_and_a_pass() {
+        assert!(judge_pr(&review("pass", HEAD), "o/r", 7, HEAD).is_ok());
+        assert_eq!(
+            code(judge_pr(&review("pass", HEAD), "o/r", 7, &"0".repeat(40))),
+            "stale_receipt"
+        );
+        assert_eq!(
+            code(judge_pr(&review("fail", HEAD), "o/r", 7, HEAD)),
+            "review_failed"
+        );
+        assert_eq!(
+            code(judge_pr(&review("pass", HEAD), "o/other", 7, HEAD)),
+            "review_scope"
+        );
+    }
+
+    fn code(outcome: HubResult<()>) -> String {
+        match outcome {
+            Ok(()) => "ok".to_string(),
+            Err(e) => e.code().to_string(),
+        }
+    }
 
     fn scratch(label: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

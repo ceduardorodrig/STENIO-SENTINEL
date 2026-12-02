@@ -67,6 +67,11 @@ agy = "ANTIGRAVITY_CONVERSATION_ID"
 # `hub status` and `hub backup --check` report a ledger backup older than this.
 max_age_secs = 93600
 
+[merge]
+# Refuse a pull request without a passing blind diff-review receipt (`hub receipt --stage
+# pr-diff`) for its exact head. A receipt that exists is always judged, required or not.
+require_diff_review = false
+
 # Read-only commands that report account limits. Stenio never reads key files.
 [[quota.source]]
 account = "anthropic"

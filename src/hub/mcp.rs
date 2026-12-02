@@ -270,6 +270,7 @@ fn call(name: &str, args: &Arguments<'_>, root: &Path, db: Option<&Path>) -> Hub
             &args.required("repo")?,
             pr,
             args.text("row")?.as_deref(),
+            &super::merge::Options::default(),
         );
     }
     let server = match db {

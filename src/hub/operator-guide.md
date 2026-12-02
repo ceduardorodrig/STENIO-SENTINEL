@@ -120,6 +120,7 @@ One path only:
 
     stenio hub claim --worker <id> repo:<owner/name>
     stenio hub merge --worker <id> --repo <owner/name> --pr <n> [--row <ID>]
+    stenio hub merge ... [--require-review] [--request-grant] [--grant-for 24h]
     stenio hub release --worker <id> --fence <n>
 
 (MCP: `hub_claim`, `hub_merge`.) The engine merges only when it has itself read that the pull request
@@ -131,6 +132,27 @@ about the pull request (or its `--row`) no longer holds it: the merge proceeds a
 recorded in the merge record; `stenio hub merges` shows it as a warning, and only the owner settles
 the question. It records worker, harness, model, session, host, repository, pull request, title,
 head, merge commit, file count, checks, time and how to undo; `stenio hub merges` reads it back.
+
+**Blind diff review (Goldfish, GB-522).** An ordinary pull request can also carry a review receipt
+from a reviewer that sees only the diff:
+
+    stenio hub receipt --stage pr-diff --worker <id> --repo <owner/name> --pr <n> -- <reviewer>
+
+The reviewer reads the diff on its input; a zero exit (or a JSON `{"verdict":"pass"}` on its output)
+is a pass, and the receipt binds the repository, pull request, exact head and diff hash. `hub merge`
+always judges a receipt that exists: a failed one refuses (`review_failed`) and one of another head
+proves nothing (`stale_receipt`). With `--require-review`, or `[merge] require_diff_review = true`
+in `hub.toml`, a missing receipt refuses (`review_missing`). So green CI plus a passing review of
+the exact head merges with no human step.
+
+**Signed grants for a protection.** When the merge refuses with `guards_itself` (or `publishes`),
+the refusal carries `grant_request` with the exact command, for example:
+
+    stenio hub grant request --worker <id> --act merge.approve \
+      --pr <owner/name>#<n>@<full head> --for 24h --reason "<why>"
+
+Run that command (or pass `--request-grant` to `hub merge` and it asks in the same step). The owner
+signs on their device; `hub merge` then merges that exact head. Asking is not a permission.
 
 It still refuses (leave the pull request open, report the reason):
 

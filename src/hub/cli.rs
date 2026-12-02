@@ -338,22 +338,40 @@ enum Cmd {
         #[arg(long, default_value = "cli")]
         via: String,
     },
-    /// Run a command on a tree and record commit, tree fingerprint, exit and output hash
+    /// Record a replay proof of a tree, or a blind diff review of a pull request
     Receipt {
         #[command(flatten)]
         who: Who,
-        #[arg(long)]
-        row: String,
+        #[arg(
+            long,
+            default_value = "tree",
+            help = "tree: replay proof; pr-diff: blind review of a pull request diff; or Goldfish spec stage"
+        )]
+        stage: String,
+        #[arg(long, help = "tree: the row the proof belongs to")]
+        row: Option<String>,
         #[arg(
             long,
             help = "Tree the command runs in: a Git checkout or a plain directory"
         )]
-        tree: std::path::PathBuf,
-        #[arg(long, help = "Goldfish review stage this receipt belongs to")]
-        stage: Option<String>,
+        tree: Option<std::path::PathBuf>,
+        #[arg(long, help = "pr-diff: owner/name")]
+        repo: Option<String>,
+        #[arg(long, help = "pr-diff: pull request number")]
+        pr: Option<u64>,
         #[arg(
             long,
-            help = "Verdict of the stage (default: pass on exit 0, else fail)"
+            help = "pr-diff: expected head commit (default: read from the forge)"
+        )]
+        head: Option<String>,
+        #[arg(
+            long,
+            help = "pr-diff: diff file, or `-` for the input (default: read from the forge)"
+        )]
+        diff: Option<std::path::PathBuf>,
+        #[arg(
+            long,
+            help = "Verdict of the review stage (default: pass on exit 0, else fail)"
         )]
         verdict: Option<String>,
         #[arg(long, help = "Spec file to pin to (default: the row's requires_spec)")]
@@ -381,6 +399,22 @@ enum Cmd {
         pr: u64,
         #[arg(long, help = "Backlog row the work belongs to")]
         row: Option<String>,
+        #[arg(
+            long,
+            help = "Refuse without a passing `pr-diff` (Goldfish) blind review of the exact head"
+        )]
+        require_review: bool,
+        #[arg(
+            long,
+            help = "When a protection or publish refusal needs a signed grant, request it now"
+        )]
+        request_grant: bool,
+        #[arg(
+            long,
+            default_value = "24h",
+            help = "Lifetime of the requested merge.approve grant (up to 168h)"
+        )]
+        grant_for: String,
     },
     /// What was merged and by whom, in plain language
     Merges {
@@ -571,6 +605,45 @@ fn put_quota(
     quota::put(&mut open()?, account, "put", &[sample])
 }
 
+/// The two receipt stages: a replay proof of a tree, or a blind review of a pull request diff.
+#[allow(clippy::too_many_arguments)]
+fn record_receipt(
+    book: &mut receipt::Ledger<'_>,
+    worker: &str,
+    stage: &str,
+    row: Option<&str>,
+    tree: Option<&std::path::Path>,
+    repo: Option<&str>,
+    pr: Option<u64>,
+    head: Option<&str>,
+    diff: Option<&std::path::Path>,
+    verdict: Option<&str>,
+    spec_file: Option<&std::path::Path>,
+    command: &[String],
+) -> HubResult<Value> {
+    match stage {
+        "pr-diff" => {
+            let repo = repo
+                .ok_or_else(|| HubError::Usage("--repo is required for --stage pr-diff".into()))?;
+            let pr =
+                pr.ok_or_else(|| HubError::Usage("--pr is required for --stage pr-diff".into()))?;
+            receipt::run_pr_diff(book, worker, repo, pr, tree, head, diff, verdict, command)
+        }
+        other => {
+            let row = row.ok_or_else(|| {
+                HubError::Usage("--row is required for tree/spec receipts".into())
+            })?;
+            let tree = tree.ok_or_else(|| {
+                HubError::Usage("--tree is required for tree/spec receipts".into())
+            })?;
+            let stage_arg = if other == "tree" { None } else { Some(other) };
+            receipt::run(
+                book, worker, row, tree, command, stage_arg, verdict, spec_file,
+            )
+        }
+    }
+}
+
 /// The declared server decides where a command runs; serving and its tokens are always here.
 fn execute(command: Cmd) -> HubResult<Value> {
     match command {
@@ -584,14 +657,31 @@ fn execute(command: Cmd) -> HubResult<Value> {
             Ok(json!({"ok": true}))
         }
         Cmd::Token { client, out } => server::mint(&client, &out),
-        Cmd::Merge { who, repo, pr, row } => merge::run(
-            &mut merge::Ledger::declared()?,
-            &merge::Gh,
-            &who.id()?,
-            &repo,
+        Cmd::Merge {
+            who,
+            repo,
             pr,
-            row.as_deref(),
-        ),
+            row,
+            require_review,
+            request_grant,
+            grant_for,
+        } => {
+            let options = merge::Options {
+                require_review,
+                request_grant,
+                grant_for_secs: Some(parse_ttl(&grant_for)?),
+                grant_for: Some(grant_for),
+            };
+            merge::run(
+                &mut merge::Ledger::declared()?,
+                &merge::Gh,
+                &who.id()?,
+                &repo,
+                pr,
+                row.as_deref(),
+                &options,
+            )
+        }
         Cmd::Merges { repo } => merge::Ledger::declared()?.history(repo.as_deref()),
         Cmd::Metrics { since } => {
             let events = match remote::declared()? {
@@ -788,21 +878,29 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         }
         Cmd::Receipt {
             who,
+            stage,
             row,
             tree,
-            stage,
+            repo,
+            pr,
+            head,
+            diff,
             verdict,
             spec: spec_file,
             command,
-        } => receipt::run(
+        } => record_receipt(
             &mut receipt::Ledger::Served(server),
             &who.id()?,
-            &row,
-            &tree,
-            &command,
-            stage.as_deref(),
+            &stage,
+            row.as_deref(),
+            tree.as_deref(),
+            repo.as_deref(),
+            pr,
+            head.as_deref(),
+            diff.as_deref(),
             verdict.as_deref(),
             spec_file.as_deref(),
+            &command,
         ),
         Cmd::Spec { command } => spec_remote(send, command),
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Served(server), &row),
@@ -1123,21 +1221,29 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
         }
         Cmd::Receipt {
             who,
+            stage,
             row,
             tree,
-            stage,
+            repo,
+            pr,
+            head,
+            diff,
             verdict,
             spec: spec_file,
             command,
-        } => receipt::run(
+        } => record_receipt(
             &mut receipt::Ledger::Local(&mut open()?),
             &who.id()?,
-            &row,
-            &tree,
-            &command,
-            stage.as_deref(),
+            &stage,
+            row.as_deref(),
+            tree.as_deref(),
+            repo.as_deref(),
+            pr,
+            head.as_deref(),
+            diff.as_deref(),
             verdict.as_deref(),
             spec_file.as_deref(),
+            &command,
         ),
         Cmd::Spec { command } => match command {
             SpecCmd::Draft { who, row, path } => {

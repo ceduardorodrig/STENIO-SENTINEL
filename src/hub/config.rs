@@ -26,6 +26,18 @@ pub struct Config {
     pub backup: Backup,
     #[serde(default)]
     pub attempts: Attempts,
+    #[serde(default)]
+    pub merge: MergePolicy,
+}
+
+/// How `hub merge` treats the blind diff-review (Goldfish) receipt of a pull request.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergePolicy {
+    /// Refuse a pull request that has no passing `pr-diff` receipt for its exact head. A receipt
+    /// that exists is always judged, required or not, so an old or failed review never passes.
+    #[serde(default)]
+    pub require_diff_review: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
