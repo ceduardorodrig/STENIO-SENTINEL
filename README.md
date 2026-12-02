@@ -436,6 +436,7 @@ longer suffices. It does not stop whoever can become root on the verifying host.
 | `FRAPPE-PERMLEVEL-ROW-PARITY` | Frappe | **ERROR** | A field level with no reading permission row, a level row without `read`, or a row for a role listed in `permlevel-deny.txt` (GB-146). |
 | `FRAPPE-PERMLEVEL-WRITE-PARITY` | Frappe | **ERROR** | An editable field above level 0 that no role can write: a save silently restores it (GB-186). |
 | `FRAPPE-PERMLEVEL-IN-LIST-VIEW` | Frappe | **ERROR** | A field with `permlevel` > 0 and `in_list_view` or `in_standard_filter` (GB-203). |
+| `FRAPPE-UI-ONLY-HIDE` | Frappe | **ERROR** | A field at permlevel 0 whose `depends_on` or `mandatory_depends_on` hides it from a role through `frappe.user_roles`, while a level-0 permission row grants that role write=1: the Desk hides it but `doc.save()` still writes it (GB-039). |
 | `FRAPPE-PUBLIC-ALLOWLIST-REASON` | Frappe | **ERROR** | A `permissions-public.txt` line without `# reason` (GB-147). |
 | `FRAPPE-PUBLIC-FIELD-DRIFT` | Frappe | **ERROR** | E-mail, CPF, RG, phone or User link at permlevel 0 on a DocType declared public, unless `DocType.field # reason` is declared (GB-178). |
 | `FRAPPE-PERM-MATRIX-GUARD` | Frappe | **ERROR** | A broad role holds delete (no `has_permission`, `if_owner` or `on_trash`) or write/create (no `has_permission`, `if_owner` or `RULES` entry) (GB-053). |
