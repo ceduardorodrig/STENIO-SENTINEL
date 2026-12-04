@@ -191,6 +191,33 @@ fn clone_task(source: &Path, work: &Path, branch: &str) -> Result<Option<String>
     Ok(repo)
 }
 
+/// How the sandbox sees each credential file of a harness. A credential the harness refreshes at
+/// start-up is copied under the run state and that copy is mounted writable; every other file is a
+/// read-only bind of the host file. The host file is never mounted writable.
+fn credential_mounts(
+    profile: &plan::Profile,
+    state: &Path,
+    found: &[(&str, PathBuf)],
+) -> Result<(Vec<PathBuf>, Vec<(PathBuf, PathBuf)>), String> {
+    let mut read_only = Vec::new();
+    let mut writable = Vec::new();
+    for (inside, from) in found {
+        if profile.refreshed_credentials.contains(inside) {
+            let copy = state.join("credentials").join(inside);
+            if let Some(parent) = copy.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            std::fs::copy(from, &copy)
+                .map_err(|e| format!("cannot copy {}: {e}", from.display()))?;
+            writable.push((copy, from.clone()));
+        } else {
+            read_only.push(from.clone());
+        }
+    }
+    Ok((read_only, writable))
+}
+
 fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     let profile = plan::profile(&args.harness)
         .ok_or_else(|| format!("unknown harness '{}'", args.harness))?;
@@ -254,7 +281,11 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     }
     scratch.extend(present(plan::TOOL_SCRATCH));
     let declared = net::declared(&home)?;
+    let state = env_dir("XDG_STATE_HOME", &home, ".local/state")
+        .join("stenio/runs")
+        .join(id);
     let mut credential_env = Vec::new();
+    let mut copied = Vec::new();
     if args.with_credential {
         if let Some(wanted) = declared.credential_env.get(profile.name) {
             let file = home.join(wanted.file.trim_start_matches("~/"));
@@ -262,11 +293,11 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
                 .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
             credential_env = net::pick(&text, &wanted.names)?;
         }
-        let found: Vec<PathBuf> = profile
+        let found: Vec<(&str, PathBuf)> = profile
             .credentials
             .iter()
-            .map(|c| home.join(c))
-            .filter(|c| c.is_file())
+            .map(|c| (*c, home.join(c)))
+            .filter(|(_, c)| c.is_file())
             .collect();
         if found.is_empty() && credential_env.is_empty() {
             return Err(format!(
@@ -278,12 +309,11 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
             "stenio run: the agent can READ the provider credential of {}",
             profile.name
         );
-        read_only.extend(found);
+        let (credential_ro, credential_rw) = credential_mounts(profile, &state, &found)?;
+        read_only.extend(credential_ro);
+        copied.extend(credential_rw);
     }
 
-    let state = env_dir("XDG_STATE_HOME", &home, ".local/state")
-        .join("stenio/runs")
-        .join(id);
     let tasks = env_dir("XDG_CACHE_HOME", &home, ".cache").join("stenio-run");
     let task = tasks.join(id);
     let ipc = state.join("ipc");
@@ -556,6 +586,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
             masks,
             env,
             provided,
+            writable_provided: copied,
         },
         state,
         branch,
@@ -1029,4 +1060,84 @@ pub fn run_cli(argv: &[String]) -> i32 {
 /// `stenio hub ...` typed inside a sandbox goes to the supervisor.
 pub fn forward_hub(ipc: &str, args: &[String]) -> i32 {
     broker::ask(ipc, &json!({"hub": args}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("stenio-credential-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            assert!(
+                fs::create_dir_all(&root).is_ok(),
+                "create {}",
+                root.display()
+            );
+            Scratch(root)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn hermes_credential_is_a_writable_copy_and_the_host_is_untouched() -> std::io::Result<()> {
+        let scratch = Scratch::new("hermes");
+        let home = scratch.0.join("home");
+        let host = home.join(".hermes/auth.json");
+        fs::create_dir_all(host.parent().unwrap_or(&home))?;
+        fs::write(&host, "{\"token\":\"host\"}")?;
+        let state = scratch.0.join("state");
+        let profile = plan::profile("hermes").ok_or(std::io::Error::other("no hermes profile"))?;
+        let found = [(".hermes/auth.json", host.clone())];
+        let (read_only, writable) =
+            credential_mounts(profile, &state, &found).map_err(std::io::Error::other)?;
+
+        assert!(
+            read_only.is_empty(),
+            "the host file must not be read-only mounted"
+        );
+        assert_eq!(writable.len(), 1);
+        let (copy, target) = writable[0].clone();
+        assert_eq!(target, host);
+        assert_ne!(copy, host);
+        assert!(copy.starts_with(&state));
+        assert_eq!(fs::read_to_string(&copy)?, "{\"token\":\"host\"}");
+
+        // A refresh writes the per-run copy; the host credential keeps its bytes.
+        fs::write(&copy, "{\"token\":\"refreshed\"}")?;
+        assert_eq!(fs::read_to_string(&host)?, "{\"token\":\"host\"}");
+        Ok(())
+    }
+
+    #[test]
+    fn other_harness_credentials_stay_read_only() -> std::io::Result<()> {
+        for (harness, inside) in [
+            ("opencode", ".local/share/opencode/auth.json"),
+            ("claude-code", ".claude/.credentials.json"),
+        ] {
+            let scratch = Scratch::new(harness);
+            let home = scratch.0.join("home");
+            let host = home.join(inside);
+            fs::create_dir_all(host.parent().unwrap_or(&home))?;
+            fs::write(&host, "{\"token\":\"host\"}")?;
+            let state = scratch.0.join("state");
+            let profile = plan::profile(harness).ok_or(std::io::Error::other("no profile"))?;
+            let found = [(inside, host.clone())];
+            let (read_only, writable) =
+                credential_mounts(profile, &state, &found).map_err(std::io::Error::other)?;
+            assert_eq!(read_only, vec![host], "{harness} must stay read-only");
+            assert!(writable.is_empty(), "{harness} must not be writable");
+        }
+        Ok(())
+    }
 }
