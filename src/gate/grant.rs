@@ -98,15 +98,23 @@ fn records(state: &Path, rule: &str) -> Vec<Grant> {
         .collect()
 }
 
-/// The latest record of each rule decides; an unreadable file grants nothing.
+/// Scans in reverse: stops at any revocation (`until == 0`) or unscoped record (`matching.is_none()`),
+/// so multiple scoped overrides don't clobber each other.
 fn typed_covering(state: &Path, rule: &str, subject: &str, now: i64) -> Option<Grant> {
-    let latest = records(state, rule).pop()?;
-    let in_time = latest.until > now && latest.until - latest.at <= MAX_SECS * 1000;
-    let covers = latest
-        .matching
-        .as_deref()
-        .is_none_or(|m| subject.contains(m));
-    (in_time && covers).then_some(latest)
+    for g in records(state, rule).into_iter().rev() {
+        if g.until == 0 {
+            return None;
+        }
+        let in_time = g.until > now && g.until - g.at <= MAX_SECS * 1000;
+        let covers = g.matching.as_deref().is_none_or(|m| subject.contains(m));
+        if in_time && covers {
+            return Some(g);
+        }
+        if g.matching.is_none() {
+            return None;
+        }
+    }
+    None
 }
 
 /// Whether this host needs signed grants. As in the ledger: the signer file decides, and once it

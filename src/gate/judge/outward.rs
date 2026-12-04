@@ -27,6 +27,14 @@ struct Clone {
     branches: Vec<String>,
 }
 
+/// True when `refspec` names a local branch in `refs/heads/` of the repository at `cwd`.
+pub(super) fn is_local_branch(cwd: &Path, refspec: &str) -> bool {
+    let refspec = refspec.trim_start_matches('+');
+    let to = refspec.split_once(':').map_or(refspec, |(_, to)| to);
+    let from = refspec.split_once(':').map_or(refspec, |(from, _)| from);
+    clone_of(cwd).is_some_and(|c| c.branches.iter().any(|b| b == to || b == from))
+}
+
 /// The Git facts of the clone that holds `cwd`, read from its files.
 fn clone_of(cwd: &Path) -> Option<Clone> {
     let root = cwd.ancestors().find(|d| d.join(".git").exists())?;
@@ -118,8 +126,7 @@ fn value_of<'v>(args: &'v [String], flags: &[&str]) -> Option<&'v str> {
 }
 
 impl Judge<'_> {
-    /// A merge into a default branch, unless the owner declared the repository. A held release
-    /// claim that names it is applied by the caller.
+    /// A merge into a default branch, unless the owner declared the repository in `merge_allowed`.
     fn merge(&mut self, repo: Option<String>, detail: String) {
         let allowed = repo.as_ref().is_some_and(|r| {
             self.policy
@@ -256,8 +263,21 @@ impl Judge<'_> {
             ["merges"] | ["merge-upstream"] => true,
             ["git", "refs", "heads", branch] => to_default(branch) || branch.contains('$'),
             ["contents", ..] => {
-                // Without a branch field the commit goes to the default branch.
-                said.split_once("branch").is_none_or(|(_, after)| {
+                // Without an explicit branch field the commit goes to the default branch.
+                let branch = [
+                    "-f branch=",
+                    "-F branch=",
+                    "--field branch=",
+                    "--raw-field branch=",
+                    "-fbranch=",
+                    "-Fbranch=",
+                    "--field=branch=",
+                    "--raw-field=branch=",
+                    "\"branch\":",
+                ]
+                .iter()
+                .find_map(|pat| said.split_once(pat).map(|(_, after)| after));
+                branch.is_none_or(|after| {
                     let name: String = after
                         .trim_start_matches(['=', ':', '"', '\'', ' '])
                         .chars()
@@ -309,9 +329,13 @@ impl Judge<'_> {
             return;
         }
         let created = value_of(args, &["-b", "-B", "-c", "-C", "--create"]);
+        let ops = operands(args, &[]);
+        if created.is_none() && ops.len() > 1 {
+            return;
+        }
         let name = created
             .map(str::to_string)
-            .or_else(|| operands(args, &[]).first().map(|n| self.expand(n)));
+            .or_else(|| ops.first().map(|n| self.expand(n)));
         let Some(name) = name else { return };
         let known = created.is_some()
             || DEFAULT_BRANCHES.contains(&name.as_str())

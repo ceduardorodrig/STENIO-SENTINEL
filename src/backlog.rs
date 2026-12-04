@@ -37,6 +37,7 @@
 
 pub mod close;
 pub mod integrity;
+pub mod note;
 pub mod outside;
 pub mod queue_index;
 #[cfg(test)]

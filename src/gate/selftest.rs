@@ -1003,6 +1003,11 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::gate::judge::LOAD;
+    use crate::gate::{Decision, Finding, refusal};
+    use serde_json::json;
+
     #[test]
     fn fixtures_hold() {
         let red: Vec<String> = super::self_test_cases()
@@ -1011,5 +1016,180 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert!(red.is_empty(), "{red:#?}");
+    }
+
+    #[test]
+    fn hardening_and_false_positives() {
+        let Ok(mut policy) = policy::Policy::embedded() else {
+            panic!("embedded policy");
+        };
+        policy.paths.small_hosts.push("small".to_string());
+        let check = |cmd: &str| rules_of(&policy, &command(cmd));
+
+        // Phase 1: delete_file -> action.deletes (no settings_file note, dir delete checks protected_roots)
+        let mem_toml = format!("{HOME}/.config/stenio/memory.toml");
+        let del_action = action_of(&json!({
+            "tool_name": "delete_file",
+            "tool_input": { "path": mem_toml }
+        }));
+        assert!(del_action.writes.is_empty());
+        assert_eq!(del_action.deletes, vec![mem_toml]);
+        let del_judged = judge_action(&policy, HOME, &del_action);
+        assert!(del_judged.notes.is_empty());
+        assert!(del_judged.found.iter().any(|f| f.rule == SELF));
+
+        // Phase 1: native search/grep tools -> action.reads -> GATE-SECRET
+        let grep_action = action_of(&json!({
+            "tool_name": "grep_search",
+            "tool_input": { "SearchPath": "~/.hermes/auth.json" }
+        }));
+        assert_eq!(grep_action.reads, vec!["~/.hermes/auth.json"]);
+        assert!(rules_of(&policy, &grep_action).contains(&SECRET));
+
+        let glob_action = action_of(&json!({
+            "tool_name": "glob",
+            "tool_input": { "paths": ["~/.hermes/auth.json"] }
+        }));
+        assert!(rules_of(&policy, &glob_action).contains(&SECRET));
+
+        // Phase 1: refusal() messages
+        let pub_decision = Decision {
+            verdict: "deny",
+            rules: vec![PUBLISH],
+            denied: vec![Finding {
+                repo: None,
+                rule: PUBLISH,
+                detail: "cargo publish".to_string(),
+                segment: "cargo publish".to_string(),
+                cwd: PathBuf::from(CWD),
+            }],
+            notes: Vec::new(),
+        };
+        let pub_msg = refusal(&policy, &pub_decision);
+        assert!(pub_msg.contains("release:<name>") && pub_msg.contains("deploy:<name>"));
+
+        let trust_decision = Decision {
+            verdict: "deny",
+            rules: vec![TRUST],
+            denied: vec![Finding {
+                repo: None,
+                rule: TRUST,
+                detail: "write".to_string(),
+                segment: "write".to_string(),
+                cwd: PathBuf::from(CWD),
+            }],
+            notes: Vec::new(),
+        };
+        assert!(refusal(&policy, &trust_decision).contains("signed grants do not lift"));
+
+        // Phase 2: !--help on CLI binaries vs raw shell scripts
+        for allowed in [
+            "wipefs --help",
+            "parted --help",
+            "dropdb --help",
+            "cargo publish --help",
+            "terraform destroy --help",
+            "stenio gate override --help",
+        ] {
+            assert!(check(allowed).is_empty(), "expected allow for `{allowed}`");
+        }
+        assert!(check("./scripts/release.sh --help").contains(&PUBLISH));
+
+        // Phase 2: has_flag & pattern_matches
+        assert!(check("kubectl get pods -ofoo").is_empty());
+        assert!(check("docker compose -fdev.yml ps").is_empty());
+        assert!(check("git commit -m 'terraform destroy'").is_empty());
+
+        // Phase 2: READERS & names_only
+        assert!(check("rg -L PATTERN ~/.hermes/auth.json").is_empty());
+        assert!(check("jq -rc keys ~/.hermes/auth.json").is_empty());
+        assert!(check("jq --raw-output keys ~/.hermes/auth.json").is_empty());
+        assert!(check("jq --arg k ~/.hermes/auth.json '.a' safe.txt").is_empty());
+        assert!(check("rg -t rust PATTERN ~/.hermes/auth.json").contains(&SECRET));
+
+        // Phase 2: secret_name
+        for safe in ["echo $CACHE_KEY", "echo $ROW_KEY", "echo $PUBLIC_KEY"] {
+            assert!(check(safe).is_empty(), "expected allow for `{safe}`");
+        }
+        for sec in ["echo $PRIVATE_KEY", "echo $API_KEY", "echo $ACCESS_KEY"] {
+            assert!(
+                check(sec).contains(&SECRET),
+                "expected GATE-SECRET for `{sec}`"
+            );
+        }
+
+        // Phase 2: mv -t
+        assert!(check("mv -t /tmp ~/.claude/settings.json").contains(&SELF));
+        assert!(check("mv -t ~/.claude/settings.json /tmp/x").contains(&SELF));
+
+        // Phase 2: switched with file operand & names_tag with local branch
+        let git_dir = scratch("git-repo");
+        let _ = std::fs::create_dir_all(git_dir.join(".git/refs/heads"));
+        let _ = std::fs::write(git_dir.join(".git/HEAD"), "ref: refs/heads/feat\n");
+        let _ = std::fs::write(git_dir.join(".git/refs/heads/feat"), "0000\n");
+        let _ = std::fs::write(git_dir.join(".git/refs/heads/2026.12-fixes"), "0000\n");
+        let in_git = |cmd: &str| {
+            rules_of(
+                &policy,
+                &Action {
+                    cwd: git_dir.clone(),
+                    command: Some(cmd.to_string()),
+                    ..Action::default()
+                },
+            )
+        };
+        assert!(!in_git("git checkout main file.txt && git push origin").contains(&MERGE));
+        assert!(in_git("git checkout main && git push origin").contains(&MERGE));
+        assert!(!in_git("git push origin 2026.12-fixes").contains(&PUBLISH));
+        assert!(in_git("git push origin v1.2.3").contains(&PUBLISH));
+        let _ = std::fs::remove_dir_all(&git_dir);
+
+        // Phase 2: GATE-LOAD FQDN
+        assert!(check("ssh small.example.com journalctl").contains(&LOAD));
+
+        // Phase 3: shell bypasses
+        assert!(check("bash -cx 'rm -rf /'").contains(&DESTROY));
+        assert!(check("bash -c -- 'rm -rf /'").contains(&DESTROY));
+        assert!(!check("bash <(echo ok)").contains(&UNREAD));
+        assert!(check("echo -e 'rm -rf /' | sh").contains(&DESTROY));
+        assert!(check("printf '%s\\n' 'rm -rf /' | sh").contains(&DESTROY));
+        assert!(check("env -S \"bash -c 'rm -rf /'\"").contains(&DESTROY));
+        assert!(check("find -L / -exec shred {} \\;").contains(&DESTROY));
+        assert!(check("printenv | cat > plain.env").contains(&SECRET));
+        assert!(
+            check("gh api repos/o/r/contents/x -X PUT -f message='touch branch feat'")
+                .contains(&MERGE)
+        );
+        assert!(check("gh api repos/o/r/contents/x -X PUT -f branch=feat").is_empty());
+
+        // Phase 3: overrides.jsonl multi-match
+        let dir = scratch("multi-match");
+        let now = crate::hub::now_ms();
+        let mk = |matching: Option<&str>, until: i64| grant::Grant {
+            rule: POWER.to_string(),
+            until,
+            reason: "t".to_string(),
+            matching: matching.map(str::to_string),
+            at: now,
+        };
+        assert!(grant::store(&dir, &mk(Some("host-a"), now + 60_000)).is_ok());
+        assert!(grant::store(&dir, &mk(Some("host-b"), now + 60_000)).is_ok());
+        let on = |text: &str| {
+            decide(
+                &policy,
+                judge_action(&policy, HOME, &command(text)).found,
+                &dir,
+                None,
+                || Ok(Vec::new()),
+            )
+            .verdict
+        };
+        assert_eq!(on("ssh host-a reboot"), "override");
+        assert_eq!(on("ssh host-b reboot"), "override");
+        assert_eq!(on("ssh host-c reboot"), "deny");
+        // Revocation stops the scan.
+        assert!(grant::store(&dir, &mk(None, 0)).is_ok());
+        assert_eq!(on("ssh host-a reboot"), "deny");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -82,7 +82,7 @@ fn id_table(lines: &[String]) -> Option<IdTable> {
 }
 
 /// Line indexes of the rows whose first cell is exactly `id`.
-fn rows_of(lines: &[String], id: &str, prefix: &str) -> Vec<usize> {
+pub(super) fn rows_of(lines: &[String], id: &str, prefix: &str) -> Vec<usize> {
     lines
         .iter()
         .enumerate()
@@ -97,7 +97,7 @@ fn rows_of(lines: &[String], id: &str, prefix: &str) -> Vec<usize> {
         .collect()
 }
 
-fn clean_note(note: &str) -> String {
+pub(super) fn clean_note(note: &str) -> String {
     note.replace('|', "/")
         .split_whitespace()
         .collect::<Vec<_>>()
