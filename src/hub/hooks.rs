@@ -439,7 +439,7 @@ pub(crate) fn edited_files(payload: &Value) -> Vec<PathBuf> {
         return Vec::new();
     };
     let writes = [
-        "write", "edit", "patch", "replace", "create", "delete", "sed_file",
+        "write", "edit", "patch", "replace", "create", "delete", "remove", "unlink", "sed_file",
     ];
     if !writes.iter().any(|verb| tool.contains(verb)) {
         return Vec::new();

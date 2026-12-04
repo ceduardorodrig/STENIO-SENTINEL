@@ -191,10 +191,48 @@ fn action_of(payload: &Value) -> Action {
         action.command = argument(args, &COMMAND_KEYS).map(str::to_string);
     } else if tool == "execute_code" {
         action.code = argument(args, &["code"]).map(str::to_string);
-    } else if tool.contains("read") || tool.contains("view") {
-        action.reads = argument(args, &hooks::PATH_KEYS)
+    } else if tool.contains("read")
+        || tool.contains("view")
+        || matches!(
+            tool.as_str(),
+            "grep"
+                | "grep_search"
+                | "glob"
+                | "search_files"
+                | "find_by_name"
+                | "get_file_contents"
+                | "open_file"
+        )
+    {
+        let mut reads: Vec<String> = argument(args, &hooks::PATH_KEYS)
             .map(str::to_string)
             .into_iter()
+            .collect();
+        if let Some(obj) = args.as_object() {
+            for (key, value) in obj {
+                let norm = key.replace('_', "").to_ascii_lowercase();
+                if matches!(norm.as_str(), "searchpath" | "directorypath")
+                    && let Some(s) = value.as_str()
+                {
+                    reads.push(s.to_string());
+                } else if norm == "paths" {
+                    if let Some(arr) = value.as_array() {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                reads.push(s.to_string());
+                            }
+                        }
+                    } else if let Some(s) = value.as_str() {
+                        reads.push(s.to_string());
+                    }
+                }
+            }
+        }
+        action.reads = reads;
+    } else if matches!(tool.as_str(), "delete_file" | "remove_file" | "unlink") {
+        action.deletes = hooks::edited_files(payload)
+            .into_iter()
+            .map(|f| f.display().to_string())
             .collect();
     } else {
         let patch = args
@@ -432,16 +470,36 @@ fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
          guarded files the owner records `stenio hub approve-merge --pr <owner/name>#<n>`, or "
             .to_string()
     } else if first == PUBLISH {
-        "claim the lease of this target first (stenio hub claim --worker <id> release:<name>, \
-         the name being a word of the command, the directory or its remote), or "
+        "claim the lease of this target first (stenio hub claim --worker <id> release:<name> \
+         or deploy:<name>, the name being a word of the command, the directory or its remote), or "
             .to_string()
     } else {
         String::new()
     };
+    let lift = if crate::hub::grant::NEVER_GRANTABLE.contains(&first) {
+        if host_requires_grant() {
+            "signed grants do not lift this rule; only the owner can perform this action directly"
+                .to_string()
+        } else {
+            format!(
+                "signed grants do not lift this rule; only the owner can lift it locally at a \
+                 terminal: stenio gate override --rule {first} --match <text> --for 1h --reason <why>"
+            )
+        }
+    } else if host_requires_grant() {
+        format!(
+            "only the owner can lift it with a signed grant: stenio hub grant request --act \
+             gate.override --rule {first} --match <text> --for 30m --reason <why>"
+        )
+    } else {
+        format!(
+            "only the owner can lift it, at a terminal: stenio gate override --rule {first} \
+             --for 1h --reason <why>"
+        )
+    };
     format!(
         "{}. This action is on the owner's list of irreversible or outward actions. Do not work \
-         around it: report the exact command and continue with other work; {way}only the owner \
-         can lift it, at a terminal: stenio gate override --rule {first} --for 1h --reason <why>",
+         around it: report the exact command and continue with other work; {way}{lift}",
         lines.join("; ")
     )
 }
@@ -878,6 +936,12 @@ fn owner_override(
         return Err(format!(
             "this host needs a grant the owner signed: stenio hub grant request --act \
              gate.override --rule {rule} --match <text> --for 30m --reason <why>"
+        ));
+    }
+    if secs > 0 && rule == judge::TRUST && matching.as_deref().is_none_or(|m| m.chars().count() < 4)
+    {
+        return Err(format!(
+            "{rule} requires --match with at least 4 characters"
         ));
     }
     let cfg = config::Config::load().map_err(|e| e.to_string())?;

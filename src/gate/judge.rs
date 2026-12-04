@@ -49,10 +49,12 @@ const SSH_VALUED: [&str; 22] = [
     "-Q", "-w", "-B", "-I", "-O", "-P",
 ];
 const SHELLS: [&str; 7] = ["bash", "sh", "zsh", "dash", "ksh", "fish", "ash"];
-const PRINTERS: [&str; 24] = [
+const PRINTERS: [&str; 28] = [
     "bat", "cat", "rg", "grep", "head", "tail", "less", "more", "cut", "awk", "sed", "sd", "tee",
-    "jq", "yq", "tr", "sort", "uniq", "nl", "xxd", "hexyl", "base64", "column", "fold",
+    "jq", "yq", "tr", "sort", "uniq", "nl", "xxd", "hexyl", "base64", "column", "fold", "strings",
+    "tac", "rev", "delta",
 ];
+const DESTRUCTIVE_EXEC: [&str; 8] = ["rm", "shred", "truncate", "mv", "cp", "dd", "sh", "bash"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -201,24 +203,56 @@ fn has_flag(args: &[String], flag: &str) -> bool {
         .filter(|f| f.len() == 1)
         .and_then(|f| f.chars().next());
     args.iter().take_while(|a| *a != "--").any(|a| {
-        a == flag
-            || a.strip_prefix(flag).is_some_and(|r| r.starts_with('='))
-            || short.is_some_and(|c| a.starts_with('-') && !a.starts_with("--") && a.contains(c))
+        if a == flag || a.strip_prefix(flag).is_some_and(|r| r.starts_with('=')) {
+            return true;
+        }
+        let Some(c) = short else {
+            return false;
+        };
+        let flags_part = a.split('=').next().unwrap_or(a);
+        if !flags_part.starts_with('-') || flags_part.starts_with("--") {
+            return false;
+        }
+        if (flags_part.starts_with("-o") && flags_part.len() > 2) || flags_part.contains(['.', '/'])
+        {
+            return flags_part.chars().nth(1) == Some(c);
+        }
+        flags_part[1..].contains(c)
     })
+}
+
+/// The inline command string passed to `-c` (including clusters like `-cx`, or `--command`)
+/// before `--`, skipping an optional `--` separator before the command string.
+fn inline_command_arg(args: &[String], allow_long_command: bool) -> Option<&str> {
+    let at = args.iter().take_while(|a| *a != "--").position(|a| {
+        (allow_long_command && a == "--command")
+            || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'))
+    })?;
+    let mut next = at + 1;
+    if args.get(next).is_some_and(|a| a == "--") {
+        next += 1;
+    }
+    args.get(next).map(String::as_str)
 }
 
 /// The arguments that are not flags, skipping the value of each flag named in `valued`.
 fn operands<'v>(args: &'v [String], valued: &[&str]) -> Vec<&'v String> {
     let mut out = Vec::new();
-    let mut skip = false;
+    let mut skip = 0usize;
     let mut plain = false;
     for arg in args {
-        if skip {
-            skip = false;
+        if skip > 0 {
+            skip -= 1;
         } else if !plain && arg == "--" {
             plain = true;
         } else if !plain && is_flag(arg) {
-            skip = valued.contains(&arg.as_str());
+            if valued.contains(&arg.as_str()) {
+                skip = if matches!(arg.as_str(), "--arg" | "--argjson") {
+                    2
+                } else {
+                    1
+                };
+            }
         } else {
             out.push(arg);
         }
@@ -290,14 +324,18 @@ fn deletes_by_method(args: &[String]) -> bool {
     })
 }
 
-/// A push refspec whose destination is a tag, or looks like a release tag.
-fn names_tag(refspec: &str) -> bool {
+/// A push refspec whose destination is a tag, or looks like a release tag (unless it names a
+/// known local branch in `refs/heads/`).
+fn names_tag(refspec: &str, cwd: &Path) -> bool {
     let refspec = refspec.trim_start_matches('+');
     let to = refspec.split_once(':').map_or(refspec, |(_, to)| to);
-    refspec == "tag"
-        || to.starts_with("refs/tags/")
-        || to.starts_with("tags/")
-        || hit(re!(r"^v?\d+\.\d+(\.\d+)?([-.][\w.]+)?$"), to)
+    if refspec == "tag" || to.starts_with("refs/tags/") || to.starts_with("tags/") {
+        return true;
+    }
+    if outward::is_local_branch(cwd, refspec) {
+        return false;
+    }
+    hit(re!(r"^v?\d+\.\d+(\.\d+)?([-.][\w.]+)?$"), to)
 }
 
 /// A declared pattern against a program and its arguments.
@@ -313,7 +351,12 @@ fn pattern_matches(pattern: &str, program: &str, args: &[String]) -> bool {
     if !named {
         return false;
     }
-    let words: Vec<&String> = args.iter().filter(|a| !is_flag(a)).collect();
+    let words = operands(
+        args,
+        &[
+            "-p", "-g", "--grep", "-o", "-m", "-A", "-B", "-C", "--site", "-r", "-c", "-f",
+        ],
+    );
     let mut from = 0;
     for token in tokens {
         if let Some(flags) = token.strip_prefix('!') {
@@ -344,16 +387,25 @@ fn pattern_matches(pattern: &str, program: &str, args: &[String]) -> bool {
 /// output flags only, so that nothing can load a second file or print one.
 fn names_only(args: &[String]) -> bool {
     let (flags, rest): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with('-'));
-    flags
-        .iter()
-        .all(|f| ["-r", "-c", "-M", "-S"].contains(&f.as_str()))
+    let allowed_flag = |f: &str| {
+        matches!(
+            f,
+            "--raw-output" | "--compact-output" | "--monochrome-output" | "--sort-keys"
+        ) || (f.starts_with('-')
+            && !f.starts_with("--")
+            && f.len() > 1
+            && f[1..].chars().all(|c| matches!(c, 'r' | 'c' | 'M' | 'S')))
+    };
+    flags.iter().all(|f| allowed_flag(f))
         && rest.len() > 1
         && ["keys", "keys[]", "keys_unsorted", "keys_unsorted[]"].contains(&rest[0].as_str())
 }
 
 fn secret_name(name: &str) -> bool {
     hit(
-        re!(r"(?i)(TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_?KEY|_KEY|CREDENTIALS?)(_B64)?$"),
+        re!(
+            r"(?i)(TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_?KEY|SECRET_KEY|ACCESS_KEY|SIGNING_KEY|SSH_KEY|GPG_KEY|AUTH_KEY|MASTER_KEY|ENCRYPTION_KEY|CREDENTIALS?)(_B64)?$"
+        ),
         name,
     )
 }
@@ -536,14 +588,26 @@ impl<'a> Judge<'a> {
             self.fed_file(file, output);
         }
         for stage in upstream {
-            let said = stage.words.get(1..).unwrap_or_default().join(" ");
+            let prog = stage.words.first().map(|w| base(w)).unwrap_or_default();
+            let mut rest = stage.words.get(1..).unwrap_or_default();
+            if prog == "echo" {
+                while let Some(first) = rest.first() {
+                    if first.starts_with('-')
+                        && first.len() > 1
+                        && first[1..].chars().all(|c| matches!(c, 'e' | 'n' | 'E'))
+                    {
+                        rest = &rest[1..];
+                    } else {
+                        break;
+                    }
+                }
+            } else if prog == "printf" && rest.len() > 1 {
+                rest = &rest[1..];
+            }
+            let said = rest.join(" ");
             self.isolated(|judge| judge.text(&said, output));
             self.isolated(|judge| judge.text(&stage.input, output));
-            if stage
-                .words
-                .first()
-                .is_some_and(|w| matches!(base(w), "cat" | "bat"))
-            {
+            if matches!(prog, "cat" | "bat") {
                 for file in operands(&stage.words[1..], &[]) {
                     self.fed_file(file, output);
                 }
@@ -704,7 +768,8 @@ impl<'a> Judge<'a> {
 
     pub fn file_delete(&mut self, path: &str) {
         self.segment = path.to_string();
-        self.remove(path, false);
+        let recursive = self.resolve(path).iter().any(|p| p.is_dir());
+        self.remove(path, recursive);
     }
 
     /// A file a read tool opens.
@@ -890,7 +955,9 @@ impl<'a> Judge<'a> {
                     .iter()
                     .any(|f| has_flag(&argv, f));
                 let kept = sink.redirects.iter().any(|(op, _)| op.starts_with('>'));
-                if PRINTERS.contains(&program) && !quiet && !kept {
+                if kept {
+                    Output::Stored
+                } else if PRINTERS.contains(&program) && !quiet {
                     out
                 } else {
                     Output::Consumed
@@ -1062,6 +1129,29 @@ impl<'a> Judge<'a> {
                     .unwrap_or_default(),
                 "pkexec" => after_options(rest, &["--user"]),
                 "env" => {
+                    let split = rest.iter().enumerate().find_map(|(i, a)| {
+                        if a == "-S" || a == "--split-string" {
+                            rest.get(i + 1).map(String::as_str)
+                        } else {
+                            a.strip_prefix("--split-string=")
+                                .or_else(|| a.strip_prefix("-S").filter(|r| !r.is_empty()))
+                        }
+                    });
+                    if let Some(text) = split {
+                        let mut words: Vec<String> = parse::parse(text)
+                            .into_iter()
+                            .flat_map(|s| s.words)
+                            .collect();
+                        let inner = after_options(
+                            rest,
+                            &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+                        );
+                        words.extend(inner.iter().cloned());
+                        if words.is_empty() {
+                            return (Vec::new(), true);
+                        }
+                        return self.unwrapped(&words);
+                    }
                     let inner = after_options(rest, &["-u", "--unset", "-C", "--chdir"]);
                     if inner.is_empty() {
                         return (Vec::new(), true);
@@ -1303,8 +1393,21 @@ impl<'a> Judge<'a> {
                 }
             }
             "mv" => {
+                let target_dir = args.iter().enumerate().find_map(|(i, a)| {
+                    if a == "-t" || a == "--target-directory" {
+                        args.get(i + 1).map(String::as_str)
+                    } else {
+                        a.strip_prefix("--target-directory=")
+                            .or_else(|| a.strip_prefix("-t").filter(|r| !r.is_empty()))
+                    }
+                });
                 let files = operands(&args, &["-t", "--target-directory", "-S", "--suffix"]);
-                if let Some((destination, sources)) = files.split_last() {
+                if let Some(dest) = target_dir {
+                    for source in files {
+                        self.remove(source, true);
+                    }
+                    self.write_to(dest, true);
+                } else if let Some((destination, sources)) = files.split_last() {
                     for source in sources {
                         self.remove(source, true);
                     }
@@ -1428,9 +1531,13 @@ impl<'a> Judge<'a> {
                 }
                 // The targets arrive on standard input: the names upstream mentions are them.
                 let (run, _) = self.unwrapped(&inner);
-                let deletes = run.first().is_some_and(|w| base(w) == "rm");
+                let deletes = run
+                    .first()
+                    .is_some_and(|w| DESTRUCTIVE_EXEC.contains(&base(w)));
                 if deletes {
-                    let recursive = has_flag(&run, "-r") || has_flag(&run, "-R");
+                    let recursive = has_flag(&run, "-r")
+                        || has_flag(&run, "-R")
+                        || !run.first().is_some_and(|w| base(w) == "rm");
                     for stage in upstream {
                         for name in stage.words.iter().skip(1).filter(|w| w.contains('/')) {
                             self.remove(name, recursive);
@@ -1440,14 +1547,9 @@ impl<'a> Judge<'a> {
                 self.inner(&inner, command, output);
             }
             s if SHELLS.contains(&s) => {
-                if let Some(at) = args
-                    .iter()
-                    .position(|a| a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))
-                {
-                    if let Some(code) = args.get(at + 1) {
-                        let code = code.replace(LITERAL_DOLLAR, "$");
-                        self.isolated(|judge| judge.text(&code, output));
-                    }
+                if let Some(code) = inline_command_arg(&args, false) {
+                    let code = code.replace(LITERAL_DOLLAR, "$");
+                    self.isolated(|judge| judge.text(&code, output));
                     return;
                 }
                 let named = operands(&args, &["-o", "-O"]).first().copied();
@@ -1456,7 +1558,9 @@ impl<'a> Judge<'a> {
                     .and_then(|s| args.iter().position(|a| std::ptr::eq(a, s)))
                     .unwrap_or(args.len());
                 let script = named.filter(|s| {
-                    !has_flag(&args[..flags], "-s") && !STDIN_NAMES.contains(&s.as_str())
+                    !has_flag(&args[..flags], "-s")
+                        && !STDIN_NAMES.contains(&s.as_str())
+                        && !s.contains(SUBST)
                 });
                 if let Some(script) = script {
                     let rest = args
@@ -1481,11 +1585,7 @@ impl<'a> Judge<'a> {
             }
             "eval" => self.text(&args.join(" ").replace(LITERAL_DOLLAR, "$"), output),
             "su" | "runuser" | "script" | "flock" => {
-                if let Some(at) = args.iter().position(|a| {
-                    a == "--command"
-                        || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))
-                }) && let Some(code) = args.get(at + 1)
-                {
+                if let Some(code) = inline_command_arg(&args, true) {
                     let code = code.replace(LITERAL_DOLLAR, "$");
                     self.isolated(|judge| judge.text(&code, output));
                 }
@@ -1598,9 +1698,11 @@ impl<'a> Judge<'a> {
                     "-q",
                     "-c",
                     "-l",
+                    "-L",
                     "--quiet",
                     "--count",
                     "--files-with-matches",
+                    "--files-without-match",
                     "--files",
                 ]
                 .iter()
@@ -1615,7 +1717,11 @@ impl<'a> Judge<'a> {
                 let search = matches!(program.as_str(), "rg" | "grep");
                 // `-n` takes a value for `head` and `tail` only.
                 let valued: &[&str] = if search {
-                    &["-e", "-g", "-A", "-B", "-C", "-m"]
+                    &[
+                        "-e", "-g", "-A", "-B", "-C", "-m", "-t", "-T", "-f", "-M", "-j", "-E",
+                    ]
+                } else if program == "jq" {
+                    &["-e", "-f", "-n", "-c", "--arg", "--argjson"]
                 } else {
                     &["-e", "-f", "-n", "-c"]
                 };
@@ -1702,7 +1808,7 @@ impl<'a> Judge<'a> {
         }
         let tags = has_flag(push, "--tags")
             || has_flag(push, "--follow-tags")
-            || refs.iter().skip(1).any(|r| names_tag(r));
+            || refs.iter().skip(1).any(|r| names_tag(r, &self.cwd));
         if tags {
             self.deny(PUBLISH, "push of a release tag");
         }
@@ -1714,6 +1820,7 @@ impl<'a> Judge<'a> {
     fn find(&mut self, args: &[String], command: &Simple, output: Output) {
         let starts: Vec<&String> = args
             .iter()
+            .skip_while(|a| matches!(a.as_str(), "-L" | "-H" | "-P") || a.starts_with("-O"))
             .take_while(|a| !a.starts_with('-') && *a != "(" && *a != "!")
             .collect();
         let filtered = args.iter().any(|a| {
@@ -1739,7 +1846,9 @@ impl<'a> Judge<'a> {
                 .filter(|a| *a != "{}")
                 .cloned()
                 .collect();
-            deletes |= run.first().is_some_and(|w| base(w) == "rm");
+            deletes |= run
+                .first()
+                .is_some_and(|w| DESTRUCTIVE_EXEC.contains(&base(w)));
             self.inner(&run, command, output);
         }
         if deletes {
@@ -1763,7 +1872,10 @@ impl<'a> Judge<'a> {
             .filter(|a| !a.starts_with('{'))
             .cloned()
             .collect();
-        if run.first().is_some_and(|w| base(w) == "rm") {
+        if run
+            .first()
+            .is_some_and(|w| DESTRUCTIVE_EXEC.contains(&base(w)))
+        {
             let head = &args[..at];
             let found = operands(
                 head,
@@ -1844,7 +1956,14 @@ impl<'a> Judge<'a> {
             d.split([':', '/']).next().unwrap_or(d).to_string()
         });
         let was_small = self.small;
-        self.small = host.is_some_and(|h| self.policy.paths.small_hosts.contains(&h));
+        self.small = host.is_some_and(|h| {
+            let short = h.split('.').next().unwrap_or(&h);
+            self.policy
+                .paths
+                .small_hosts
+                .iter()
+                .any(|s| s == &h || s == short)
+        });
         let home = PathBuf::from(&self.home);
         self.isolated(|judge| {
             judge.cwd = home;
