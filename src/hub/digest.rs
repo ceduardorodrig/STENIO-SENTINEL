@@ -235,6 +235,17 @@ pub fn compose(
             .or_default()
             .push(row.clone());
     }
+    // A row comes back with what it taught, or with `none`: their ratio is the learn loop's
+    // sensor, and a hand-back recorded before lessons existed is neither (GB-558).
+    let mut lessons = 0;
+    let mut lessons_none = 0;
+    for e in last.values() {
+        match text(&e["payload"]["lesson"]).trim() {
+            "" => {}
+            "none" => lessons_none += 1,
+            _ => lessons += 1,
+        }
+    }
     let mut done = Section {
         title: "done",
         count: handed,
@@ -453,7 +464,7 @@ pub fn compose(
     };
     let counts = json!({"needs_owner": needs.count, "rows_handed_back": done.count,
         "merges": merges.count, "blocks": blocks.count, "incidents": incidents.count,
-        "sessions": sessions.count});
+        "sessions": sessions.count, "lessons": lessons, "lessons_none": lessons_none});
     let mut head = Vec::new();
     if test {
         head.push(cat.say("test_notice", &[]));

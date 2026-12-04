@@ -1351,6 +1351,8 @@ pub struct Handback {
     pub pr: Option<String>,
     pub proof: Option<String>,
     pub remaining: Option<String>,
+    /// What the next agent should know; `none` when the work taught nothing (GB-558).
+    pub lesson: Option<String>,
     pub defects: Vec<String>,
 }
 
@@ -1359,6 +1361,15 @@ fn filled(value: Option<&String>) -> bool {
 }
 
 fn check_handback(h: &Handback) -> HubResult<()> {
+    // A row is handed back with what it taught: the lesson rides the hand-back, so a later brief
+    // can cite it by id and the learn loop needs no new file (GB-558). `none` is a real answer.
+    if !h.row.trim().is_empty() && !filled(h.lesson.as_ref()) {
+        return Err(HubError::Usage(
+            "a hand-back of a row needs --lesson (a sentence the next agent should know) or \
+             --lesson none"
+                .to_string(),
+        ));
+    }
     if !VERDICTS.contains(&h.verdict.as_str()) {
         return Err(HubError::Usage(format!(
             "--verdict must be one of {}",
@@ -1473,8 +1484,8 @@ fn handback_once(store: &mut Store, request: &Handback) -> HubResult<Value> {
         let defects = json!(request.defects).to_string();
         tx.execute(
             "INSERT INTO results(run, row, worker, fence, verdict, branch, pr, proof, \
-             remaining, defects, current, at) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11)",
+             remaining, defects, lesson, current, at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12)",
             params![
                 run,
                 row,
@@ -1486,6 +1497,7 @@ fn handback_once(store: &mut Store, request: &Handback) -> HubResult<Value> {
                 request.proof,
                 request.remaining,
                 defects,
+                request.lesson,
                 now_ms()
             ],
         )?;
@@ -1499,7 +1511,8 @@ fn handback_once(store: &mut Store, request: &Handback) -> HubResult<Value> {
                 resource: &name,
                 payload: json!({"fence": request.fence, "verdict": request.verdict,
                     "branch": request.branch, "pr": request.pr, "proof": request.proof,
-                    "remaining": request.remaining, "defects": request.defects,
+                    "remaining": request.remaining, "lesson": request.lesson,
+                    "defects": request.defects,
                     "late": late, "replayed": false}),
             },
         )?;
@@ -1598,7 +1611,8 @@ fn handback_claim(store: &mut Store, request: &Handback) -> HubResult<Value> {
                     resource: &claim.resource,
                     payload: json!({"fence": request.fence, "verdict": request.verdict,
                         "branch": request.branch, "pr": request.pr, "proof": request.proof,
-                        "remaining": request.remaining, "defects": request.defects,
+                        "remaining": request.remaining, "lesson": request.lesson,
+                        "defects": request.defects,
                         "late": claim.released.is_some()}),
                 },
             )?;

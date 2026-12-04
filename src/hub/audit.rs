@@ -35,8 +35,20 @@ struct ResultState {
     current: bool,
     worker: String,
     run: String,
-    /// Branch, pull request, proof, remaining work and defects.
-    said: [Option<String>; 5],
+    /// Branch, pull request, proof, remaining work, lesson and defects.
+    said: [Option<String>; 6],
+}
+
+/// What a hand-back said, in the order the stored row is compared. A hand-back recorded before
+/// lessons existed has no `lesson` key, so it reads as `None`, exactly like its NULL column: an
+/// old row keeps auditing (GB-558).
+fn said_of(payload: &Value) -> [Option<String>; 6] {
+    let said = ["branch", "pr", "proof", "remaining", "lesson"]
+        .map(|k| payload[k].as_str().map(str::to_string));
+    let [branch, pr, proof, remaining, lesson] = said;
+    // Defects are stored as their serialized list, never as a bare string.
+    let defects = payload.get("defects").map(Value::to_string);
+    [branch, pr, proof, remaining, lesson, defects]
 }
 
 impl Replay {
@@ -76,10 +88,6 @@ impl Replay {
                 }
             }
             "handback" if event.resource.starts_with("row:") => {
-                let said = ["branch", "pr", "proof", "remaining"]
-                    .map(|k| payload[k].as_str().map(str::to_string));
-                let [branch, pr, proof, remaining] = said;
-                let defects = payload.get("defects").map(Value::to_string);
                 self.results.insert(
                     (row, fence),
                     ResultState {
@@ -87,7 +95,7 @@ impl Replay {
                         current: true,
                         worker: event.worker.clone(),
                         run: event.run.clone(),
-                        said: [branch, pr, proof, remaining, defects],
+                        said: said_of(&payload),
                     },
                 );
             }
@@ -189,7 +197,7 @@ fn compare_results(conn: &Connection, replay: &Replay) -> HubResult<Vec<String>>
     let mut problems = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT row, fence, verdict, current, worker, IFNULL(run, ''), branch, pr, proof, \
-         remaining, defects FROM results ORDER BY id",
+         remaining, lesson, defects FROM results ORDER BY id",
     )?;
     let stored = stmt
         .query_map([], |r| {
@@ -200,7 +208,14 @@ fn compare_results(conn: &Connection, replay: &Replay) -> HubResult<Vec<String>>
                     current: r.get(3)?,
                     worker: r.get(4)?,
                     run: r.get(5)?,
-                    said: [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+                    said: [
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                    ],
                 },
             ))
         })?
@@ -357,4 +372,33 @@ pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubRe
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hand_back_recorded_before_lessons_still_matches_its_stored_row() {
+        // No `lesson` key, as a v1 hand-back left it: it reads as `None`, like its NULL column.
+        let older = json!({"fence": 1, "verdict": "done", "branch": null, "pr": null,
+            "proof": "p", "remaining": null, "defects": []});
+        assert_eq!(
+            said_of(&older),
+            [
+                None,
+                None,
+                Some("p".to_string()),
+                None,
+                None,
+                Some("[]".to_string())
+            ]
+        );
+        let newer = json!({"fence": 1, "verdict": "done", "proof": "p",
+            "lesson": "measure before you read", "defects": []});
+        assert_eq!(
+            said_of(&newer)[4].as_deref(),
+            Some("measure before you read")
+        );
+    }
 }

@@ -116,6 +116,7 @@ fn fenced(dir: &Path, faults: Faults) -> HubResult<bool> {
             fence: old,
             verdict: "done".to_string(),
             proof: Some("self-test".to_string()),
+            lesson: Some("none".to_string()),
             ..Handback::default()
         },
     );

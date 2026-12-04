@@ -328,6 +328,8 @@ fn a_planted_token_and_a_hidden_character_are_refused_and_nothing_is_stored() ->
     f.refused(
         &[
             "handback",
+            "--lesson",
+            "none",
             "--worker",
             &w,
             "--row",

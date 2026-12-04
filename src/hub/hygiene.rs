@@ -8,10 +8,11 @@ use serde_json::{Value, json};
 use super::{HubError, HubResult};
 
 /// Keys of ledger answers whose values another worker wrote.
-const WORKER_TEXT: [&str; 8] = [
+const WORKER_TEXT: [&str; 9] = [
     "answer",
     "checkpoint",
     "defects",
+    "lesson",
     "next_step",
     "note",
     "proof",

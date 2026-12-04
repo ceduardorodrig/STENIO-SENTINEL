@@ -227,6 +227,8 @@ fn a_hidden_change_and_a_finished_row_are_refused() -> Fallible {
     f.refused(&["closable", "--row", "GB-001"], "hidden_changes")?;
     f.ok(&[
         "handback",
+        "--lesson",
+        "none",
         "--worker",
         &w,
         "--row",
@@ -261,6 +263,8 @@ fn a_done_row_stays_done_outside_a_new_run() -> Fallible {
         .to_string();
     f.ok(&[
         "handback",
+        "--lesson",
+        "none",
         "--worker",
         &w,
         "--row",
@@ -375,6 +379,8 @@ fn an_audit_sees_edited_results_questions_and_sessions() -> Fallible {
     let fence = f.fenced(&w)?;
     f.ok(&[
         "handback",
+        "--lesson",
+        "none",
         "--worker",
         &w,
         "--row",
@@ -391,6 +397,10 @@ fn an_audit_sees_edited_results_questions_and_sessions() -> Fallible {
     f.sql("UPDATE results SET remaining = 'nothing'")?;
     f.audit_fails("result of GB-001")?;
     f.sql("UPDATE results SET remaining = 'r'")?;
+    // The lesson is part of the stored row: editing it is caught like any other column.
+    f.sql("UPDATE results SET lesson = 'forged'")?;
+    f.audit_fails("result of GB-001")?;
+    f.sql("UPDATE results SET lesson = 'none'")?;
     f.sql("UPDATE meta SET value = 's2' WHERE key LIKE 'session:%'")?;
     f.audit_fails("session of")?;
     f.sql("UPDATE meta SET value = 's1' WHERE key LIKE 'session:%'")?;
@@ -410,6 +420,8 @@ fn claims_given_up_or_blocked_spend_the_attempt_budget() -> Fallible {
     let fence = f.fenced(&w)?;
     f.ok(&[
         "handback",
+        "--lesson",
+        "none",
         "--worker",
         &w,
         "--row",
