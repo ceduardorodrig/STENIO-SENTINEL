@@ -821,8 +821,8 @@ pub(crate) fn check_uwsm_session_isolation() {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_focused_booster_journal, find_unscoped_session_comms, max_scope_dmem_low,
-        parse_vidmem_low, BoosterJournalError,
+        BoosterJournalError, classify_focused_booster_journal, find_unscoped_session_comms,
+        max_scope_dmem_low, parse_vidmem_low,
     };
 
     #[test]
@@ -901,8 +901,7 @@ mod tests {
                 .unwrap_or(0)
         ));
         let kitty = base.join("app-kitty@cbe5e1b16cf3492e9794dd284c3f576f.service");
-        let stremio =
-            base.join("app-com.stremio.Stremio@5c5f3a67873f4b29acde8f4dc23acfee.service");
+        let stremio = base.join("app-com.stremio.Stremio@5c5f3a67873f4b29acde8f4dc23acfee.service");
         let booster = base.join("dmemcg-booster-user.service");
         for dir in [&kitty, &stremio, &booster] {
             std::fs::create_dir_all(dir).expect("create unit dir");
