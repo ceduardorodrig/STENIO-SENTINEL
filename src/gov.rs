@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[allow(dead_code)]
 pub struct GovAuditResult {
@@ -8,6 +8,18 @@ pub struct GovAuditResult {
     pub errors: Vec<String>,
     pub messages: Vec<String>,
     pub naming_warnings: Vec<crate::engine::Violation>,
+    /// Absolute path of the `AGENTS.md` the audit read; `None` when no file was found.
+    pub agents_md_path: Option<PathBuf>,
+}
+
+impl GovAuditResult {
+    /// The value the report puts in `Violation::file_path`.
+    pub fn file_path(&self) -> String {
+        match &self.agents_md_path {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => "AGENTS.md".to_string(),
+        }
+    }
 }
 
 pub fn audit_governance(repo_root: &Path) -> GovAuditResult {
@@ -159,12 +171,21 @@ pub fn audit_governance(repo_root: &Path) -> GovAuditResult {
         }
     }
 
+    let resolved_agents_md_path = if agents_md_path.is_file() {
+        fs::canonicalize(&agents_md_path)
+            .or_else(|_| std::path::absolute(&agents_md_path))
+            .ok()
+    } else {
+        None
+    };
+
     GovAuditResult {
         agents_md_ok: laws_count >= 13 && errors.is_empty(),
         laws_count,
         errors,
         messages,
         naming_warnings,
+        agents_md_path: resolved_agents_md_path,
     }
 }
 
@@ -328,10 +349,17 @@ pub fn evaluate_agents_md_content(content: &str) -> (usize, Vec<String>, Vec<Str
         && !content.contains("StenioBOT")
     {
         let has_conventions = content.contains("agent-conventions.md");
-        let has_rust_tools = content.contains("Ferramentas Rust")
-            || content.contains("Preferências de Terminal")
-            || content.contains("Rust Tools")
-            || content.contains("Terminal Preferences");
+        // Lowercase forms of the accepted spellings. The comparison is case-insensitive on purpose:
+        // the law may be written as "Rust tools", "Rust Tools" or "RUST TOOLS" (GB-541).
+        let lowered = content.to_lowercase();
+        let has_rust_tools = [
+            "ferramentas rust",
+            "preferências de terminal",
+            "rust tools",
+            "terminal preferences",
+        ]
+        .iter()
+        .any(|spelling| lowered.contains(spelling));
         let has_homelab_or_mei = content.contains("Homelab") || content.contains("MEI");
 
         if has_conventions && has_rust_tools && has_homelab_or_mei {
@@ -539,5 +567,135 @@ This repo follows agent-conventions.md.
         let (laws, _, errs) = evaluate_agents_md_content(content);
         assert_eq!(laws, 5);
         assert!(errs.is_empty());
+    }
+
+    const BASE_DOC: &str = "# AGENTS.md\nThis repository follows agent-conventions.md.\n## 2. Terminal: Rust before GNU\nRust tools are installed as the preferred alternative.\n## 4. Homelab and MEI\nCNPJ 62.447.037/0001-10.\n";
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let dir =
+            std::env::temp_dir().join(format!("stenio-gb541-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    // GB-541: the law may be written in lower case; one accepted spelling is enough.
+    #[test]
+    fn test_universal_accepts_lowercase_spelling() {
+        let (laws, _, errs) = evaluate_agents_md_content(BASE_DOC);
+        assert_eq!(laws, 14);
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn test_universal_names_missing_rust_spelling() {
+        let doc = BASE_DOC.replace(
+            "## 2. Terminal: Rust before GNU\nRust tools are installed as the preferred alternative.\n",
+            "",
+        );
+        let (_, _, errs) = evaluate_agents_md_content(&doc);
+        assert_eq!(
+            errs,
+            vec![
+                "❌ Universal AGENTS.md missing essential conventions or rules; missing: Ferramentas Rust | Preferências de Terminal | Rust Tools | Terminal Preferences"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_universal_names_missing_homelab_and_mei() {
+        let doc = BASE_DOC.replace("## 4. Homelab and MEI\n", "");
+        let (_, _, errs) = evaluate_agents_md_content(&doc);
+        assert_eq!(
+            errs,
+            vec![
+                "❌ Universal AGENTS.md missing essential conventions or rules; missing: Homelab | MEI"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_universal_joins_both_missing_groups() {
+        let doc = BASE_DOC
+            .replace(
+                "## 2. Terminal: Rust before GNU\nRust tools are installed as the preferred alternative.\n",
+                "",
+            )
+            .replace("## 4. Homelab and MEI\n", "");
+        let (_, _, errs) = evaluate_agents_md_content(&doc);
+        assert_eq!(
+            errs,
+            vec![
+                "❌ Universal AGENTS.md missing essential conventions or rules; missing: Ferramentas Rust | Preferências de Terminal | Rust Tools | Terminal Preferences; Homelab | MEI"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_file_path_renders_absolute_or_fallback() {
+        let with_path = GovAuditResult {
+            agents_md_ok: true,
+            laws_count: 14,
+            errors: Vec::new(),
+            messages: Vec::new(),
+            naming_warnings: Vec::new(),
+            agents_md_path: Some(PathBuf::from("/tmp/x/AGENTS.md")),
+        };
+        assert_eq!(with_path.file_path(), "/tmp/x/AGENTS.md");
+
+        let without_path = GovAuditResult {
+            agents_md_ok: false,
+            laws_count: 0,
+            errors: Vec::new(),
+            messages: Vec::new(),
+            naming_warnings: Vec::new(),
+            agents_md_path: None,
+        };
+        assert_eq!(without_path.file_path(), "AGENTS.md");
+    }
+
+    #[test]
+    fn test_audit_without_agents_md_reports_none() {
+        let dir = unique_dir("missing");
+        let _ = std::fs::create_dir_all(&dir);
+        let result = audit_governance(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result.agents_md_path, None);
+        assert_eq!(result.file_path(), "AGENTS.md");
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|err| err.contains("AGENTS.md not found")),
+            "{:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn test_audit_reports_the_absolute_path() {
+        let dir = unique_dir("universal");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("AGENTS.md");
+        let doc = BASE_DOC.replace(
+            "## 2. Terminal: Rust before GNU\nRust tools are installed as the preferred alternative.\n",
+            "",
+        );
+        let _ = std::fs::write(&file, doc);
+        let result = audit_governance(&dir);
+        let canonical = std::fs::canonicalize(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.laws_count, 0);
+        assert_eq!(result.agents_md_path, canonical.ok());
+        assert!(result.file_path().ends_with("AGENTS.md"));
+        assert!(
+            result.file_path().starts_with('/'),
+            "{}",
+            result.file_path()
+        );
     }
 }

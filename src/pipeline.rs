@@ -408,6 +408,7 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
     // ── Governance Subsystem (AGENTS.md & skills) ──────────────────────────
     let mut gov_messages = Vec::new();
     if let Some(gov) = gov_res {
+        let gov_file = gov.file_path();
         gov_messages = gov.messages;
         if !gov.errors.is_empty() {
             for err in gov.errors {
@@ -415,7 +416,7 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
                     rule_id: "GOV-AGENT-LAWS".to_string(),
                     rule_name: "Governance & Agent Laws".to_string(),
                     severity: Severity::Error,
-                    file_path: "AGENTS.md".to_string(),
+                    file_path: gov_file.clone(),
                     line_number: 1,
                     snippet: "".to_string(),
                     message: err,
