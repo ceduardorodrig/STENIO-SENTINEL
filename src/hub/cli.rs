@@ -270,6 +270,11 @@ enum Cmd {
         proof: Option<String>,
         #[arg(long)]
         remaining: Option<String>,
+        #[arg(
+            long,
+            help = "What the next agent should know; required for a row, `none` when nothing"
+        )]
+        lesson: Option<String>,
         #[arg(long = "defect", help = "A newly found defect (repeatable)")]
         defects: Vec<String>,
     },
@@ -827,12 +832,13 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             pr,
             proof,
             remaining,
+            lesson,
             defects,
         } => send(
             "hub_handback",
             json!({"worker": who.id()?, "row": row, "fence": fence, "verdict": verdict,
                 "branch": branch, "pr": pr, "proof": proof, "remaining": remaining,
-                "defects": defects}),
+                "lesson": lesson, "defects": defects}),
         ),
         Cmd::Ask {
             who,
@@ -1163,6 +1169,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             pr,
             proof,
             remaining,
+            lesson,
             defects,
         } => {
             let request = ledger::Handback {
@@ -1174,6 +1181,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 pr,
                 proof,
                 remaining,
+                lesson,
                 defects,
             };
             ledger::handback(&mut open()?, &request)

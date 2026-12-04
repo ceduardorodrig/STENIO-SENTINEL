@@ -112,6 +112,7 @@ fn ledger_tools() -> Vec<Value> {
                 "branch": text("Branch"), "pr": text("Pull request"),
                 "proof": text("Required for done"),
                 "remaining": text("Required for partial, blocked and failed"),
+                "lesson": text("Required for a row: what the next agent should know, or none"),
                 "defects": list("Newly found defects")}),
         ),
         tool(
@@ -359,6 +360,7 @@ fn call(name: &str, args: &Arguments<'_>, root: &Path, db: Option<&Path>) -> Hub
                 pr: args.text("pr")?,
                 proof: args.text("proof")?,
                 remaining: args.text("remaining")?,
+                lesson: args.text("lesson")?,
                 defects: args.list("defects")?,
             },
         ),

@@ -221,6 +221,87 @@ fn a1_a2_a4_claims_are_exclusive_and_all_or_nothing() -> Fallible {
 }
 
 #[test]
+fn a_row_handed_back_without_a_lesson_is_refused_and_none_round_trips() -> Fallible {
+    let f = Fixture::new("lesson")?;
+    let run = f.ok(&[
+        "run", "start", "--path", ".", "--rows", "GB-001", "--slots", "1",
+    ])?;
+    let run = run["run"].as_str().ok_or("no run")?.to_string();
+    let w = f.join("claude")?;
+    let fence = f.claim(&w, "row:GB-001")?.to_string();
+    let base = [
+        "handback",
+        "--worker",
+        &w,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence,
+        "--verdict",
+        "done",
+        "--proof",
+        "p",
+    ];
+    // The engine refuses a row hand-back with no lesson, and writes nothing.
+    let (code, said) = f.hub(&base)?;
+    assert_eq!((code, said["code"].as_str()), (2, Some("usage")), "{said}");
+    assert!(!f.export()?.iter().any(|e| e["type"] == "handback"));
+
+    // `none` is a real answer: the work taught nothing the next agent needs.
+    let mut with_none = base.to_vec();
+    with_none.extend(["--lesson", "none"]);
+    f.ok(&with_none)?;
+    let shown = f.ok(&["run", "show", "--run", &run])?;
+    let item = shown["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["row"] == "GB-001"))
+        .ok_or("no row in the run")?;
+    assert_eq!(item["lesson"], json!("none"), "{item}");
+
+    // A lesson is stored with the row and rides its event.
+    let run = f.ok(&[
+        "run", "start", "--path", ".", "--rows", "GB-002", "--slots", "1",
+    ])?;
+    let run = run["run"].as_str().ok_or("no run")?.to_string();
+    let fence = f.claim(&w, "row:GB-002")?.to_string();
+    f.ok(&[
+        "handback",
+        "--worker",
+        &w,
+        "--row",
+        "GB-002",
+        "--fence",
+        &fence,
+        "--verdict",
+        "done",
+        "--proof",
+        "p",
+        "--lesson",
+        "fingerprint the subdirectory, not the vault root",
+    ])?;
+    let shown = f.ok(&["run", "show", "--run", &run])?;
+    let item = shown["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["row"] == "GB-002"))
+        .ok_or("no row in the run")?;
+    assert_eq!(
+        item["lesson"],
+        json!("fingerprint the subdirectory, not the vault root")
+    );
+    let event = f
+        .export()?
+        .into_iter()
+        .find(|e| e["type"] == "handback" && e["resource"] == "row:GB-002")
+        .ok_or("no handback event")?;
+    assert_eq!(
+        event["payload"]["lesson"],
+        json!("fingerprint the subdirectory, not the vault root")
+    );
+    f.ok(&["audit"])?;
+    Ok(())
+}
+
+#[test]
 fn a3_twenty_processes_claiming_one_row_give_exactly_one_winner() -> Fallible {
     let f = Fixture::new("race")?;
     // One account with a fresh low reading, so the quota gate cannot hide a race.
@@ -326,6 +407,8 @@ fn a5_a6_a7_expiry_takeover_and_stale_fences() -> Fallible {
     f.refused(
         &[
             "handback",
+            "--lesson",
+            "none",
             "--worker",
             &w1,
             "--row",
@@ -362,6 +445,8 @@ fn a_late_hand_back_is_accepted_only_when_nobody_took_the_row() -> Fallible {
     expire();
     let back = f.ok(&[
         "handback",
+        "--lesson",
+        "none",
         "--worker",
         &w1,
         "--row",
@@ -379,6 +464,8 @@ fn a_late_hand_back_is_accepted_only_when_nobody_took_the_row() -> Fallible {
     f.refused(
         &[
             "handback",
+            "--lesson",
+            "none",
             "--worker",
             &w1,
             "--row",
@@ -976,7 +1063,8 @@ fn a17_north_star_two_harnesses_one_dies_the_other_finishes() -> Fallible {
         };
         hermes.ok(
             "hub_handback",
-            json!({"worker": w2, "row": r, "fence": fence, "verdict": verdict, "proof": "p"}),
+            json!({"worker": w2, "row": r, "fence": fence, "verdict": verdict, "proof": "p",
+                "lesson": "none"}),
         )?;
     }
     let audit = f.ok(&["audit", "--run", &run, "--require-final"])?;

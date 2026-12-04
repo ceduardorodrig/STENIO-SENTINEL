@@ -56,7 +56,7 @@ pub fn row_state(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<V
     )?
     .pop();
     let mut stmt = conn.prepare(
-        "SELECT verdict, worker, fence, proof, remaining FROM results \
+        "SELECT verdict, worker, fence, lesson FROM results \
          WHERE row = ?1 AND IFNULL(run, '') = ?2 AND current = 1",
     )?;
     let results = stmt
@@ -65,6 +65,7 @@ pub fn row_state(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<V
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -84,7 +85,7 @@ pub fn row_state(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<V
     } else if let Some(c) = claim.as_ref().filter(|c| {
         // An expired lease newer than the last result: someone started again and vanished.
         (c.released.is_none() || c.reason.as_deref() == Some(EXPIRED))
-            && result.is_none_or(|(_, _, fence)| c.fence > *fence)
+            && result.is_none_or(|(_, _, fence, _)| c.fence > *fence)
     }) {
         out["holder"] = json!(c.holder);
         out["fence"] = json!(c.fence);
@@ -94,9 +95,10 @@ pub fn row_state(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<V
             .and_then(|t| serde_json::from_str(t).ok())
             .unwrap_or(Value::Null);
         "stale"
-    } else if let Some((verdict, worker, fence)) = result {
+    } else if let Some((verdict, worker, fence, lesson)) = result {
         out["by"] = json!(worker);
         out["fence"] = json!(fence);
+        out["lesson"] = json!(lesson);
         // "done" is the worker's claim: nothing replayed it yet.
         match verdict.as_str() {
             "done" => "review",

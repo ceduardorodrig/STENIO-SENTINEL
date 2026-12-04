@@ -129,10 +129,56 @@ fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
 /// order. Hidden entries (`.git`, `.obsidian` and other editor state) are not delivered content
 /// and are left out; symlinks are hashed by their target, never followed outside the tree.
 fn content_snapshot(dir: &Path) -> HubResult<Snapshot> {
+    content_snapshot_limited(dir, UNTRACKED_LIMIT)
+}
+
+/// The same fingerprint, refusing a tree above `limit` bytes of delivered files. The tree is
+/// measured before a byte is read, so a refusal names the limit, the volume seen and the three
+/// largest files: the reader learns what to leave out instead of guessing. The bound is a
+/// parameter so a test proves the refusal without writing 64 MiB.
+fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
     let mut files = collect_files(dir)?;
     files.sort();
-    let mut hash = Sha256::new();
+    let mut sizes: Vec<(u64, &Path)> = Vec::new();
     let mut total = 0u64;
+    for path in &files {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+        if meta.is_file() {
+            total += meta.len();
+            sizes.push((meta.len(), path.as_path()));
+        }
+    }
+    if total > limit {
+        sizes.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let largest: Vec<Value> = sizes
+            .iter()
+            .take(3)
+            .map(|(size, path)| json!({"path": relative(dir, path), "bytes": size}))
+            .collect();
+        let named = sizes
+            .iter()
+            .take(3)
+            .map(|(size, path)| format!("{} ({})", relative(dir, path), size_label(*size)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(HubError::refused(
+            "tree_too_large",
+            format!(
+                "the delivered files total {} over {} files, above the {} limit, so the tree \
+                 cannot be fingerprinted; largest: {named}",
+                size_label(total),
+                sizes.len(),
+                size_label(limit)
+            ),
+            "fingerprint a smaller directory (a subdirectory of that tree), or move its largest \
+             files out",
+        )
+        .with("limit_bytes", json!(limit))
+        .with("total_bytes", json!(total))
+        .with("largest", json!(largest)));
+    }
+    let mut hash = Sha256::new();
     for path in files {
         let name = path
             .strip_prefix(dir)
@@ -155,14 +201,6 @@ fn content_snapshot(dir: &Path) -> HubResult<Snapshot> {
         if !meta.is_file() {
             continue;
         }
-        total += meta.len();
-        if total > UNTRACKED_LIMIT {
-            return Err(HubError::refused(
-                "tree_too_large",
-                "the delivered files exceed 64 MiB, so the tree cannot be fingerprinted",
-                "fingerprint a smaller directory",
-            ));
-        }
         let body = std::fs::read(&path)
             .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
         hash.update(b"file");
@@ -173,6 +211,27 @@ fn content_snapshot(dir: &Path) -> HubResult<Snapshot> {
         commit: String::new(),
         tree: hex(&hash.finalize()),
     })
+}
+
+/// `path` as the reader names it: relative to the tree it was found in.
+fn relative(dir: &Path, path: &Path) -> String {
+    path.strip_prefix(dir).unwrap_or(path).display().to_string()
+}
+
+/// A byte count a person reads without converting it.
+fn size_label(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// Every regular file and symlink below `dir`, in a tree without hidden (editor or VCS) state.
@@ -261,12 +320,16 @@ impl Ledger<'_> {
     fn put(&mut self, worker: &str, name: &str, payload: &Value) -> HubResult<()> {
         match self {
             Ledger::Local(store) => record(store, worker, name, payload),
-            Ledger::Served(server) => server
-                .call(
+            Ledger::Served(server) => {
+                // This engine checked the receipt it is about to send: a server that refuses it
+                // for its shape is running an older one (GB-536).
+                let local = check_shape(payload);
+                let sent = server.call(
                     "receipt_put",
                     json!({"worker": worker, "row": name, "payload": payload}),
-                )
-                .map(|_| ()),
+                );
+                durable_shape(sent, local).map(|_| ())
+            }
         }
     }
 
@@ -293,8 +356,33 @@ impl Ledger<'_> {
     }
 }
 
+/// The answer of a served ledger to a receipt this engine judged well formed. A refusal about its
+/// shape can only come from an older engine on the server, so that reason is named instead of the
+/// receipt: the agent then upgrades the ledger host rather than rewriting a valid receipt (GB-536).
+fn durable_shape(sent: HubResult<Value>, local: HubResult<()>) -> HubResult<Value> {
+    match sent {
+        Ok(answer) => Ok(answer),
+        Err(e) if local.is_ok() && e.code() == "incomplete_receipt" => {
+            let said = match &e {
+                HubError::Refused(r) => r.message.clone(),
+                _ => String::new(),
+            };
+            Err(HubError::refused(
+                "server_outdated",
+                format!("the ledger server refused a receipt this engine accepts: {said}"),
+                "the ledger host runs an older engine: stenio release-engine",
+            )
+            .with("server_code", e.code()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Stores a receipt of a row its worker holds.
 pub fn record(store: &mut Store, worker: &str, row: &str, payload: &Value) -> HubResult<()> {
+    // A receipt that proves nothing is refused before the transaction opens, so a served ledger
+    // and a local one refuse the same payload at the same point (GB-536).
+    check_shape(payload)?;
     let name = row_name(row)?;
     store.write(|tx| {
         require_holder(tx, worker, &name)?;
@@ -667,61 +755,84 @@ fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
         .transpose()
 }
 
-/// A receipt names its command, what it ran on and what came out.
-pub fn check_shape(receipt: &Value) -> HubResult<()> {
-    let text = |key: &str| receipt[key].as_str().is_some_and(|v| !v.is_empty());
+/// The fields a receipt needs and does not carry, by their JSON names. An empty list means the
+/// receipt has its shape: the caller that refuses names what is missing instead of guessing.
+pub fn missing_fields(receipt: &Value) -> Vec<&'static str> {
+    let text = |key: &str| receipt[key].as_str().is_some_and(|v| !v.trim().is_empty());
     let hex = |key: &str| {
         receipt[key]
             .as_str()
             .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
     };
+    let command = |key: &str| receipt[key].as_array().is_some_and(|c| !c.is_empty());
+    let mut absent = Vec::new();
     if receipt["stage"] == json!(PR_DIFF) {
-        let complete = text("repo")
-            && receipt["pr"].as_u64().is_some_and(|n| n > 0)
-            && receipt["head"].as_str().is_some_and(|h| {
-                (7..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-            && hex("diff_sha256")
-            && receipt["command"].as_array().is_some_and(|c| !c.is_empty())
-            && receipt["exit"].is_i64()
-            && ["pass", "fail"].contains(&receipt["verdict"].as_str().unwrap_or_default())
-            && receipt["authoritative"].is_boolean();
-        if complete {
-            return Ok(());
+        for (present, key) in [
+            (text("repo"), "repo"),
+            (receipt["pr"].as_u64().is_some_and(|n| n > 0), "pr"),
+            (
+                receipt["head"].as_str().is_some_and(|h| {
+                    (7..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit())
+                }),
+                "head",
+            ),
+            (hex("diff_sha256"), "diff_sha256"),
+            (command("command"), "command"),
+            (receipt["exit"].is_i64(), "exit"),
+            (
+                ["pass", "fail"].contains(&receipt["verdict"].as_str().unwrap_or_default()),
+                "verdict",
+            ),
+            (receipt["authoritative"].is_boolean(), "authoritative"),
+        ] {
+            if !present {
+                absent.push(key);
+            }
         }
-        return Err(HubError::refused(
-            "incomplete_receipt",
-            "the review receipt lacks its repository, pull request, head, diff hash or verdict",
-            "run `stenio hub receipt --stage pr-diff` again",
-        ));
+        return absent;
     }
     // A receipt without `vcs` was recorded before content receipts existed: it is a Git one.
     let vcs = receipt["vcs"].as_str().unwrap_or(VCS_GIT);
-    let complete = matches!(vcs, VCS_GIT | VCS_CONTENT)
-        && text("clone")
-        && (vcs == VCS_CONTENT || text("commit"))
-        && text("tree_hash")
-        && text("output_sha256")
-        && receipt["command"].as_array().is_some_and(|c| !c.is_empty())
-        && receipt["exit"].is_i64()
-        && receipt["authoritative"].is_boolean();
-    if !complete {
-        return Err(HubError::refused(
-            "incomplete_receipt",
-            "the receipt lacks its command, tree, exit or output hash",
-            "run `stenio hub receipt` again",
-        ));
-    }
-    for key in ["stage", "verdict"] {
-        if receipt.get(key).is_some() && !text(key) {
-            return Err(HubError::refused(
-                "incomplete_receipt",
-                format!("the receipt has an empty {key}"),
-                "run `stenio hub receipt` again",
-            ));
+    for (present, key) in [
+        (matches!(vcs, VCS_GIT | VCS_CONTENT), "vcs (git or content)"),
+        (text("clone"), "clone"),
+        (vcs == VCS_CONTENT || text("commit"), "commit"),
+        (text("tree_hash"), "tree_hash"),
+        (text("output_sha256"), "output_sha256"),
+        (command("command"), "command"),
+        (receipt["exit"].is_i64(), "exit"),
+        (receipt["authoritative"].is_boolean(), "authoritative"),
+    ] {
+        if !present {
+            absent.push(key);
         }
     }
-    Ok(())
+    // Present but empty is not a value: the ledger would store a receipt that proves nothing.
+    for key in ["stage", "verdict"] {
+        if receipt.get(key).is_some() && !text(key) {
+            absent.push(key);
+        }
+    }
+    absent
+}
+
+/// A receipt names its command, what it ran on and what came out.
+pub fn check_shape(receipt: &Value) -> HubResult<()> {
+    let absent = missing_fields(receipt);
+    if absent.is_empty() {
+        return Ok(());
+    }
+    let again = if receipt["stage"] == json!(PR_DIFF) {
+        "run `stenio hub receipt --stage pr-diff` again"
+    } else {
+        "run `stenio hub receipt` again"
+    };
+    Err(HubError::refused(
+        "incomplete_receipt",
+        format!("the receipt lacks {}", absent.join(", ")),
+        again,
+    )
+    .with("missing", json!(absent)))
 }
 
 /// Whether a blind review proves exactly this pull request head (GB-522). A review of another
@@ -1006,5 +1117,107 @@ mod tests {
         let mut thin = content;
         thin["output_sha256"] = json!("");
         assert!(check_shape(&thin).is_err());
+    }
+
+    #[test]
+    fn a_refused_receipt_names_the_fields_it_lacks() {
+        let thin = json!({"clone": "/t", "commit": HEAD, "command": ["true"], "exit": 0,
+            "authoritative": true});
+        assert_eq!(missing_fields(&thin), ["tree_hash", "output_sha256"]);
+        let refused = check_shape(&thin).err();
+        assert_eq!(
+            refused.as_ref().map(HubError::code),
+            Some("incomplete_receipt")
+        );
+        let said = refused.as_ref().map(|e| e.to_string()).unwrap_or_default();
+        assert!(said.contains("lacks tree_hash, output_sha256"), "{said}");
+
+        // A content receipt needs no commit, and a `vcs` this engine cannot read is named.
+        let content = json!({"clone": "/v", "vcs": VCS_CONTENT, "commit": "", "tree_hash": "aa",
+            "output_sha256": "bb", "command": ["true"], "exit": 0, "authoritative": true});
+        assert!(missing_fields(&content).is_empty());
+        let mut foreign = content;
+        foreign["vcs"] = json!("svn");
+        // An unreadable `vcs` falls back to the Git rules, so the commit it cannot vouch for is
+        // named too: the receipt does not say which kind of tree it came from.
+        assert_eq!(missing_fields(&foreign), ["vcs (git or content)", "commit"]);
+
+        // A blind review names its own fields.
+        let mut review = review("pass", HEAD);
+        review["head"] = json!("zz");
+        assert_eq!(missing_fields(&review), ["head"]);
+    }
+
+    #[test]
+    fn a_tree_above_the_limit_names_the_limit_and_the_largest_files() {
+        let dir = scratch("large");
+        std::fs::write(dir.join("notes.md"), "a").expect("small");
+        std::fs::write(dir.join("heavy.bin"), vec![0u8; 4096]).expect("heavy");
+        std::fs::write(dir.join("medium.bin"), vec![0u8; 2048]).expect("medium");
+
+        let refused = content_snapshot_limited(&dir, 1024).err();
+        assert_eq!(refused.as_ref().map(HubError::code), Some("tree_too_large"));
+        let said = refused.as_ref().map(|e| e.to_string()).unwrap_or_default();
+        assert!(said.contains("above the 1.0 KiB limit"), "{said}");
+        assert!(said.contains("heavy.bin"), "{said}");
+        assert!(said.contains("medium.bin"), "{said}");
+
+        // The same tree under a limit it fits still gets its fingerprint.
+        let fitted = content_snapshot_limited(&dir, 64 * 1024);
+        assert!(fitted.is_ok(), "a tree below the limit was refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_receipt_is_checked_before_the_ledger_is_touched() {
+        let dir = scratch("precheck");
+        let mut store = Store::open(&dir.join("hub.db")).expect("ledger");
+        let thin = json!({"clone": "/t", "commit": HEAD, "command": ["true"], "exit": 0,
+            "authoritative": true});
+        assert_eq!(
+            code(record(&mut store, "w", "GB-001", &thin)),
+            "incomplete_receipt"
+        );
+        let stored: i64 = store
+            .read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?))
+            .expect("count");
+        assert_eq!(stored, 0, "a refused receipt wrote an event");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_that_refuses_a_sound_receipt_is_named_outdated() {
+        let sound = json!({"clone": "/t", "commit": HEAD, "tree_hash": "aa",
+            "output_sha256": "bb", "command": ["true"], "exit": 0, "authoritative": true});
+        assert!(missing_fields(&sound).is_empty());
+        let older = HubError::refused("incomplete_receipt", "the receipt lacks commit", "…");
+        let refused = durable_shape(Err(older), check_shape(&sound));
+        assert_eq!(
+            refused.as_ref().err().map(HubError::code),
+            Some("server_outdated")
+        );
+        let said = refused
+            .as_ref()
+            .err()
+            .map(std::string::ToString::to_string)
+            .unwrap_or_default();
+        assert!(said.contains("stenio release-engine"), "{said}");
+
+        // A thin receipt keeps the refusal it earned here, and an unrelated one is not renamed.
+        let thin = json!({"clone": "/t", "command": ["true"], "exit": 0, "authoritative": true});
+        let local = check_shape(&thin);
+        let same = durable_shape(
+            Err(HubError::refused("incomplete_receipt", "x", "y")),
+            local,
+        );
+        assert_eq!(
+            same.as_ref().err().map(HubError::code),
+            Some("incomplete_receipt")
+        );
+        let other = durable_shape(
+            Err(HubError::refused("lease_lost", "expired", "claim again")),
+            check_shape(&sound),
+        );
+        assert_eq!(other.as_ref().err().map(HubError::code), Some("lease_lost"));
     }
 }

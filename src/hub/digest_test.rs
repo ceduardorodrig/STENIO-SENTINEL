@@ -147,6 +147,22 @@ pub fn cases() -> Vec<(String, bool)> {
     }
     let many = message(&many, "pt-BR").0;
     let late = compose_since(&full, 10_000);
+    let mut taught = sample();
+    taught.events.push(event(
+        120,
+        "handback",
+        "w1",
+        "row:GB-007",
+        json!({"verdict": "done", "lesson": "claim before measuring"}),
+    ));
+    taught.events.push(event(
+        121,
+        "handback",
+        "w2",
+        "row:GB-008",
+        json!({"verdict": "done", "lesson": "none"}),
+    ));
+    let taught = message(&taught, "en").2;
     let has = |needle: &str| en.contains(needle);
     let bad = |raw: &str| Delivery::parse(raw).is_err();
     let example = include_str!("../../templates/digest.toml.example");
@@ -208,6 +224,10 @@ pub fn cases() -> Vec<(String, bool)> {
         (
             "counts",
             counts["merges"] == 1 && counts["needs_owner"] == 2,
+        ),
+        (
+            "lessons are told apart from none",
+            taught["lessons"] == 1 && taught["lessons_none"] == 1,
         ),
         (
             "translations hold the same keys and placeholders",

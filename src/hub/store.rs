@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::{HubError, HubResult, now_ms};
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// v2 added `results.lesson` (GB-558): the lesson a hand-back carries.
+pub const SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Hash that precedes the first event.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -360,6 +361,9 @@ impl Store {
             let unique = !self.faults.drop_unique_claim;
             self.write(|tx| {
                 tx.execute_batch(SCHEMA)?;
+                // The column is added after the batch, never inside it: a fresh ledger takes the
+                // same path as a v1 one, and a ledger that already has it never re-runs this.
+                tx.execute_batch("ALTER TABLE results ADD COLUMN lesson TEXT;")?;
                 if unique {
                     tx.execute_batch(UNIQUE_CLAIM)?;
                 }
