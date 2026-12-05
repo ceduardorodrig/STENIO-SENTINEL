@@ -259,6 +259,23 @@ pub fn judge_container(host: &str, c: &Container, severity: Severity) -> Option<
     if problems.is_empty() {
         return None;
     }
+    // The line carries what was observed, not only the delta: the reader must be able to see the
+    // container's driver, options and footprint without a second command.
+    let observed_opt = |key: &str| {
+        if c.opts_known {
+            c.opts
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or("absent")
+                .to_string()
+        } else {
+            "not observed".to_string()
+        }
+    };
+    let footprint = match c.bytes {
+        Some(bytes) => format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0)),
+        None => "not observed".to_string(),
+    };
     Some(Violation {
         rule_id: RULE_ID.to_string(),
         rule_name: "Container Log Rotation Differs From Policy".to_string(),
@@ -268,10 +285,17 @@ pub fn judge_container(host: &str, c: &Container, severity: Severity) -> Option<
         snippet: format!(
             "driver={} max-size={} max-file={}",
             c.driver,
-            c.opts.get("max-size").map(String::as_str).unwrap_or("-"),
-            c.opts.get("max-file").map(String::as_str).unwrap_or("-")
+            observed_opt("max-size"),
+            observed_opt("max-file")
         ),
-        message: format!("{host}/{}: {}", c.name, problems.join("; ")),
+        message: format!(
+            "{host}/{}: driver={} max-size={} max-file={} footprint={footprint} — {}",
+            c.name,
+            c.driver,
+            observed_opt("max-size"),
+            observed_opt("max-file"),
+            problems.join("; ")
+        ),
         suggestion: Some(fix_command(host, c)),
     })
 }
@@ -509,6 +533,16 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("its driver is judged"))
         );
+    }
+
+    #[test]
+    fn the_line_carries_the_observed_configuration_not_only_the_delta() {
+        let text = "a|json-file|{\"max-file\":\"5\",\"max-size\":\"20m\"}|/l/a|2097152|||";
+        let message = &host_report(text).violations[0].message;
+        assert!(message.contains("driver=json-file"), "{message}");
+        assert!(message.contains("max-size=20m"), "{message}");
+        assert!(message.contains("max-file=5"), "{message}");
+        assert!(message.contains("footprint=2.0 MiB"), "{message}");
     }
 
     #[test]
