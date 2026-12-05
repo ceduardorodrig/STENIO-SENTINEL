@@ -34,6 +34,7 @@ Usage: stenio backlog [--path <vault>] [--search <term>]
        stenio backlog --next-id <HB|SB|MB|GB>
        stenio backlog close <ids> --note <proof> [--state resolved|discarded] [--dry-run]
        stenio backlog repair-text <id> --queue <GB|HB|MB|SB> --text <English> [--dry-run]
+       stenio backlog set-state <id> --state open|in-progress|blocked --note <why> [--dry-run]
 
 `stenio opportunity add` writes a new row; `stenio backlog close --help` lists its options.";
 
