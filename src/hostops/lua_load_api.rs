@@ -1,9 +1,8 @@
 //! `HL-LUA-RUNTIME-API-AT-LOAD` (GB-234): Hyprland runtime-only Lua calls while the config loads.
 
-use super::{SourceFile, case, fixture, violation};
+use super::{SourceFile, case, fixture};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
-use crate::rule::Severity;
 
 pub const RULE_ID: &str = "HL-LUA-RUNTIME-API-AT-LOAD";
 
@@ -123,33 +122,24 @@ pub(super) fn lua_calls(src: &str) -> Vec<LuaCall> {
 }
 
 pub fn lint(files: &[SourceFile]) -> Vec<Violation> {
-    let mut out = Vec::new();
-    for f in files.iter().filter(|f| f.path.ends_with(".lua")) {
-        for call in lua_calls(&f.content) {
-            let reload = call.event.as_deref() == Some("config.reloaded");
-            if !RUNTIME_API.contains(&call.name.as_str()) || !(call.top_level || reload) {
-                continue;
-            }
-            let place = if reload {
-                "inside a config.reloaded handler"
-            } else {
-                "at the top level (config load)"
-            };
-            out.push(violation(
-                RULE_ID,
-                Severity::Error,
-                &f.path,
-                call.line,
-                &call.text,
-                format!(
-                    "runtime-only call {} {place}: the compositor subsystems it touches may not exist yet",
-                    call.name
-                ),
-                "Move the call into a runtime event handler such as hyprland.start.",
-            ));
+    super::lua_lint(RULE_ID, files, |call| {
+        let reload = call.event.as_deref() == Some("config.reloaded");
+        if !RUNTIME_API.contains(&call.name.as_str()) || !(call.top_level || reload) {
+            return None;
         }
-    }
-    out
+        let place = if reload {
+            "inside a config.reloaded handler"
+        } else {
+            "at the top level (config load)"
+        };
+        Some((
+            format!(
+                "runtime-only call {} {place}: the compositor subsystems it touches may not exist yet",
+                call.name
+            ),
+            "Move the call into a runtime event handler such as hyprland.start.",
+        ))
+    })
 }
 
 pub fn self_test_cases() -> Vec<(String, bool)> {

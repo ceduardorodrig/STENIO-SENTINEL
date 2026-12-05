@@ -356,6 +356,27 @@ impl SteniocheckConfig {
         Ok(config)
     }
 
+    /// The Frappe half of the configuration of a release CLI; `Err` is the exit code to return
+    /// after saying why the file could not be read.
+    pub fn frappe_for_cli(root: &Path, explicit: Option<&Path>) -> Result<FrappeConfig, i32> {
+        match Self::for_cli(root, explicit) {
+            Ok(cfg) => Ok(cfg.frappe.unwrap_or_default()),
+            Err(e) => {
+                eprintln!("stenio: {e}");
+                Err(2)
+            }
+        }
+    }
+
+    /// The configuration a CLI run uses: the file `explicit` names when given, else the one of
+    /// `root`. The callers that only need the Frappe half share this instead of repeating it.
+    pub fn for_cli(root: &Path, explicit: Option<&Path>) -> Result<Self, ConfigError> {
+        match explicit {
+            Some(path) => Self::load_from_file(path),
+            None => Self::load_from_dir(root),
+        }
+    }
+
     /// Loads a file the caller named: a missing file is an error.
     pub fn load_from_file(toml_path: &Path) -> Result<Self, ConfigError> {
         let fail = |cause: String| ConfigError {

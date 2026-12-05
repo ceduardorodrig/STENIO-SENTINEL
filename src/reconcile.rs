@@ -918,63 +918,18 @@ pub fn index_routes(docs: &[String]) -> RouteIndex {
     index
 }
 
-/// Removes huJSON `//` and `/* */` comments, respecting string literals.
-fn strip_comments(input: &str) -> String {
+/// Copies `input`, handing every byte that is **outside** a string literal to `outside`, which
+/// returns how many bytes it consumed and appends what the output keeps. A `"` opens a literal,
+/// escapes included, and is always copied; comments and commas never need to see string content.
+fn outside_strings(
+    input: &str,
+    mut outside: impl FnMut(&[u8], usize, &mut String) -> usize,
+) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut in_str = false;
     let mut escape = false;
     let mut i = 0usize;
-
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if in_str {
-            out.push(c);
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '"' => {
-                in_str = true;
-                out.push(c);
-                i += 1;
-            }
-            '/' if i + 1 < bytes.len() && bytes[i + 1] as char == '/' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            '/' if i + 1 < bytes.len() && bytes[i + 1] as char == '*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            _ => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-/// Drops trailing commas (`,}` / `,]`) — huJSON syntax that strict JSON rejects.
-fn strip_trailing_commas(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut in_str = false;
-    let mut escape = false;
-    let mut i = 0usize;
-
     while i < bytes.len() {
         let c = bytes[i] as char;
         if in_str {
@@ -995,20 +950,52 @@ fn strip_trailing_commas(input: &str) -> String {
             i += 1;
             continue;
         }
-        if c == ',' {
-            let mut j = i + 1;
-            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                j += 1;
+        match outside(bytes, i, &mut out) {
+            0 => {
+                out.push(c);
+                i += 1;
             }
-            if j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b']') {
-                i += 1; // drop the trailing comma
-                continue;
-            }
+            used => i += used,
         }
-        out.push(c);
-        i += 1;
     }
     out
+}
+
+/// Removes huJSON `//` and `/* */` comments, respecting string literals.
+fn strip_comments(input: &str) -> String {
+    outside_strings(input, |bytes, i, _out| {
+        let two = bytes.get(i + 1).copied();
+        if bytes[i] == b'/' && two == Some(b'/') {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            return j - i;
+        }
+        if bytes[i] == b'/' && two == Some(b'*') {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                j += 1;
+            }
+            return (j + 2).min(bytes.len()) - i;
+        }
+        0
+    })
+}
+
+/// Drops trailing commas (`,}` / `,]`) — huJSON syntax that strict JSON rejects.
+fn strip_trailing_commas(input: &str) -> String {
+    outside_strings(input, |bytes, i, _out| {
+        if bytes[i] != b',' {
+            return 0;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+            j += 1;
+        }
+        let closes = matches!(bytes.get(j), Some(b'}') | Some(b']'));
+        u8::from(closes) as usize // the comma is dropped when a bracket closes the value
+    })
 }
 
 /// Normalises huJSON into strict JSON: strips comments **first**, then trailing

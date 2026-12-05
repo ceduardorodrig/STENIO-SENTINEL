@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{FrappeConfig, SteniocheckConfig};
+use crate::config::FrappeConfig;
 use crate::frappe;
 use crate::i18n;
 use crate::rule::{Severity, TOKEN_SHAPES};
@@ -60,6 +60,15 @@ struct PreArgs {
         help = "steniocheck.toml with the [frappe] table (default <repo>/steniocheck.toml)"
     )]
     config: Option<PathBuf>,
+}
+
+impl crate::util::ReleaseArgs for PreArgs {
+    fn repo(&self) -> &Path {
+        &self.repo
+    }
+    fn config_file(&self) -> Option<&Path> {
+        self.config.as_deref()
+    }
 }
 
 pub struct Opts {
@@ -806,27 +815,11 @@ pub fn run_checks(o: &Opts) -> Vec<Check> {
 }
 
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match PreArgs::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => {
-            return crate::util::usage_exit(&e);
-        }
-    };
-    let cfg = a
-        .config
-        .clone()
-        .unwrap_or_else(|| a.repo.join("steniocheck.toml"));
-    let loaded = match &a.config {
-        Some(_) => SteniocheckConfig::load_from_file(&cfg),
-        None => SteniocheckConfig::load_from_dir(&a.repo),
-    };
-    let fc = match loaded {
-        Ok(cfg) => cfg.frappe.unwrap_or_default(),
-        Err(e) => {
-            eprintln!("stenio: {e}");
-            return 2;
-        }
-    };
+    crate::util::with_release_args::<PreArgs, _>(argv, run_with)
+}
+
+/// The run itself, once the arguments and the configuration are known.
+fn run_with(a: PreArgs, fc: FrappeConfig) -> i32 {
     let o = Opts {
         fc,
         repo: a.repo,
@@ -889,23 +882,7 @@ enum Variant {
 }
 
 fn sh(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "tag.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    crate::util::git_fixture(dir, &["-c", "tag.gpgsign=false"], args).unwrap_or(false)
 }
 
 fn build_repo(v: Variant) -> Option<(PathBuf, PathBuf)> {
