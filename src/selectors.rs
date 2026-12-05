@@ -73,6 +73,7 @@ const ELSEWHERE: &[(&str, &str)] = &[
     ("PURPOSE-", "stenio --reconcile"),
     ("POLICY-", "stenio --reconcile"),
     ("ARCH-DRY-", "stenio --dry"),
+    ("MIRACENA-CABAL-", "stenio frappe-cabal"),
 ];
 
 fn near<'a>(wanted: &str, known: impl Iterator<Item = &'a str>) -> String {
