@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use colored::Colorize;
+use sha2::{Digest, Sha256};
 
 use crate::rule::Severity;
 
@@ -44,4 +45,56 @@ pub fn lower_ext(path: &Path) -> String {
 /// Splits a CSV line into trimmed fields.
 pub fn csv_fields(line: &str) -> Vec<&str> {
     line.split(',').map(|s| s.trim()).collect()
+}
+
+/// Runs `git` in `dir` as a fixture repository: an explicit identity so no user config is needed,
+/// signing off, and the extra `-c key=value` pairs in `extra`. `None` when git did not run.
+pub fn git_fixture(dir: &Path, extra: &[&str], args: &[&str]) -> Option<bool> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args([
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
+    ]);
+    cmd.args(extra).args(args);
+    cmd.output().ok().map(|o| o.status.success())
+}
+
+/// The lowercase hex SHA-256 of the bytes of `path`, or `None` when it cannot be read.
+pub fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// The arguments of a release subcommand: the repository it runs on and the config file it names.
+pub trait ReleaseArgs: clap::Parser {
+    fn repo(&self) -> &Path;
+    fn config_file(&self) -> Option<&Path>;
+}
+
+/// Parses a release subcommand and loads the Frappe half of its configuration, then hands both to
+/// `body`. A usage error, `--help`, and a configuration that does not parse all end here, with the
+/// exit code the run must return.
+pub fn with_release_args<T, F>(argv: &[String], body: F) -> i32
+where
+    T: ReleaseArgs,
+    F: FnOnce(T, crate::config::FrappeConfig) -> i32,
+{
+    let a = match T::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => return usage_exit(&e),
+    };
+    let fc = match crate::config::SteniocheckConfig::frappe_for_cli(a.repo(), a.config_file()) {
+        Ok(fc) => fc,
+        Err(code) => return code,
+    };
+    body(a, fc)
 }

@@ -859,14 +859,7 @@ mod tests {
 
     #[test]
     fn max_scope_dmem_low_walks_nested_uwsm_scopes() {
-        let base = std::env::temp_dir().join(format!(
-            "stenio_gaming_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let base = temp_base("test");
         let nested_hypr = base.join("app-graphical.slice/app-Hyprland-steam-1234.scope");
         let nested_run = base.join("run-999.scope");
         std::fs::create_dir_all(&nested_hypr).expect("create nested hypr scope");
@@ -892,14 +885,7 @@ mod tests {
         // `systemd-run --user` without `--scope` materialises app-<name>@<id>.service
         // directly under app.slice; those units carry the same per-app dmem.low as a
         // scope, so ignoring them reported INACTIVE while an app was boosted.
-        let base = std::env::temp_dir().join(format!(
-            "stenio_gaming_service_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let base = temp_base("service_test");
         let kitty = base.join("app-kitty@cbe5e1b16cf3492e9794dd284c3f576f.service");
         let stremio = base.join("app-com.stremio.Stremio@5c5f3a67873f4b29acde8f4dc23acfee.service");
         let booster = base.join("dmemcg-booster-user.service");
@@ -950,5 +936,16 @@ mod tests {
         );
 
         assert_eq!(classify_focused_booster_journal("INFO steady\n"), None);
+    }
+    /// A throwaway directory name no other run of this test can take.
+    fn temp_base(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "stenio_gaming_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
     }
 }

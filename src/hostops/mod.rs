@@ -169,6 +169,44 @@ fn violation(
     }
 }
 
+/// Runs `judge` over every call of every `.lua` source and collects the ERRORs it returns as
+/// `(message, suggestion)`. The two Lua rules differ only in the predicate, never in the scan.
+fn lua_lint(
+    rule_id: &str,
+    files: &[SourceFile],
+    mut judge: impl FnMut(&lua_load_api::LuaCall) -> Option<(String, &'static str)>,
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for f in files.iter().filter(|f| f.path.ends_with(".lua")) {
+        for call in lua_load_api::lua_calls(&f.content) {
+            if let Some((message, suggestion)) = judge(&call) {
+                lua_finding(&mut out, rule_id, f, &call, message, suggestion);
+            }
+        }
+    }
+    out
+}
+
+/// One ERROR of a Lua lint, anchored at the call: the rule, the file, the line and the snippet.
+fn lua_finding(
+    out: &mut Vec<Violation>,
+    rule_id: &str,
+    file: &SourceFile,
+    call: &lua_load_api::LuaCall,
+    message: String,
+    suggestion: &str,
+) {
+    out.push(violation(
+        rule_id,
+        Severity::Error,
+        &file.path,
+        call.line,
+        &call.text,
+        message,
+        suggestion,
+    ));
+}
+
 const SKIP_DIRS: &[&str] = &[
     ".git",
     ".stversions",

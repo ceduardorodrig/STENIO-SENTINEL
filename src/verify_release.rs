@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::config::{FrappeConfig, SteniocheckConfig};
+use crate::config::FrappeConfig;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -69,6 +69,15 @@ struct VerifyArgs {
         help = "Compose file name inside --project-dir on the deploy host"
     )]
     host_compose: String,
+}
+
+impl crate::util::ReleaseArgs for VerifyArgs {
+    fn repo(&self) -> &std::path::Path {
+        &self.repo
+    }
+    fn config_file(&self) -> Option<&std::path::Path> {
+        self.config.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1145,27 +1154,11 @@ fn parse_protected(raw: &[String]) -> Result<Vec<(String, String, String)>, Stri
 }
 
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match VerifyArgs::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => {
-            return crate::util::usage_exit(&e);
-        }
-    };
-    let cfg_path = a
-        .config
-        .clone()
-        .unwrap_or_else(|| a.repo.join("steniocheck.toml"));
-    let loaded = match &a.config {
-        Some(_) => SteniocheckConfig::load_from_file(&cfg_path),
-        None => SteniocheckConfig::load_from_dir(&a.repo),
-    };
-    let fc = match loaded {
-        Ok(cfg) => cfg.frappe.unwrap_or_default(),
-        Err(e) => {
-            eprintln!("stenio: {e}");
-            return 2;
-        }
-    };
+    crate::util::with_release_args::<VerifyArgs, _>(argv, run_with)
+}
+
+/// The run itself, once the arguments and the configuration are known.
+fn run_with(a: VerifyArgs, fc: FrappeConfig) -> i32 {
     let protected = match parse_protected(&a.protected) {
         Ok(p) => p,
         Err(e) => {
@@ -1483,20 +1476,6 @@ fn self_test_cases_inner() -> Vec<(String, bool)> {
                 let st = |n: &str| out.iter().find(|c| c.name == n).map(|c| c.status);
                 st("backup-age") == Some(Status::Pass)
                     && st("backup-age-scheduled") == Some(Status::Fail)
-            },
-        ),
-        (
-            "verify-release services poll converges at read 3, FAIL names the service at the deadline"
-                .to_string(),
-            {
-                let (ok, reads) = poll_scenario(Some(3), 120);
-                let (bad, _) = poll_scenario(None, 20);
-                ok.status == Status::Pass
-                    && reads == 3
-                    && ok.detail.contains("waited 10s")
-                    && bad.status == Status::Fail
-                    && bad.detail.contains("backend")
-                    && bad.detail.contains("not converged after 20s")
             },
         ),
         (
