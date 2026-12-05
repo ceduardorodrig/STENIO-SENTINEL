@@ -3,6 +3,7 @@
 
 /// Subcommands dispatched in `main` (the secret gates declare theirs in `secrets_suite`).
 pub const SUBCOMMANDS: &[&str] = &[
+    "acl",
     "backlog",
     "binary-parity",
     "compare-engines",
