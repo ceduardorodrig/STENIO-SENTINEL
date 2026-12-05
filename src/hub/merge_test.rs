@@ -875,6 +875,76 @@ pub fn cases() -> Vec<(String, bool)> {
             false
         }),
     ));
+    // The other side of the same path: no signer is enrolled. The case pins an empty trust root
+    // explicitly, so neither the host's `/etc/stenio/owner-signers.toml` nor the release
+    // `--self-test` build can decide it.
+    let no_signer = || -> Result<bool, Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("stenio-merge-nosigner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let run = || -> Result<bool, HubError> {
+            let mut cfg = Config::embedded()?;
+            cfg.quota.source.clear();
+            let mut store = Store::open(&dir.join("hub.db"))?;
+            store.trust = crate::hub::signers::Trust::default();
+            let join = Join {
+                harness: "test".to_string(),
+                ..Join::default()
+            };
+            let worker = ledger::join(&mut store, &cfg, &join)?["worker"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            ledger::claim(
+                &mut store,
+                &cfg,
+                &ClaimRequest {
+                    worker: worker.clone(),
+                    resources: vec!["repo:o/r".to_string()],
+                    ..ClaimRequest::default()
+                },
+            )?;
+            let mut forge = good();
+            file(&mut forge, "src/gate/policy.toml");
+            let options = super::Options {
+                request_grant: true,
+                grant_for_secs: Some(86_400),
+                grant_for: Some("24h".to_string()),
+                ..super::Options::default()
+            };
+            let mut ledger = Ledger::Local(Box::new(store));
+            let expected = format!(
+                "stenio hub grant request --worker {worker} --act merge.approve \
+                 --pr o/r#7@{HEAD} --for 24h"
+            );
+            match super::run(&mut ledger, &forge, &worker, "o/r", 7, None, &options) {
+                Err(HubError::Refused(refusal)) => {
+                    let code = refusal.extra["grant_error"]["code"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let command = refusal.extra["grant_request"]["command"]
+                        .as_str()
+                        .unwrap_or_default();
+                    Ok(code == "grants_off" && command.contains(&expected))
+                }
+                _ => Ok(false),
+            }
+        };
+        let judged = run().unwrap_or_else(|e| {
+            eprintln!("hub merge no-signer run: {e}");
+            false
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(judged)
+    };
+    out.push((
+        "hub merge: without an enrolled signer the request is refused with grants_off".to_string(),
+        no_signer().unwrap_or_else(|e| {
+            eprintln!("hub merge no-signer case: {e}");
+            false
+        }),
+    ));
     let tags = "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: publish\n";
     let waiting = good();
     out.push((
