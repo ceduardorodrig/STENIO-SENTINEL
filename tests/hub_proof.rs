@@ -301,6 +301,59 @@ fn a_content_receipt_of_a_vault_goes_stale_when_a_note_changes() -> Fallible {
 }
 
 #[test]
+fn a_done_row_without_a_receipt_is_claimed_again_for_it_and_closes() -> Fallible {
+    let f = Fixture::new("done-receipt")?;
+    let (w, other) = (f.join("claude")?, f.join("hermes")?);
+    let fence = f.claim(&w, "row:GB-001")?.to_string();
+    f.ok(&[
+        "handback",
+        "--lesson",
+        "none",
+        "--worker",
+        &w,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence,
+        "--verdict",
+        "done",
+        "--proof",
+        "cargo test: ok",
+    ])?;
+
+    // The row is final for another worker; what is missing is the receipt, not the result.
+    f.refused(&["claim", "--worker", &other, "row:GB-001"], "row_final")?;
+    f.refused(&["closable", "--row", "GB-001"], "no_receipt")?;
+    let (closed, why) = close(&f)?;
+    assert!(!closed && why.contains("no_receipt"), "{why}");
+
+    // Its own worker takes it once more, with no new run, and records the receipt it lacked.
+    let again = f.claim(&w, "row:GB-001")?;
+    assert!(again > fence.parse::<i64>()?, "{again}");
+    let out = f
+        .command()
+        .arg("hub")
+        .args(["receipt", "--worker", &w, "--row", "GB-001", "--tree"])
+        .arg(f.vault())
+        .args(["--json", "--", "true"])
+        .output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let receipt: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(receipt["vcs"], json!("content"), "{receipt}");
+
+    // With the receipt the row closes, and it is final again: a new attempt needs a new run.
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+    f.refused(&["claim", "--worker", &w, "row:GB-001"], "row_final")?;
+    Ok(())
+}
+
+#[test]
 fn a_planted_token_and_a_hidden_character_are_refused_and_nothing_is_stored() -> Fallible {
     let f = Fixture::new("hygiene")?;
     let w = f.join("claude")?;

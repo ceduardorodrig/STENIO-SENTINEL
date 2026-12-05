@@ -459,8 +459,9 @@ fn a_late_hand_back_is_accepted_only_when_nobody_took_the_row() -> Fallible {
         "test output",
     ])?;
     assert_eq!(back["late"], true, "{back}");
-    // A done row is final: it cannot be claimed or handed back again.
-    f.refused(&["claim", "--worker", &w1, "row:GB-001"], "row_final")?;
+    // A done row is final for every other worker, and for its own once a receipt exists.
+    let w2 = f.join("hermes")?;
+    f.refused(&["claim", "--worker", &w2, "row:GB-001"], "row_final")?;
     f.refused(
         &[
             "handback",

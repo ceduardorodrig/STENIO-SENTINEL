@@ -847,7 +847,7 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                 // GB-513: only a row that explicitly opted in has a spec to approve. Routine
                 // rows reach the same code and are returned untouched by `spec::enforce`.
                 super::spec::enforce_at(tx, wanted.value(), spec_root.as_deref())?;
-                refuse_final_row(tx, wanted.value(), run.as_deref())?;
+                refuse_final_row_for_claim(tx, wanted.value(), run.as_deref(), &who.id)?;
                 if !skip_budget {
                     refuse_spent_row(tx, wanted.value(), &cfg.attempts)?;
                 }
@@ -1065,25 +1065,51 @@ pub fn auto_checkpoint(store: &mut Store, worker_id: &str, seen: &Value) -> HubR
 }
 
 fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<()> {
-    // Only a run that lists the row again opens a new attempt: outside every run any current
-    // `done` stands.
-    let done: Option<String> = conn
+    match final_done_by(conn, row, run)? {
+        Some(by) => Err(row_final(row, &by)),
+        None => Ok(()),
+    }
+}
+
+/// Closure stays reachable: the worker that handed a row back as `done` without a receipt may
+/// claim it once more to record the receipt it lacked. Once the receipt exists the row is final
+/// again, and for every other worker it is final at once.
+fn refuse_final_row_for_claim(
+    conn: &Connection,
+    row: &str,
+    run: Option<&str>,
+    worker: &str,
+) -> HubResult<()> {
+    match final_done_by(conn, row, run)? {
+        None => Ok(()),
+        Some(by) if by == worker && !super::receipt::recorded(conn, &format!("row:{row}"))? => {
+            Ok(())
+        }
+        Some(by) => Err(row_final(row, &by)),
+    }
+}
+
+/// Who handed `row` back as `done`. Only a run that lists the row again opens a new attempt:
+/// outside every run any current `done` stands.
+fn final_done_by(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<Option<String>> {
+    Ok(conn
         .query_row(
             "SELECT worker FROM results WHERE row = ?1 AND (?2 = '' OR IFNULL(run, '') = ?2) \
              AND current = 1 AND verdict = 'done'",
             params![row, run.unwrap_or_default()],
             |r| r.get(0),
         )
-        .optional()?;
-    match done {
-        Some(by) => Err(HubError::refused(
-            "row_final",
-            format!("{row} was already handed back as done by {by}"),
-            "review that result (stenio hub audit); a new attempt needs a new run",
-        )
-        .with("resource", format!("row:{row}"))),
-        None => Ok(()),
-    }
+        .optional()?)
+}
+
+fn row_final(row: &str, by: &str) -> HubError {
+    HubError::refused(
+        "row_final",
+        format!("{row} was already handed back as done by {by}"),
+        "review that result (stenio hub audit); its own worker may claim it to record a missing \
+         receipt, and a new attempt needs a new run",
+    )
+    .with("resource", format!("row:{row}"))
 }
 
 /// Attempts of a row since the owner last reset it: distinct fences whose lease expired or that
