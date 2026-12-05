@@ -578,6 +578,165 @@ pub fn cases() -> Vec<(String, bool)> {
             (format!("hub merge: {label} -> {want}"), ok)
         })
         .collect();
+    // A check re-run after a red result: only the newest completed run of a name speaks. An older
+    // failure that a later success replaced is recorded, never a reason to block; a newer failure,
+    // a run still going, or a second name that broke still refuses.
+    const CHECKS: &str = "repos/o/r/commits/aaaabbbbccccddddeeeeffff0000111122223333/check-runs";
+    let rerun = |f: &mut Fake, runs: Value| set(f, CHECKS, runs);
+    let audit = |status: &'static str, conclusion: &'static str, done: Option<&'static str>| {
+        super::Attempt {
+            name: "audit",
+            scope: None,
+            status,
+            conclusion,
+            finished: done,
+        }
+    };
+    let refusal = |runs: &[super::Attempt<'static>]| match super::judge(runs, "check", HEAD) {
+        Err(HubError::Refused(r)) => format!("{}: {}", r.code, r.message),
+        Ok((passed, notes)) => format!("ok {passed:?} {notes:?}"),
+        Err(e) => e.to_string(),
+    };
+    let mut superseded = good();
+    rerun(
+        &mut superseded,
+        json!({"total_count": 2, "check_runs": [
+            {"name": "Governance Audit (Rust Native)", "status": "completed",
+             "conclusion": "failure", "completed_at": "2026-12-04T23:46:26Z", "head_sha": HEAD},
+            {"name": "Governance Audit (Rust Native)", "status": "completed",
+             "conclusion": "success", "completed_at": "2026-12-04T23:48:14Z", "head_sha": HEAD}]}),
+    );
+    out.push((
+        "hub merge: a check re-run after a failure merges on its newest run and records it"
+            .to_string(),
+        outcome(
+            "rerun-passed",
+            REPO,
+            &superseded,
+            &["superseded: Governance Audit (Rust Native) failed at 23:46, passed at 23:48"],
+        )
+        .as_deref()
+            == Ok("merged")
+            && superseded.merged.get(),
+    ));
+    let mut regressed = good();
+    rerun(
+        &mut regressed,
+        json!({"total_count": 2, "check_runs": [
+            {"name": "Governance Audit (Rust Native)", "status": "completed",
+             "conclusion": "success", "completed_at": "2026-12-04T23:46:26Z", "head_sha": HEAD},
+            {"name": "Governance Audit (Rust Native)", "status": "completed",
+             "conclusion": "failure", "completed_at": "2026-12-04T23:48:14Z", "head_sha": HEAD}]}),
+    );
+    out.push((
+        "hub merge: a newer failing run refuses instead of trusting the older success".to_string(),
+        outcome("rerun-failed", REPO, &regressed, &[]).as_deref() == Ok("check_failed")
+            && !regressed.merged.get(),
+    ));
+    let mut running = good();
+    rerun(
+        &mut running,
+        json!({"total_count": 2, "check_runs": [
+            {"name": "test", "status": "completed", "conclusion": "success",
+             "completed_at": "2026-12-04T23:46:26Z", "head_sha": HEAD},
+            {"name": "test", "status": "in_progress", "conclusion": null,
+             "completed_at": null, "head_sha": HEAD}]}),
+    );
+    out.push((
+        "hub merge: a run still going blocks even after a green run of the same name".to_string(),
+        outcome("rerun-running", REPO, &running, &[]).as_deref() == Ok("check_failed")
+            && !running.merged.get(),
+    ));
+    let mut split = good();
+    rerun(
+        &mut split,
+        json!({"total_count": 2, "check_runs": [
+            {"name": "audit", "status": "completed", "conclusion": "success",
+             "completed_at": "2026-12-04T23:46:26Z", "head_sha": HEAD},
+            {"name": "lint", "status": "completed", "conclusion": "failure",
+             "completed_at": "2026-12-04T23:47:00Z", "head_sha": HEAD}]}),
+    );
+    out.push((
+        "hub merge: each check name is judged alone, so one broken name still refuses".to_string(),
+        outcome("two-names", REPO, &split, &[]).as_deref() == Ok("check_failed")
+            && !split.merged.get(),
+    ));
+    let mut workflows = good();
+    set(
+        &mut workflows,
+        "repos/o/r/actions/runs",
+        json!({"total_count": 2, "workflow_runs": [
+            {"name": "ci", "status": "completed", "conclusion": "failure",
+             "updated_at": "2026-12-04T23:46:26Z", "path": ".github/workflows/ci.yml"},
+            {"name": "ci", "status": "completed", "conclusion": "success",
+             "updated_at": "2026-12-04T23:48:14Z", "path": ".github/workflows/ci.yml"}]}),
+    );
+    out.push((
+        "hub merge: a workflow re-run after a failure is judged by its newest run".to_string(),
+        outcome("workflow-rerun", REPO, &workflows, &[]).as_deref() == Ok("merged")
+            && workflows.merged.get(),
+    ));
+    // Two files may declare a workflow of the same name; they are different checks, so a green
+    // `ci.yml` never covers a red `deploy.yml`.
+    let mut namesakes = good();
+    set(
+        &mut namesakes,
+        "repos/o/r/actions/runs",
+        json!({"total_count": 2, "workflow_runs": [
+            {"name": "ci", "status": "completed", "conclusion": "success",
+             "updated_at": "2026-12-04T23:48:14Z", "path": ".github/workflows/ci.yml"},
+            {"name": "ci", "status": "completed", "conclusion": "failure",
+             "updated_at": "2026-12-04T23:46:26Z", "path": ".github/workflows/deploy.yml"}]}),
+    );
+    out.push((
+        "hub merge: workflows that share a name but not a path are judged apart".to_string(),
+        outcome("workflow-namesake", REPO, &namesakes, &[]).as_deref() == Ok("check_failed")
+            && !namesakes.merged.get(),
+    ));
+    out.push((
+        "hub merge judge: the newest completed run speaks and the one it replaced is recorded"
+            .to_string(),
+        refusal(&[
+            audit("completed", "failure", Some("2026-12-04T23:46:26Z")),
+            audit("completed", "success", Some("2026-12-04T23:48:14Z")),
+        ])
+        .contains("superseded: audit failed at 23:46, passed at 23:48"),
+    ));
+    out.push((
+        "hub merge judge: a newer failure is named with its time and blocks".to_string(),
+        {
+            let said = refusal(&[
+                audit("completed", "success", Some("2026-12-04T23:46:26Z")),
+                audit("completed", "failure", Some("2026-12-04T23:48:14Z")),
+            ]);
+            said.contains("check_failed")
+                && said.contains("audit")
+                && said.contains("failure")
+                && said.contains("23:48")
+        },
+    ));
+    out.push((
+        "hub merge judge: a run still going is never superseded".to_string(),
+        refusal(&[
+            audit("completed", "success", Some("2026-12-04T23:46:26Z")),
+            audit("in_progress", "none", None),
+        ])
+        .contains("in_progress"),
+    ));
+    out.push((
+        "hub merge judge: a null finish time never outranks a completed run".to_string(),
+        {
+            let old = refusal(&[
+                audit("completed", "failure", None),
+                audit("completed", "success", Some("2026-12-04T23:48:14Z")),
+            ]);
+            let new = refusal(&[
+                audit("completed", "success", None),
+                audit("completed", "failure", Some("2026-12-04T23:48:14Z")),
+            ]);
+            old.contains("superseded") && new.contains("failure")
+        },
+    ));
     // GB-522: a blind diff review (Goldfish) of the exact head is judged when present and is the
     // required gate when the caller or `[merge] require_diff_review` asks for it.
     let review = |verdict: &str, head: &str| {

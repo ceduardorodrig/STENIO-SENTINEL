@@ -28,8 +28,49 @@ pub const PR_DIFF: &str = "pr-diff";
 pub const VCS_GIT: &str = "git";
 /// A plain directory: the content hash of its delivered files.
 pub const VCS_CONTENT: &str = "content";
-/// Files above this total are not hashed: the receipt is refused instead.
+/// Files above this total are not hashed: the receipt is refused instead. Build output and VCS
+/// state never count: they are left out of the fingerprint and reported.
 const UNTRACKED_LIMIT: u64 = 64 * 1024 * 1024;
+/// Directories whose content is produced, not delivered: a build tree, a dependency cache or
+/// VCS state is not the work the receipt proves. They are skipped at any depth and the volume
+/// left out is reported with the receipt, so a vault with a 32 GiB `target/` still closes.
+const ARTIFACT_DIRS: [&str; 7] = [
+    "target",
+    "node_modules",
+    ".git",
+    "dist",
+    ".venv",
+    ".cache",
+    "__pycache__",
+];
+
+/// What a fingerprint left out, so the reader sees the tree it did not prove.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Excluded {
+    /// The artifact directory names that were skipped, sorted and deduplicated.
+    pub dirs: Vec<String>,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+impl Excluded {
+    fn record(&mut self, name: &'static str, files: u64, bytes: u64) {
+        if !self.dirs.iter().any(|known| known == name) {
+            self.dirs.push(name.to_string());
+            self.dirs.sort();
+        }
+        self.files += files;
+        self.bytes += bytes;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files == 0 && self.bytes == 0
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"dirs": self.dirs, "files": self.files, "bytes": self.bytes})
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -37,6 +78,26 @@ pub struct Snapshot {
     pub vcs: String,
     pub commit: String,
     pub tree: String,
+    /// Build output and VCS state the fingerprint did not read.
+    pub excluded: Excluded,
+}
+
+/// The name of an artifact directory, in a file path or a single directory name.
+fn artifact(name: &[u8]) -> Option<&'static str> {
+    name.split(|b| *b == b'/').find_map(|part| {
+        ARTIFACT_DIRS
+            .iter()
+            .copied()
+            .find(|known| known.as_bytes() == part)
+    })
+}
+
+/// The pathspecs that keep `git status` and `git diff` away from artifact directories.
+fn exclusion_pathspecs() -> Vec<String> {
+    ARTIFACT_DIRS
+        .iter()
+        .map(|name| format!(":(top,exclude,glob)**/{name}/**"))
+        .collect()
 }
 
 fn git(dir: &Path, args: &[&str]) -> HubResult<Vec<u8>> {
@@ -77,17 +138,34 @@ fn is_git_tree(dir: &Path) -> HubResult<bool> {
 }
 
 /// HEAD plus a hash of every difference from it: status, staged and unstaged changes and the
-/// content of untracked files. Ignored files (build output) are left out.
+/// content of untracked files. Ignored files (build output) are left out, and so is any file
+/// inside an artifact directory: it is counted in `excluded`, never hashed.
 fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
     refuse_hidden(dir)?;
     let commit = String::from_utf8_lossy(&git(dir, &["rev-parse", "HEAD"])?)
         .trim()
         .to_string();
+    let specs = exclusion_pathspecs();
+    let excludes: Vec<&str> = specs.iter().map(String::as_str).collect();
+    let mut status = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--",
+    ];
+    status.extend(&excludes);
+    let mut diff = vec![
+        "diff",
+        "HEAD",
+        "--binary",
+        "--no-ext-diff",
+        "--no-color",
+        "--",
+    ];
+    diff.extend(&excludes);
     let mut hash = Sha256::new();
-    for args in [
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"][..],
-        &["diff", "HEAD", "--binary", "--no-ext-diff", "--no-color"][..],
-    ] {
+    for args in [status.as_slice(), diff.as_slice()] {
         let part = git(dir, args)?;
         hash.update(part.len().to_le_bytes());
         hash.update(part);
@@ -98,11 +176,16 @@ fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
     let top = Path::new(&top);
     let listed = git(top, &["ls-files", "-o", "--exclude-standard", "-z"])?;
     let mut total = 0u64;
+    let mut excluded = Excluded::default();
     for name in listed.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let path = top.join(String::from_utf8_lossy(name).as_ref());
         let meta = std::fs::symlink_metadata(&path)
             .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
         if !meta.is_file() {
+            continue;
+        }
+        if let Some(known) = artifact(name) {
+            excluded.record(known, 1, meta.len());
             continue;
         }
         total += meta.len();
@@ -111,7 +194,8 @@ fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
                 "tree_too_large",
                 "untracked files exceed 64 MiB, so the tree cannot be fingerprinted",
                 "commit them or add them to .gitignore",
-            ));
+            )
+            .with("excluded", excluded.to_json()));
         }
         let body = std::fs::read(&path)
             .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
@@ -122,6 +206,7 @@ fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
         vcs: VCS_GIT.to_string(),
         commit,
         tree: hex(&hash.finalize()),
+        excluded,
     })
 }
 
@@ -135,9 +220,10 @@ fn content_snapshot(dir: &Path) -> HubResult<Snapshot> {
 /// The same fingerprint, refusing a tree above `limit` bytes of delivered files. The tree is
 /// measured before a byte is read, so a refusal names the limit, the volume seen and the three
 /// largest files: the reader learns what to leave out instead of guessing. The bound is a
-/// parameter so a test proves the refusal without writing 64 MiB.
+/// parameter so a test proves the refusal without writing 64 MiB. Artifact directories are not
+/// delivered files: they are left out of both the measurement and the hash, and reported.
 fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
-    let mut files = collect_files(dir)?;
+    let (mut files, excluded) = collect_files(dir)?;
     files.sort();
     let mut sizes: Vec<(u64, &Path)> = Vec::new();
     let mut total = 0u64;
@@ -162,11 +248,20 @@ fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
             .map(|(size, path)| format!("{} ({})", relative(dir, path), size_label(*size)))
             .collect::<Vec<_>>()
             .join(", ");
+        let after = if excluded.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (build output was already left out: {} files, {})",
+                excluded.files,
+                size_label(excluded.bytes)
+            )
+        };
         return Err(HubError::refused(
             "tree_too_large",
             format!(
                 "the delivered files total {} over {} files, above the {} limit, so the tree \
-                 cannot be fingerprinted; largest: {named}",
+                 cannot be fingerprinted{after}; largest: {named}",
                 size_label(total),
                 sizes.len(),
                 size_label(limit)
@@ -176,7 +271,8 @@ fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
         )
         .with("limit_bytes", json!(limit))
         .with("total_bytes", json!(total))
-        .with("largest", json!(largest)));
+        .with("largest", json!(largest))
+        .with("excluded", excluded.to_json()));
     }
     let mut hash = Sha256::new();
     for path in files {
@@ -210,6 +306,7 @@ fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
         vcs: VCS_CONTENT.to_string(),
         commit: String::new(),
         tree: hex(&hash.finalize()),
+        excluded,
     })
 }
 
@@ -235,8 +332,11 @@ fn size_label(bytes: u64) -> String {
 }
 
 /// Every regular file and symlink below `dir`, in a tree without hidden (editor or VCS) state.
-fn collect_files(dir: &Path) -> HubResult<Vec<PathBuf>> {
+/// Artifact directories are skipped whole and their volume returned: a 32 GiB `target/` is not
+/// delivered work and must not spend the receipt's budget.
+fn collect_files(dir: &Path) -> HubResult<(Vec<PathBuf>, Excluded)> {
     let mut files = Vec::new();
+    let mut excluded = Excluded::default();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(current) = pending.pop() {
         let entries = std::fs::read_dir(&current)
@@ -244,21 +344,54 @@ fn collect_files(dir: &Path) -> HubResult<Vec<PathBuf>> {
         for entry in entries {
             let entry = entry
                 .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", current.display())))?;
-            if entry.file_name().as_encoded_bytes().starts_with(b".") {
-                continue;
+            let name = entry.file_name();
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+            if kind.is_dir() {
+                if let Some(known) = artifact(name.as_encoded_bytes()) {
+                    let (files, bytes) = skipped_size(&path)?;
+                    excluded.record(known, files, bytes);
+                    continue;
+                }
+                if name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                pending.push(path);
+            } else if !name.as_encoded_bytes().starts_with(b".") {
+                files.push(path);
             }
+        }
+    }
+    Ok((files, excluded))
+}
+
+/// Regular files and their bytes below a directory the fingerprint leaves out.
+fn skipped_size(dir: &Path) -> HubResult<(u64, u64)> {
+    let (mut files, mut bytes) = (0u64, 0u64);
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let entries = std::fs::read_dir(&current)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", current.display())))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", current.display())))?;
             let path = entry.path();
             let kind = entry
                 .file_type()
                 .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
             if kind.is_dir() {
                 pending.push(path);
-            } else {
-                files.push(path);
+                continue;
             }
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+            files += 1;
+            bytes += meta.len();
         }
     }
-    Ok(files)
+    Ok((files, bytes))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -733,11 +866,15 @@ pub fn measure(dir: &Path, command: &[String]) -> HubResult<Value> {
     output.update(&out.stdout);
     output.update(&out.stderr);
     let exit = out.status.code().unwrap_or(-1);
-    let authoritative = before == after;
+    // Only the fingerprint decides: a command may fill or clean a build directory, and the
+    // exclusion report moves with it, but the delivered tree it proved is unchanged.
+    let authoritative =
+        before.vcs == after.vcs && before.commit == after.commit && before.tree == after.tree;
     Ok(json!({
         "clone": dir.display().to_string(), "vcs": after.vcs, "commit": after.commit,
         "tree_hash": after.tree, "hash_before": before.tree, "command": command, "exit": exit,
         "output_sha256": hex(&output.finalize()), "authoritative": authoritative,
+        "excluded": after.excluded.to_json(),
     }))
 }
 
@@ -753,6 +890,17 @@ fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
     found
         .map(|p| serde_json::from_str(&p).map_err(|e| HubError::Store(e.to_string())))
         .transpose()
+}
+
+/// Whether a receipt of `name` was ever recorded, valid or not. A row handed back as `done`
+/// without one can be claimed once more to record it; once it exists the row is final again.
+pub(super) fn recorded(conn: &Connection, name: &str) -> HubResult<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE type = ?1 AND resource = ?2",
+        [KIND, name],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 /// The fields a receipt needs and does not carry, by their JSON names. An empty list means the
@@ -1165,6 +1313,64 @@ mod tests {
         // The same tree under a limit it fits still gets its fingerprint.
         let fitted = content_snapshot_limited(&dir, 64 * 1024);
         assert!(fitted.is_ok(), "a tree below the limit was refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sparse file: the size is real to the walk, and no page is written for it.
+    fn sparse(path: &Path, bytes: u64) {
+        std::fs::File::create(path)
+            .and_then(|file| file.set_len(bytes))
+            .expect("sparse file");
+    }
+
+    #[test]
+    fn build_output_is_left_out_of_the_fingerprint_and_reported() {
+        let dir = scratch("artifact");
+        std::fs::create_dir_all(dir.join("notes")).expect("notes");
+        std::fs::create_dir_all(dir.join("target/debug")).expect("target");
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).expect("node_modules");
+        std::fs::write(dir.join("notes/note.md"), "one\n").expect("note");
+        sparse(&dir.join("target/debug/blob"), 100 * 1024 * 1024);
+        std::fs::write(dir.join("node_modules/pkg/index.js"), "x\n").expect("dependency");
+
+        // 100 MiB of build output no longer refuses the tree: it is reported, not hashed.
+        let first = snapshot(&dir).expect("a tree with a 100 MiB target still fingerprints");
+        assert_eq!(first.vcs, VCS_CONTENT);
+        assert_eq!(first.excluded.dirs, ["node_modules", "target"]);
+        assert_eq!(first.excluded.files, 2);
+        assert_eq!(first.excluded.bytes, 100 * 1024 * 1024 + 2);
+
+        // A build that rewrites its output does not move the fingerprint of the delivered tree.
+        std::fs::write(dir.join("target/debug/blob"), "small").expect("rebuild");
+        let rebuilt = snapshot(&dir).expect("after the build");
+        assert_eq!(rebuilt.tree, first.tree);
+        assert_eq!(rebuilt.excluded.bytes, 7);
+
+        // The command that filled the build output is still authoritative for the tree.
+        let command = [
+            "sh".to_string(),
+            "-c".to_string(),
+            "mkdir -p target/release && echo hi > target/release/out".to_string(),
+        ];
+        let measured = measure(&dir, &command).expect("measure");
+        assert_eq!(measured["authoritative"], json!(true), "{measured}");
+        assert_eq!(measured["excluded"]["files"], json!(3), "{measured}");
+
+        // A delivered note that changes still moves the fingerprint.
+        std::fs::write(dir.join("notes/note.md"), "two\n").expect("note");
+        assert_ne!(snapshot(&dir).expect("changed").tree, first.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delivered_file_above_the_limit_is_still_refused() {
+        let dir = scratch("delivered-large");
+        std::fs::write(dir.join("notes.md"), "one\n").expect("note");
+        sparse(&dir.join("media.bin"), 65 * 1024 * 1024);
+
+        // The bound did not move: only artifact directories are left out, not delivered files.
+        let refused = snapshot(&dir).err();
+        assert_eq!(refused.as_ref().map(HubError::code), Some("tree_too_large"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
