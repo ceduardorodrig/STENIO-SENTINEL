@@ -71,6 +71,7 @@ mod rule_fixtures;
 mod secrets_guard;
 mod secrets_suite;
 mod selectors;
+mod selftest_scratch;
 mod semantic;
 mod sentinel;
 mod shell;
@@ -169,6 +170,12 @@ struct Args {
 
     #[arg(long, help = "Run synthetic self-test suite of engine rules")]
     self_test: bool,
+
+    #[arg(
+        long,
+        help = "Print the private scratch directory the self-test uses (removed when it ends)"
+    )]
+    verbose: bool,
 
     #[arg(
         long,
@@ -2642,6 +2649,12 @@ fn main() -> Result<()> {
 
     // ── Self-Test Mode (--self-test) ──────────────────────────────────────
     if args.self_test {
+        // GB-303: every fixture writes under `std::env::temp_dir()`, so the run happens in a
+        // child whose TMPDIR is private to it. The parent removes the tree even when the child
+        // panics, aborts or is signalled.
+        if !selftest_scratch::in_child() {
+            std::process::exit(selftest_scratch::run_isolated(&argv, args.verbose));
+        }
         run_self_tests(&prepared.rules)?;
         return Ok(());
     }

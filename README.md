@@ -221,6 +221,15 @@ Subcommands: `opportunity add`, `hub`, `run`, `sentinel`, `sweep`, `compare-engi
 - `.steniocheck-whitelist-registry.json` keys are exact relative paths; an empty key or non-object exits `2`, and an entry naming no file is `SCAN-EXEMPTION-STALE`.
 - `--diff`, `--fast`, and `--history` exit `2` when Git fails or the tree is not a work tree. Staged content is audited from a private temporary checkout of the index when the working copy differs; `--fix` then exits `2`.
 
+### Self-Test Scratch
+
+`stenio --self-test` runs its fixtures in a child process whose `TMPDIR` is one directory created for that run, and the parent removes the whole tree when the child ends — including a child that panics (release builds use `panic = "abort"`), aborts or is signalled, which a destructor inside the child could not survive. Concurrent runs therefore cannot read or delete each other's files, and a `stenio-*` directory left by another agent no longer makes a clean run look dirty (GB-303). `--verbose` prints the path; `STENIO_SELF_TEST_DIR` pins it and accepts only an absent or empty directory. The proof scoped to one run:
+
+```bash
+SELF_TEST_DIR=$(mktemp -d)
+STENIO_SELF_TEST_DIR="$SELF_TEST_DIR" stenio --self-test >/dev/null && ! ls -d "$SELF_TEST_DIR"
+```
+
 ### Frappe Release Flow
 
 Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project name in the engine; `--config <file>` overrides).
