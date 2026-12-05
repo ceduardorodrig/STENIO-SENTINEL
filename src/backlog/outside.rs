@@ -259,7 +259,10 @@ pub fn run_cli(command: &str, argv: &[String]) -> i32 {
         Ok(args) => args,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let root = crate::opportunity::vault_root(args.path.as_deref());
+    let root = match crate::opportunity::vault_root_cli(args.path.as_deref()) {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
     let done = if command == "adopt" {
         adopt(&root, &args)
     } else {

@@ -125,8 +125,9 @@ struct Prepared {
     endpoints: Vec<SocketAddr>,
     /// The network profile of this run, from the queue of its row.
     network: crate::backlog::NetworkProfile,
-    /// The queue root the profile was checked against; the row is checked again after the claim.
-    queues: PathBuf,
+    /// The queue root the profile was checked against, when one was discovered; the row is
+    /// checked again after the claim.
+    queues: Option<PathBuf>,
     /// The internal endpoints the owner declared (reached only under the infrastructure profile).
     internal: Vec<net::Internal>,
     settings: Option<PathBuf>,
@@ -197,8 +198,14 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     // The queue of the row decides the network: code work keeps every internal destination
     // closed, infrastructure work reaches only what the owner declares for it. The infrastructure
     // profile is granted only for a real, open row; the live claim is checked after the claim.
-    let queues = crate::opportunity::vault_root(None);
-    let network = net::grant(args.ledger.row.as_deref(), args.ledger.no_ledger, &queues)?;
+    // GB-339: the root is discovered, never assumed. A code sandbox needs none; the
+    // infrastructure profile refuses on its own when no queue is found.
+    let queues = crate::opportunity::vault_root(None).ok();
+    let network = net::grant(
+        args.ledger.row.as_deref(),
+        args.ledger.no_ledger,
+        queues.as_deref(),
+    )?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is not set")?
@@ -756,7 +763,7 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
         net::grant(
             args.ledger.row.as_deref(),
             args.ledger.no_ledger,
-            &prepared.queues,
+            prepared.queues.as_deref(),
         )?;
     }
     let manifest = state.join("audit.jsonl");

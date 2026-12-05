@@ -230,7 +230,7 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
         worker: Some("w-1".to_string()),
         repo: Some("o/r".to_string()),
         work: PathBuf::from("/srv/task/work"),
-        queues: PathBuf::from("/srv/vault"),
+        queues: Some(PathBuf::from("/srv/vault")),
         state: PathBuf::from("/srv/state"),
         network: NetworkProfile::Code,
         receipts: None,
@@ -447,12 +447,13 @@ fn net_cases() -> Vec<(&'static str, bool)> {
             }
             std::fs::write(path, format!("{head}{rows}"))?;
         }
-        let kept = grant(Some("HB-001"), false, &root).is_ok()
-            && grant(Some("hb-1"), false, &root).is_ok()
-            && grant(Some("HB-001"), true, &root).is_err()
-            && grant(Some("HB-999999"), false, &root).is_err()
-            && grant(Some("HB-002"), false, &root).is_err()
-            && grant(Some("GB-001"), true, &root).is_ok();
+        let kept = grant(Some("HB-001"), false, Some(&root)).is_ok()
+            && grant(Some("hb-1"), false, Some(&root)).is_ok()
+            && grant(Some("HB-001"), true, Some(&root)).is_err()
+            && grant(Some("HB-999999"), false, Some(&root)).is_err()
+            && grant(Some("HB-002"), false, Some(&root)).is_err()
+            && grant(Some("GB-001"), true, Some(&root)).is_ok()
+            && grant(Some("HB-001"), false, None).is_err();
         let _ = std::fs::remove_dir_all(&root);
         Ok(kept)
     })()
@@ -693,7 +694,7 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
         worker: Some("w-1".to_string()),
         repo: None,
         work: root.clone(),
-        queues: root.clone(),
+        queues: Some(root.clone()),
         state: root.clone(),
         network: NetworkProfile::Code,
         receipts: None,

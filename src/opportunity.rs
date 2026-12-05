@@ -25,11 +25,9 @@ const FIELDS: [&str; 5] = [
     "Origin:",
     "Status:",
 ];
-/// Marks a vault root, and the queue written without `--queue`.
-const BACKLOG_REL: &str = "governance/backlog.md";
+/// The queue written without `--queue`, and the document a GB row links without `--ref`.
 const DEFAULT_QUEUE: &str = "GB";
 const DEFAULT_REF: &str = "governance/stenio-troubleshooting.md";
-const DEFAULT_VAULT: &str = "/mnt/NVME_PCI/agentic-ai";
 
 /// `STENIO-ITEM-FORMAT`: a row titled `Stenio: ...` must carry the five mandatory fields.
 pub fn check_format(display: &str, row: &str, id: &str, line: usize) -> Vec<Violation> {
@@ -97,7 +95,7 @@ struct AddArgs {
     json: bool,
     #[arg(
         long,
-        help = "Vault root (default: the vault found from the cwd, else the standard one)"
+        help = "Vault root (default: the queue root discovered from the cwd, the rule every other command uses)"
     )]
     path: Option<PathBuf>,
     #[arg(long)]
@@ -163,15 +161,37 @@ fn clean(s: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn vault_root(given: Option<&Path>) -> PathBuf {
-    if let Some(p) = given {
-        return p.to_path_buf();
-    }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    cwd.ancestors()
-        .find(|a| a.join(BACKLOG_REL).is_file())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_VAULT))
+/// The vault root: `--path` when given, else the queue root discovered from the cwd by the same
+/// [`discover_root`](crate::hub::config::discover_root) rule the shared ledger and `hub` use, so
+/// one rule finds the vault everywhere. Nothing found is a refusal naming `--path`: the engine
+/// never assumes a host path of its own (GB-339).
+pub(crate) fn vault_root(given: Option<&Path>) -> Result<PathBuf, HubError> {
+    crate::hub::config::discover_root(given).ok_or_else(|| {
+        let from = match given {
+            Some(p) => format!("under {}", p.display()),
+            None => format!(
+                "from {}",
+                std::env::current_dir().map_or_else(
+                    |_| "the current directory".to_string(),
+                    |d| d.display().to_string()
+                )
+            ),
+        };
+        HubError::refused(
+            "no_vault",
+            format!("no backlog queue found {from}"),
+            "pass --path <vault or repository root>",
+        )
+    })
+}
+
+/// [`vault_root`] for a command that reports and exits on its own: the refusal is printed and its
+/// exit code returned, so every backlog command asks for `--path` the same way.
+pub(crate) fn vault_root_cli(given: Option<&Path>) -> Result<PathBuf, i32> {
+    vault_root(given).map_err(|e| {
+        eprintln!("{}", crate::hub::guard::failure_text(&e));
+        e.exit_code()
+    })
 }
 
 /// The link from a queue directory (`queue` and `doc` are both relative to the root).
@@ -551,7 +571,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         let why = format!("--ref is required for the {queue} queue");
         return refuse(&HubError::Usage(why), a.json);
     };
-    let root = vault_root(a.path.as_deref());
+    let root = match vault_root(a.path.as_deref()) {
+        Ok(root) => root,
+        Err(e) => return refuse(&e, a.json),
+    };
     let req = a.request(queue.clone(), doc);
     let written = crate::hub::guard::guarded(
         &root,
@@ -964,5 +987,48 @@ mod tests {
             "{}",
             done.row
         );
+    }
+
+    /// GB-339: `--path` is the start of the same discovery walk the ledger uses, and a walk that
+    /// finds no queue is a refusal that asks for `--path` — never a path of the engine's own.
+    #[test]
+    fn vault_root_discovers_from_the_path_and_refuses_when_no_queue_is_found() {
+        let v = vault("resolve");
+        assert!(seed(&v, ""));
+        let notes = v.0.join("notes");
+        assert!(fs::create_dir_all(&notes).is_ok());
+        let found = vault_root(Some(&notes)).ok();
+        assert_eq!(
+            found.map(|r| r.canonicalize().unwrap_or(r)),
+            v.0.canonicalize().ok(),
+            "the walk from a plain directory must reach the vault root"
+        );
+        // A queue directory names itself (GB-520), so the same walk stops there.
+        assert_eq!(
+            vault_root(Some(&v.0.join("governance"))).ok(),
+            Some(v.0.join("governance")),
+            "a queue directory is its own root"
+        );
+        let empty =
+            std::env::temp_dir().join(format!("stenio-opportunity-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&empty);
+        assert!(fs::create_dir_all(&empty).is_ok());
+        let refused = vault_root(Some(&empty));
+        assert!(
+            refused.is_err(),
+            "no queue under {empty:?} must not resolve"
+        );
+        let text = refused
+            .map(|_| String::new())
+            .unwrap_or_else(|e| e.to_string());
+        assert!(
+            text.contains("--path"),
+            "the refusal must name --path: {text}"
+        );
+        assert!(
+            !text.contains("agentic-ai"),
+            "the engine must not name a host path: {text}"
+        );
+        let _ = fs::remove_dir_all(&empty);
     }
 }
