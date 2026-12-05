@@ -507,6 +507,36 @@ fn must_run(text: &str, base: &str) -> bool {
     })
 }
 
+/// A run path as GitHub reports it, comparable to the contents listing path.
+fn run_path(path: &str) -> &str {
+    path.trim_start_matches("./")
+}
+
+/// Whether a run reported for `path` is a run of the base-branch workflow file.
+fn same_workflow(reported: &str, expected: &str) -> bool {
+    let reported = run_path(reported);
+    reported == expected || reported == run_path(expected)
+}
+
+/// The runs of one base-branch workflow on the exact head, asked of that workflow itself.
+fn workflow_runs_at(
+    forge: &dyn Forge,
+    repo: &str,
+    path: &str,
+    head: &str,
+) -> HubResult<Vec<Value>> {
+    let file = path
+        .rsplit('/')
+        .next()
+        .filter(|name| plain(name))
+        .ok_or_else(|| refuse("unreadable", format!("workflow name {path}")))?;
+    counted(
+        forge,
+        &format!("repos/{repo}/actions/workflows/{file}/runs?head_sha={head}"),
+        "workflow_runs",
+    )
+}
+
 /// What the engine verified about a pull request.
 struct Verified {
     pull: Pull,
@@ -654,7 +684,33 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
     )?;
     checks.extend(notes);
     for (path, text) in &workflows {
-        if must_run(text, &base) && !runs.iter().any(|r| r["path"] == path.as_str()) {
+        if !must_run(text, &base)
+            || runs
+                .iter()
+                .any(|r| same_workflow(r["path"].as_str().unwrap_or_default(), path))
+        {
+            continue;
+        }
+        // The repository-wide listing is one snapshot of a filtered index. Before asserting
+        // that the base workflow never ran on this head, ask that workflow itself: a run that
+        // exists is never reported missing, and a listing that cannot be read refuses as
+        // unreadable instead of masquerading as a missing run.
+        let own = workflow_runs_at(forge, repo, path, &head)?;
+        if let Some(run) = own
+            .iter()
+            .find(|r| r["status"] != "completed" || r["conclusion"] != "success")
+        {
+            return Err(refuse(
+                "check_failed",
+                format!(
+                    "workflow '{}' is {} / {} on {head}",
+                    run["name"].as_str().unwrap_or("?"),
+                    run["status"],
+                    run["conclusion"]
+                ),
+            ));
+        }
+        if own.is_empty() {
             return Err(refuse(
                 "check_missing",
                 format!("{path} has no run on {head}"),

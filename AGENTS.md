@@ -1,5 +1,6 @@
 ---
 tags: [meta, agents, governance, rust, engine]
+pending: [GB-528]
 ---
 
 # AGENTS.md — StenioSentinel Engine Governance Rules
