@@ -801,6 +801,16 @@ mod tests {
         scan.notes.iter().any(|note| note.contains(label))
     }
 
+    fn scan_at(root: &Path, name: &str, contexts: &[PathBuf], declared: bool) -> Scan {
+        check_dockerfile(
+            &root.join(name),
+            contexts,
+            declared,
+            root,
+            &Allowlist::load(root),
+        )
+    }
+
     #[test]
     fn joins_continuations_and_keeps_the_first_line() {
         let text = "FROM alpine\nCOPY --chown=0:0 \\\n  src/ \\\n  /app/\nRUN true\n";
@@ -845,13 +855,7 @@ mod tests {
                 "FROM a AS build\nFROM b\nCOPY --from=build /app /app\n",
             )],
         );
-        let scan = check_dockerfile(
-            &root.join("Dockerfile"),
-            std::slice::from_ref(&root),
-            true,
-            &root,
-            &Allowlist::load(&root),
-        );
+        let scan = scan_at(&root, "Dockerfile", std::slice::from_ref(&root), true);
         assert!(scan.violations.is_empty());
         assert!(noted(&scan, Skip::ForeignStage.label()));
         let _ = fs::remove_dir_all(&root);
@@ -870,22 +874,10 @@ mod tests {
                 ("Dockerfile.bad", "FROM alpine\nCOPY absent.txt /app/\n"),
             ],
         );
-        let good = check_dockerfile(
-            &root.join("Dockerfile"),
-            std::slice::from_ref(&root),
-            true,
-            &root,
-            &Allowlist::load(&root),
-        );
+        let good = scan_at(&root, "Dockerfile", std::slice::from_ref(&root), true);
         assert!(good.violations.is_empty());
 
-        let bad = check_dockerfile(
-            &root.join("Dockerfile.bad"),
-            std::slice::from_ref(&root),
-            true,
-            &root,
-            &Allowlist::load(&root),
-        );
+        let bad = scan_at(&root, "Dockerfile.bad", std::slice::from_ref(&root), true);
         assert_eq!(bad.violations.len(), 1);
         let Some(found) = bad.violations.first() else {
             panic!("no finding");
@@ -905,13 +897,7 @@ mod tests {
                 "ARG DIST\nFROM alpine\nCOPY ${DIST}/app /app/\n",
             )],
         );
-        let scan = check_dockerfile(
-            &root.join("Dockerfile"),
-            std::slice::from_ref(&root),
-            true,
-            &root,
-            &Allowlist::load(&root),
-        );
+        let scan = scan_at(&root, "Dockerfile", std::slice::from_ref(&root), true);
         assert!(scan.violations.is_empty());
         assert!(noted(&scan, Skip::BuildVariable.label()));
         let _ = fs::remove_dir_all(&root);
@@ -927,13 +913,7 @@ mod tests {
             ],
         );
         let web = root.join("web");
-        let scan = check_dockerfile(
-            &root.join("Dockerfile"),
-            std::slice::from_ref(&web),
-            true,
-            &root,
-            &Allowlist::load(&root),
-        );
+        let scan = scan_at(&root, "Dockerfile", std::slice::from_ref(&web), true);
         assert!(scan.violations.is_empty());
         assert!(noted(&scan, Skip::Allowlisted.label()));
         let _ = fs::remove_dir_all(&root);
@@ -948,13 +928,8 @@ mod tests {
                 "FROM node AS deps\nCOPY package.json pnpm-lock.yaml ./\nCOPY docker/proxy.ts ./src\n",
             )],
         );
-        let scan = check_dockerfile(
-            &root.join("app/umami/Dockerfile.umami"),
-            &context_chain(&root.join("app/umami/Dockerfile.umami"), &root),
-            false,
-            &root,
-            &Allowlist::load(&root),
-        );
+        let chain = context_chain(&root.join("app/umami/Dockerfile.umami"), &root);
+        let scan = scan_at(&root, "app/umami/Dockerfile.umami", &chain, false);
         assert!(scan.violations.is_empty(), "{:?}", scan.violations.len());
         assert!(scan.notes.iter().any(|note| note.contains("not judged")));
         let _ = fs::remove_dir_all(&root);
