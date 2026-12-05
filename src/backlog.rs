@@ -36,6 +36,7 @@
 //! engine.
 
 pub mod close;
+pub mod ghost;
 pub mod integrity;
 pub mod note;
 pub mod outside;
