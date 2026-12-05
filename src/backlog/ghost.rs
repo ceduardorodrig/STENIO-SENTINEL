@@ -319,6 +319,12 @@ fn columns_of(header: &[String]) -> Option<Columns> {
 }
 
 /// The class a row declares: a column, a `Classe:`/`Class:` field, or a `[X]` marker.
+/// Shared with `backlog close` (GB-673), which refuses a mother whose class cannot absorb a row.
+pub(super) fn class_in(header: &[String], cells: &[String]) -> Option<char> {
+    columns_of(header).and_then(|columns| class_of(cells, &columns))
+}
+
+/// The class read from an already resolved column layout.
 fn class_of(cells: &[String], columns: &Columns) -> Option<char> {
     if let Some(idx) = columns.class
         && let Some(cell) = cells.get(idx)
