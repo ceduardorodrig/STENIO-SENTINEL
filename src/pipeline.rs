@@ -344,7 +344,9 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
                                     // The mirror holds the real composes, so it must be
                                     // governed by the vault's data file, not the fallback.
                                     let gpu_consumers = infra::load_gpu_consumers(&req.path);
-                                    let mirror_report = audit_compose_dir(mirror, &gpu_consumers);
+                                    let llm_consumers = infra::load_llm_consumers(&req.path);
+                                    let mirror_report =
+                                        audit_compose_dir(mirror, &gpu_consumers, &llm_consumers);
                                     infra.total_files_scanned += mirror_report.total_files_scanned;
                                     infra.violations.extend(mirror_report.violations);
                                     infra.messages.extend(mirror_report.messages);
