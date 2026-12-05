@@ -1487,6 +1487,24 @@ fn self_test() -> Vec<(String, bool)> {
             &[("design/.trashed-1798-login-proposta.jpg", "x")],
             0,
         ),
+        count(
+            "pruned-trees-silent",
+            &[
+                ("node_modules/pkg/README.md", PT),
+                ("target/doc/build.md", PT),
+                (".git/hooks/note.md", PT),
+            ],
+            0,
+        ),
+        count(
+            "hidden-line-in-baseline",
+            &[
+                config,
+                ("base.txt", &format!("{:016x} 1 .hidden/pt.md\n", line_hash(PT.trim_end()))),
+                (".hidden/pt.md", PT),
+            ],
+            0,
+        ),
         one("reasonless-allow", "loose/x.md", PT),
         count("copied-debt", &[config, base, old, ("docs/copy.md", PT)], 1),
         count("baseline-missing", &[config, old], 1),
