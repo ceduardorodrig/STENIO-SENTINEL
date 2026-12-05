@@ -4,6 +4,7 @@ use colored::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod acl;
 mod backlog;
 mod baseline;
 mod ci;
@@ -761,6 +762,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(docrules::self_test_cases())
         .chain(docrules::english_debt::self_test_cases())
         .chain(isolate::self_test_cases())
+        .chain(acl::self_test_cases())
         .chain(compact_cases())
         .chain(scope_path_cases())
     {
@@ -2206,6 +2208,7 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     match argv.get(1).map(String::as_str) {
+        Some("acl") => std::process::exit(acl::run_cli(&argv[1..])),
         Some("binary-parity") => std::process::exit(parity::run_binary_parity(&argv[1..])),
         Some("drift") => std::process::exit(parity::run_drift(&argv[1..])),
         Some("verify-release") => std::process::exit(verify_release::run_cli(&argv[1..])),

@@ -1002,7 +1002,7 @@ fn strip_trailing_commas(input: &str) -> String {
 /// commas. huJSON is a superset of JSON, so this is a structural pre-pass — not a
 /// regex over the policy. (Order matters: a comment sitting between a comma and
 /// its closing bracket must be gone before the trailing-comma scan.)
-fn hujson_to_json(input: &str) -> String {
+pub(crate) fn hujson_to_json(input: &str) -> String {
     strip_trailing_commas(&strip_comments(input))
 }
 
