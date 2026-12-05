@@ -166,19 +166,21 @@ fn commit(dir: &std::path::Path) -> Fallible {
 }
 
 fn close(f: &Fixture) -> Result<(bool, String), Box<dyn std::error::Error>> {
-    let out = f
-        .command()
-        .args([
-            "backlog",
-            "close",
-            "GB-001",
-            "--note",
-            "done",
-            "--dry-run",
-            "--path",
-        ])
-        .arg(f.vault())
-        .output()?;
+    close_row(f, "GB-001", true)
+}
+
+/// `backlog close <id> --note done`, dry or real, under the fixture's vault.
+fn close_row(
+    f: &Fixture,
+    id: &str,
+    dry_run: bool,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let mut command = f.command();
+    command.args(["backlog", "close", id, "--note", "done"]);
+    if dry_run {
+        command.arg("--dry-run");
+    }
+    let out = command.arg("--path").arg(f.vault()).output()?;
     Ok((
         out.status.success(),
         format!(
@@ -297,6 +299,59 @@ fn a_content_receipt_of_a_vault_goes_stale_when_a_note_changes() -> Fallible {
     assert_eq!(code, Some(0), "{green}");
     f.ok(&["closable", "--row", "GB-001"])?;
     assert!(close(&f)?.0);
+    Ok(())
+}
+
+#[test]
+fn three_closes_in_a_row_leave_every_receipt_valid() -> Fallible {
+    let f = Fixture::new("three-closes")?;
+    let w = f.join("claude")?;
+    let tree = f.vault();
+    let record = |row: &str| -> Fallible {
+        f.claim(&w, &format!("row:{row}"))?;
+        let out = f
+            .command()
+            .arg("hub")
+            .args(["receipt", "--worker", &w, "--row", row, "--tree"])
+            .arg(&tree)
+            .args(["--json", "--", "true"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (code, value) = finish(out)?;
+        assert_eq!(code, 0, "{row} -> {value}");
+        Ok(())
+    };
+    let closed = ["GB-001", "GB-002", "GB-003"];
+    for (n, row) in closed.iter().enumerate() {
+        record(row)?;
+        let (done, why) = close_row(&f, row, false)?;
+        assert!(done, "{row}: {why}");
+        // The act of closing rewrites the queue and the `pending:` index of area.md. Every
+        // receipt recorded so far must still prove the tree, not only the newest one.
+        for earlier in &closed[..=n] {
+            f.ok(&["closable", "--row", earlier])?;
+        }
+    }
+
+    // (c) A real work file changed: the proof stops, including for a row already closed.
+    let area = f.vault().join("governance/area.md");
+    let body = fs::read_to_string(&area)?;
+    fs::write(&area, format!("{body}\nedited body\n"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // (d) A hand edit of the queue is invisible to the fingerprint on purpose: the ledger's own
+    // record is the mechanism that catches it, and the next close refuses outside the engine.
+    record("GB-004")?;
+    let archive = f.vault().join("governance/backlog-archive.md");
+    let text = fs::read_to_string(&archive)?;
+    fs::write(
+        &archive,
+        format!("{text}| GB-900 | hand edit | x | 🟡 | resolved | 2026-12-04 | — |\n"),
+    )?;
+    f.ok(&["closable", "--row", "GB-004"])?;
+    let (done, why) = close_row(&f, "GB-004", false)?;
+    assert!(!done && why.contains("changed outside the engine"), "{why}");
     Ok(())
 }
 
