@@ -3,9 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use super::contract_parity::{cells, tables};
+use super::contract_parity::{cells, tables, without_notes};
 use super::panel_app::{menu, permissions};
-use super::{Ctx, DocRule, finding, red_green};
+use super::{Ctx, DocRule, Report, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -36,23 +36,8 @@ const ROLES: &[(&str, &str)] = &[
 
 /// The grants a cell states: notes in parentheses removed, `L E C D` read as flags.
 fn granted(cell: &str) -> Option<[bool; 4]> {
-    let mut depth = 0usize;
-    let bare: String = cell
-        .chars()
-        .filter(|&c| {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    return false;
-                }
-                _ => {}
-            }
-            depth == 0
-        })
-        .collect();
     let mut flags = [false; 4];
-    for word in bare.split_whitespace() {
+    for word in without_notes(cell).split_whitespace() {
         match word {
             "L" => flags[0] = true,
             "E" => flags[1] = true,
@@ -83,6 +68,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     let Some(app) = ctx.panel_app.as_deref() else {
         return;
     };
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         if !path
             .to_string_lossy()
@@ -90,17 +76,6 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
         {
             continue;
         }
-        let file = ctx.display(&path);
-        let mut push = |line: usize, snippet: &str, message: String| {
-            out.push(finding(
-                &RULE.explain,
-                Severity::Warning,
-                file.clone(),
-                line + 1,
-                snippet,
-                message,
-            ));
-        };
         for table in tables(&content) {
             let head: Vec<&str> = table.header.iter().map(String::as_str).collect();
             if head.first() == Some(&"Seção do menu") {
@@ -124,20 +99,15 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                     let items = cells(row).get(1).cloned().unwrap_or_default();
                     for item in items.split(',').map(str::trim) {
                         if !item.is_empty() && !real.contains(item) {
-                            push(
-                                *idx,
-                                row,
-                                format!("menu item '{item}' is not a link of the sidebar JSON"),
-                            );
+                            let why =
+                                format!("menu item '{item}' is not a link of the sidebar JSON");
+                            report.at(&path, *idx, row, Severity::Warning, why);
                         }
                     }
                 }
                 for missing in real.difference(&listed) {
-                    push(
-                        table.line,
-                        missing,
-                        format!("sidebar link '{missing}' is missing from the menu table"),
-                    );
+                    let why = format!("sidebar link '{missing}' is missing from the menu table");
+                    report.at(&path, table.line, missing, Severity::Warning, why);
                 }
                 continue;
             }
@@ -163,16 +133,13 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                         };
                         let real = roles.get(*role).copied().unwrap_or_default();
                         if said != real {
-                            push(
-                                *idx,
-                                row,
-                                format!(
-                                    "{name} / {role}: the table says '{}', {} grants '{}'",
-                                    spell(said),
-                                    source.strip_prefix(app).unwrap_or(source).display(),
-                                    spell(real)
-                                ),
+                            let why = format!(
+                                "{name} / {role}: the table says '{}', {} grants '{}'",
+                                spell(said),
+                                source.strip_prefix(app).unwrap_or(source).display(),
+                                spell(real)
                             );
+                            report.at(&path, *idx, row, Severity::Warning, why);
                         }
                     }
                 }

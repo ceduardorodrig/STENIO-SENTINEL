@@ -5,7 +5,7 @@ use std::fs;
 
 use regex::Regex;
 
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -57,6 +57,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     ) else {
         return;
     };
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         let in_register = path
             .parent()
@@ -64,18 +65,11 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
         if !in_register || path.file_name().is_some_and(|n| n == "README.md") {
             continue;
         }
-        let file = ctx.display(&path);
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let readme = path.with_file_name("README.md");
         if !fs::read_to_string(&readme).is_ok_and(|r| r.contains(&format!("({name})"))) {
-            out.push(finding(
-                &RULE.explain,
-                Severity::Error,
-                file.clone(),
-                1,
-                name,
-                format!("incident '{name}' is not listed in governance/incidents/README.md"),
-            ));
+            let why = format!("incident '{name}' is not listed in governance/incidents/README.md");
+            report.at(&path, 0, name, Severity::Error, why);
         }
 
         // Entries are `### ` blocks; a file without any is one entry.
@@ -125,29 +119,22 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                 .map(|((label, _), _)| *label)
                 .collect();
             if !missing.is_empty() {
-                out.push(finding(
-                    &RULE.explain,
-                    Severity::Error,
-                    file.clone(),
-                    idx + 1,
-                    title,
-                    format!(
-                        "incident entry lacks the section(s): {}",
-                        missing.join(", ")
-                    ),
-                ));
+                let why = format!(
+                    "incident entry lacks the section(s): {}",
+                    missing.join(", ")
+                );
+                report.at(&path, idx, title, Severity::Error, why);
             }
             if let Some(m) = &text[2]
                 && !mechanism_re.is_match(m)
             {
-                out.push(finding(
-                    &RULE.explain,
-                    Severity::Error,
-                    file.clone(),
-                    idx + 1,
+                report.at(
+                    &path,
+                    idx,
                     title,
-                    "the mechanism names no rule id, test, hook, gate or GB- item".to_string(),
-                ));
+                    Severity::Error,
+                    "the mechanism names no rule id, test, hook, gate or GB- item",
+                );
             }
         }
     }

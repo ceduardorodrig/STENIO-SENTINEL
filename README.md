@@ -562,6 +562,10 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 
 One file per rule, each carrying its audit, mutation proof (`--self-test`) and reference (`stenio --explain <ID>`).
 They run on any `--path` (a directory or one document) and stay silent where they have nothing to judge.
+A rule writes through `mod::Report` — `Report::new(out, &RULE.explain, ctx)` once, then
+`report.at(path, idx, line, severity, message)` — instead of assembling its own `finding(..)` call. A reader of
+table cells shared by two rules lives beside `cells`/`tables` in `contract_parity` (`without_notes`), not copied
+into each rule that needs it.
 
 | Rule | Severity | Judges |
 |---|---|---|
