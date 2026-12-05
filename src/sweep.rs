@@ -400,15 +400,9 @@ pub fn sweep(r: &dyn Runner, since: &str, only: &[String]) -> (Vec<String>, bool
 }
 
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match Args::try_parse_from(argv) {
+    let a = match crate::util::parse_cli::<Args>(argv) {
         Ok(a) => a,
-        Err(e) => {
-            let _ = e.print();
-            return match e.kind() {
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => 0,
-                _ => 2,
-            };
-        }
+        Err(code) => return code,
     };
     let since = (chrono::Utc::now() - chrono::Duration::days(a.days.max(1)))
         .format("%Y-%m-%d")

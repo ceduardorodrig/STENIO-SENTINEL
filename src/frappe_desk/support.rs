@@ -28,7 +28,7 @@ pub(super) fn finding(
 pub(super) fn decl_finding(
     e: &RuleExplanation,
     c: &Ctx,
-    page: &PathBuf,
+    page: &std::path::Path,
     d: &super::print_css::Decl,
     msg: String,
 ) -> Violation {

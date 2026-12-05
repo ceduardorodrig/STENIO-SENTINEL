@@ -214,7 +214,7 @@ Options:
   -h, --help / -V, --version
 ```
 
-Subcommands: `opportunity add`, `hub`, `run`, `sentinel`, `sweep`, `compare-engines`, `backlog`, `backlog close`, and `preflight`.
+Subcommands: `opportunity add`, `hub`, `run`, `sentinel`, `sweep`, `compare-engines`, `backlog`, `backlog close`, `backlog ghost`, and `preflight`.
 
 - `--scope` selects the rule set; `--path` fixes the tree; `--only`, `--tag`, and `--list` narrow or enumerate rules. Unknown values exit `2`.
 - The nearest `steniocheck.toml` up to the repository root applies, and `--config` is honoured by every audit. A broken or missing configuration exits `2`; an unknown key is `SCAN-CONFIG-UNKNOWN-KEY` (error), an unused declared key is `SCAN-CONFIG-UNUSED-KEY` (warning). `stenio config show [--path D] [--config F]` prints every effective key, value, source, and effect.
@@ -254,6 +254,7 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 
 - `stenio --backlog --next-id <HB|SB|MB|GB>` prints the next free id across the queue and its archive. `stenio backlog --fix` adds missing ids to `pending:` frontmatter without touching other keys.
 - `stenio backlog close <ID>... --note "..." [--state resolved|discarded] [--file batch.tsv] [--date YYYY-MM-DD] [--path <vault>] [--dry-run]` moves rows from `backlog.md` to `backlog-archive.md`, removes the ids from every `pending:` list in the same operation, and refuses the whole batch on any unknown, duplicated, or already archived id.
+- `stenio backlog ghost [--queue GB] [--json] [--only-obsolete] [--close-obsolete] [--dry-run] [--today YYYY-MM-DD] [--facts <file>] [--engine <dir>] [--path <vault>]` audits **existence** for every open row: a rule id against the compiled catalogue and the engine source, a subcommand against the source literal, a path against the queue directory and the vault, ``service: `name` `` against `docker ps -a` and `systemctl list-units`, ``host: `name` `` against the topology document. It prints `id | object | exists? | class | age | verdict | proof` and a `close_command` per row; only `obsolete` (class `X`) and `obsolete-unclassed` (no class, the `QUEUE-TRIAGE-SLA` of GB-662) can be closed, and only after 7 days with a proved-absent object. It proposes: `--close-obsolete` runs `backlog close --state discarded` per row, which still checks receipts, the ledger and the queue lock.
 - `stenio opportunity add --title '<RULE-ID>' --evidence ... --desired ... --acceptance ... [--origin 'agent, harness'] [--priority 🟠] [--ref <doc>] [--duplicate-of <id>] [--queue <P>] [--json] [--path <vault>] [--dry-run]` allocates the next `GB-` id, refuses an open or semantically duplicate title (unless `--duplicate-of`), inserts the formatted row after the last `GB` row, and adds the id to the referenced document's `pending:` list.
 - `stenio --scope homelab` audits the linked homelab queue with the same lifecycle model; `backlog-queues.toml` declares every queue, prefix, and network profile.
 
@@ -562,6 +563,10 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 
 One file per rule, each carrying its audit, mutation proof (`--self-test`) and reference (`stenio --explain <ID>`).
 They run on any `--path` (a directory or one document) and stay silent where they have nothing to judge.
+A rule writes through `mod::Report` — `Report::new(out, &RULE.explain, ctx)` once, then
+`report.at(path, idx, line, severity, message)` — instead of assembling its own `finding(..)` call. A reader of
+table cells shared by two rules lives beside `cells`/`tables` in `contract_parity` (`without_notes`), not copied
+into each rule that needs it.
 
 | Rule | Severity | Judges |
 |---|---|---|

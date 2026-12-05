@@ -101,7 +101,7 @@ use rule::{Rule, Severity};
     author = "Sumænimá Platform",
     version = env!("CARGO_PKG_VERSION"),
     about = "StenioSentinel — Universal Governance & Homelab Engine in Rust",
-    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to backlog-archive.md and drop their ids from every pending: list\n  backlog note      Append a dated note to an open row in backlog.md without changing State\n  preflight         Alias of --pre-release --static-only"
+    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n  backlog note      Append a dated note to an open row without changing State\n  preflight         Alias of --pre-release --static-only"
 )]
 struct Args {
     #[arg(
@@ -716,7 +716,9 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(pre_release::self_test_cases())
         .chain(infra::compose_restart_cases())
         .chain(backlog::self_test_cases())
+        .chain(backlog::close_from_pr::self_test_cases())
         .chain(backlog::outside::self_test_cases())
+        .chain(backlog::ghost::self_test_cases())
         .chain(hub::exclusions::self_test_cases())
         .chain(hub::merge::self_test_cases())
         .chain(hub::digest::self_test_cases())
@@ -2149,11 +2151,25 @@ fn main() -> Result<()> {
         std::process::exit(backlog::close::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("close-from-pr")
+    {
+        let mut rest = vec!["stenio backlog close-from-pr".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::close_from_pr::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
         && argv.get(2).map(String::as_str) == Some("note")
     {
         let mut rest = vec!["stenio backlog note".to_string()];
         rest.extend_from_slice(&argv[3..]);
         std::process::exit(backlog::note::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("ghost")
+    {
+        let mut rest = vec!["stenio backlog ghost".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::ghost::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
         && let Some(command @ ("verify" | "adopt")) = argv.get(2).map(String::as_str)

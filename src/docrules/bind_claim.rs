@@ -7,7 +7,7 @@ use std::path::Path;
 
 use regex::Regex;
 
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -92,6 +92,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     ) else {
         return;
     };
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         let text = path.to_string_lossy().to_string();
         let Some(service) = text
@@ -113,17 +114,11 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                 let ip = &claim[1];
                 // Inside the container the process listens on its own loopback or wildcard.
                 if !live.contains(ip) && !line.to_lowercase().contains("container") {
-                    out.push(finding(
-                        &RULE.explain,
-                        Severity::Warning,
-                        ctx.display(&path),
-                        idx + 1,
-                        line,
-                        format!(
-                            "says '{service}' binds {ip}, but its compose publishes only on {}",
-                            live.iter().cloned().collect::<Vec<_>>().join(", ")
-                        ),
-                    ));
+                    let why = format!(
+                        "says '{service}' binds {ip}, but its compose publishes only on {}",
+                        live.iter().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    report.at(&path, idx, line, Severity::Warning, why);
                 }
             }
         }

@@ -323,6 +323,23 @@ impl std::error::Error for ConfigError {}
 
 pub const FILE_NAME: &str = "steniocheck.toml";
 
+/// The arguments every release tool shares: the repository it judges and an optional config file.
+pub trait ReleaseArgs {
+    fn repo(&self) -> &Path;
+    fn config(&self) -> Option<&Path>;
+}
+
+/// Parses a release tool's argv and loads the Frappe section of its repository config.
+/// `pre-release` and `verify-release` share this prologue, so both read the same file the same way.
+/// `Err` is the exit code the caller returns as is.
+pub fn release_prologue<T: clap::Parser + ReleaseArgs>(
+    argv: &[String],
+) -> Result<(T, FrappeConfig), i32> {
+    let args = crate::util::parse_cli::<T>(argv)?;
+    let frappe = SteniocheckConfig::frappe_for_run(args.repo(), args.config())?;
+    Ok((args, frappe))
+}
+
 impl SteniocheckConfig {
     /// Parses a configuration text and checks every custom rule (pattern, severity, id).
     pub fn parse(content: &str) -> Result<Self, String> {
@@ -356,27 +373,6 @@ impl SteniocheckConfig {
         Ok(config)
     }
 
-    /// The Frappe half of the configuration of a release CLI; `Err` is the exit code to return
-    /// after saying why the file could not be read.
-    pub fn frappe_for_cli(root: &Path, explicit: Option<&Path>) -> Result<FrappeConfig, i32> {
-        match Self::for_cli(root, explicit) {
-            Ok(cfg) => Ok(cfg.frappe.unwrap_or_default()),
-            Err(e) => {
-                eprintln!("stenio: {e}");
-                Err(2)
-            }
-        }
-    }
-
-    /// The configuration a CLI run uses: the file `explicit` names when given, else the one of
-    /// `root`. The callers that only need the Frappe half share this instead of repeating it.
-    pub fn for_cli(root: &Path, explicit: Option<&Path>) -> Result<Self, ConfigError> {
-        match explicit {
-            Some(path) => Self::load_from_file(path),
-            None => Self::load_from_dir(root),
-        }
-    }
-
     /// Loads a file the caller named: a missing file is an error.
     pub fn load_from_file(toml_path: &Path) -> Result<Self, ConfigError> {
         let fail = |cause: String| ConfigError {
@@ -400,6 +396,23 @@ impl SteniocheckConfig {
                 Ok(Self::default())
             }
             _ => Self::load_from_file(&toml_path),
+        }
+    }
+
+    /// The Frappe section of the repository config and the exit code to return: the explicit file
+    /// when one is named, else `<repo>/steniocheck.toml`. The error is printed here because both
+    /// release tools (pre-release and verify-release) report it the same way.
+    pub fn frappe_for_run(repo: &Path, explicit: Option<&Path>) -> Result<FrappeConfig, i32> {
+        let loaded = match explicit {
+            Some(file) => Self::load_from_file(file),
+            None => Self::load_from_dir(repo),
+        };
+        match loaded {
+            Ok(config) => Ok(config.frappe.unwrap_or_default()),
+            Err(e) => {
+                eprintln!("stenio: {e}");
+                Err(2)
+            }
         }
     }
 

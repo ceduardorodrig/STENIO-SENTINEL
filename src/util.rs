@@ -18,6 +18,12 @@ pub fn usage_exit(e: &clap::Error) -> i32 {
     }
 }
 
+/// Parses a subcommand's argv: the arguments, or the exit code clap asked for. Every `run_cli`
+/// starts with it, so the `--help`/`--version` rule lives in one place.
+pub fn parse_cli<T: clap::Parser>(argv: &[String]) -> Result<T, i32> {
+    T::try_parse_from(argv).map_err(|e| usage_exit(&e))
+}
+
 /// Plain severity label (`ERROR` / `WARN`).
 pub fn severity_label(sev: Severity) -> &'static str {
     match sev {
@@ -72,29 +78,4 @@ pub fn sha256_file_hex(path: &Path) -> Option<String> {
             .map(|b| format!("{b:02x}"))
             .collect(),
     )
-}
-
-/// The arguments of a release subcommand: the repository it runs on and the config file it names.
-pub trait ReleaseArgs: clap::Parser {
-    fn repo(&self) -> &Path;
-    fn config_file(&self) -> Option<&Path>;
-}
-
-/// Parses a release subcommand and loads the Frappe half of its configuration, then hands both to
-/// `body`. A usage error, `--help`, and a configuration that does not parse all end here, with the
-/// exit code the run must return.
-pub fn with_release_args<T, F>(argv: &[String], body: F) -> i32
-where
-    T: ReleaseArgs,
-    F: FnOnce(T, crate::config::FrappeConfig) -> i32,
-{
-    let a = match T::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => return usage_exit(&e),
-    };
-    let fc = match crate::config::SteniocheckConfig::frappe_for_cli(a.repo(), a.config_file()) {
-        Ok(fc) => fc,
-        Err(code) => return code,
-    };
-    body(a, fc)
 }

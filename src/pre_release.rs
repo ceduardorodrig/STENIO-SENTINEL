@@ -62,15 +62,6 @@ struct PreArgs {
     config: Option<PathBuf>,
 }
 
-impl crate::util::ReleaseArgs for PreArgs {
-    fn repo(&self) -> &Path {
-        &self.repo
-    }
-    fn config_file(&self) -> Option<&Path> {
-        self.config.as_deref()
-    }
-}
-
 pub struct Opts {
     pub repo: PathBuf,
     pub tag: String,
@@ -814,12 +805,20 @@ pub fn run_checks(o: &Opts) -> Vec<Check> {
     out
 }
 
-pub fn run_cli(argv: &[String]) -> i32 {
-    crate::util::with_release_args::<PreArgs, _>(argv, run_with)
+impl crate::config::ReleaseArgs for PreArgs {
+    fn repo(&self) -> &Path {
+        &self.repo
+    }
+    fn config(&self) -> Option<&Path> {
+        self.config.as_deref()
+    }
 }
 
-/// The run itself, once the arguments and the configuration are known.
-fn run_with(a: PreArgs, fc: FrappeConfig) -> i32 {
+pub fn run_cli(argv: &[String]) -> i32 {
+    let (a, fc) = match crate::config::release_prologue::<PreArgs>(argv) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
     let o = Opts {
         fc,
         repo: a.repo,

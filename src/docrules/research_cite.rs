@@ -4,7 +4,7 @@
 use chrono::NaiveDate;
 use regex::Regex;
 
-use super::{Ctx, DocRule, finding, frontmatter, probe, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, frontmatter, probe, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -52,6 +52,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
         return;
     };
     let today = chrono::Local::now().date_naive();
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if !research(name, &content) {
@@ -102,14 +103,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                 ),
                 Some(_) => continue,
             };
-            out.push(finding(
-                &RULE.explain,
-                severity,
-                ctx.display(&path),
-                idx + 1,
-                line,
-                message,
-            ));
+            report.at(&path, *idx, line, severity, message);
         }
     }
 }

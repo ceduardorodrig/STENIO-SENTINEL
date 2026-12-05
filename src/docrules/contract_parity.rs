@@ -45,6 +45,24 @@ pub fn cells(row: &str) -> Vec<String> {
     out.into_iter().map(|c| c.trim().to_string()).collect()
 }
 
+/// A cell without its parenthesised notes: the grants a cell states are what remains.
+pub fn without_notes(cell: &str) -> String {
+    let mut depth = 0usize;
+    cell.chars()
+        .filter(|&c| match c {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect()
+}
+
 /// A table: the header line index, its cells and the body rows.
 pub struct Table<'a> {
     pub line: usize,

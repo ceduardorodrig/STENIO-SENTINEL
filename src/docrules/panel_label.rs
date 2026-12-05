@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use regex::Regex;
 
 use super::panel_app::{catalogue, labels};
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -63,6 +63,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
         return;
     };
     let mut known: Option<HashSet<String>> = None;
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         let text = path.to_string_lossy().to_string();
         if !text.contains("clients/miracena/") {
@@ -96,14 +97,8 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                 // `Membros (o seu registro)` names `Membros`; `Tarefas (Kanban)` is a label.
                 let bare = name.split(" (").next().unwrap_or(name);
                 if !known.contains(&name.to_lowercase()) && !known.contains(&bare.to_lowercase()) {
-                    out.push(finding(
-                        &RULE.explain,
-                        Severity::Error,
-                        ctx.display(&path),
-                        idx + 1,
-                        line,
-                        format!("panel '{name}' is no label of the application"),
-                    ));
+                    let why = format!("panel '{name}' is no label of the application");
+                    report.at(&path, idx, line, Severity::Error, why);
                 }
             }
         }

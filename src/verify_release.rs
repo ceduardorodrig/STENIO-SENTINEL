@@ -8,7 +8,7 @@
 use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -69,15 +69,6 @@ struct VerifyArgs {
         help = "Compose file name inside --project-dir on the deploy host"
     )]
     host_compose: String,
-}
-
-impl crate::util::ReleaseArgs for VerifyArgs {
-    fn repo(&self) -> &std::path::Path {
-        &self.repo
-    }
-    fn config_file(&self) -> Option<&std::path::Path> {
-        self.config.as_deref()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1153,12 +1144,20 @@ fn parse_protected(raw: &[String]) -> Result<Vec<(String, String, String)>, Stri
         .collect()
 }
 
-pub fn run_cli(argv: &[String]) -> i32 {
-    crate::util::with_release_args::<VerifyArgs, _>(argv, run_with)
+impl crate::config::ReleaseArgs for VerifyArgs {
+    fn repo(&self) -> &Path {
+        &self.repo
+    }
+    fn config(&self) -> Option<&Path> {
+        self.config.as_deref()
+    }
 }
 
-/// The run itself, once the arguments and the configuration are known.
-fn run_with(a: VerifyArgs, fc: FrappeConfig) -> i32 {
+pub fn run_cli(argv: &[String]) -> i32 {
+    let (a, fc) = match crate::config::release_prologue::<VerifyArgs>(argv) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
     let protected = match parse_protected(&a.protected) {
         Ok(p) => p,
         Err(e) => {
