@@ -17,6 +17,12 @@ pub fn usage_exit(e: &clap::Error) -> i32 {
     }
 }
 
+/// Parses a subcommand's argv: the arguments, or the exit code clap asked for. Every `run_cli`
+/// starts with it, so the `--help`/`--version` rule lives in one place.
+pub fn parse_cli<T: clap::Parser>(argv: &[String]) -> Result<T, i32> {
+    T::try_parse_from(argv).map_err(|e| usage_exit(&e))
+}
+
 /// Plain severity label (`ERROR` / `WARN`).
 pub fn severity_label(sev: Severity) -> &'static str {
     match sev {

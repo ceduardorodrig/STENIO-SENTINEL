@@ -58,6 +58,28 @@ The DRY engine runs in **two layers** and grades severity (it never silences):
 
 See the vault runbook [`../stenio-troubleshooting.md`](../stenio-troubleshooting.md) §6 for the "single emission point" remediation recipe and the multi-language (Fase 4) decision.
 
+## Shared helpers of the analysis tools (2026-12-04)
+
+The graph, semantic, CI and release tools each carried a private copy of the same prologues; they
+now call one implementation. A change to either side goes to the shared owner, never to a second
+copy — the gate is what caught the duplicates in the first place:
+
+| Repetition | Single owner |
+|---|---|
+| Vault corpus walk (the skipped folders live in one list; `.md` files only) | `vault::markdown_notes` — `graph.rs` and `semantic.rs` read it, so the graph and the index can never see a different corpus |
+| Resolving one wikilink or relative `.md` link (edge, dedupe, broken link) | `graph::LinkSink::connect` |
+| clap parse where `--help`/`--version` is a successful run | `util::parse_cli` (exit code from `util::usage_exit`) |
+| `pre-release`/`verify-release` prologue (argv + the `[frappe]` config section) | `config::release_prologue` over `config::ReleaseArgs` |
+| Rule-id prefixes a narrowed scope keeps | `selectors::scope_keeps` — `pipeline.rs` and `ci.rs` both read it |
+| A GB-272 Cargo compile exclusion finding | `ci::exclusion_violation` |
+| The `.sh` scripts a CI step calls, one level deep | `ci::scan_called_scripts` |
+
+Measured with `stenio --gate --path .` on 2026-12-04: **80 findings before, 69 after**; every
+finding that named `graph.rs`, `semantic.rs`, `compare_engines.rs`, `sweep.rs`, `ci.rs` or
+`verify_release.rs` is gone and no new one appeared. Two of the 15 were echoes: a cross-file
+finding is printed once, but a per-file tally that greps the whole line counts the duplicate target
+too, so a slice's size is the finding's **left-hand path**, not every path the line mentions.
+
 ## Backlog traceability coverage (`DOC-BACKLOG-*`, v4.4.0 — 2026-10-12)
 
 `src/backlog.rs` cross-checks the homelab backlog against the per-document

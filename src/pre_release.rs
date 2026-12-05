@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{FrappeConfig, SteniocheckConfig};
+use crate::config::FrappeConfig;
 use crate::frappe;
 use crate::i18n;
 use crate::rule::{Severity, TOKEN_SHAPES};
@@ -805,27 +805,19 @@ pub fn run_checks(o: &Opts) -> Vec<Check> {
     out
 }
 
+impl crate::config::ReleaseArgs for PreArgs {
+    fn repo(&self) -> &Path {
+        &self.repo
+    }
+    fn config(&self) -> Option<&Path> {
+        self.config.as_deref()
+    }
+}
+
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match PreArgs::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => {
-            return crate::util::usage_exit(&e);
-        }
-    };
-    let cfg = a
-        .config
-        .clone()
-        .unwrap_or_else(|| a.repo.join("steniocheck.toml"));
-    let loaded = match &a.config {
-        Some(_) => SteniocheckConfig::load_from_file(&cfg),
-        None => SteniocheckConfig::load_from_dir(&a.repo),
-    };
-    let fc = match loaded {
-        Ok(cfg) => cfg.frappe.unwrap_or_default(),
-        Err(e) => {
-            eprintln!("stenio: {e}");
-            return 2;
-        }
+    let (a, fc) = match crate::config::release_prologue::<PreArgs>(argv) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
     let o = Opts {
         fc,

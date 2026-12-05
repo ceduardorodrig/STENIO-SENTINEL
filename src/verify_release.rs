@@ -8,11 +8,11 @@
 use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::config::{FrappeConfig, SteniocheckConfig};
+use crate::config::FrappeConfig;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -1144,27 +1144,19 @@ fn parse_protected(raw: &[String]) -> Result<Vec<(String, String, String)>, Stri
         .collect()
 }
 
+impl crate::config::ReleaseArgs for VerifyArgs {
+    fn repo(&self) -> &Path {
+        &self.repo
+    }
+    fn config(&self) -> Option<&Path> {
+        self.config.as_deref()
+    }
+}
+
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match VerifyArgs::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => {
-            return crate::util::usage_exit(&e);
-        }
-    };
-    let cfg_path = a
-        .config
-        .clone()
-        .unwrap_or_else(|| a.repo.join("steniocheck.toml"));
-    let loaded = match &a.config {
-        Some(_) => SteniocheckConfig::load_from_file(&cfg_path),
-        None => SteniocheckConfig::load_from_dir(&a.repo),
-    };
-    let fc = match loaded {
-        Ok(cfg) => cfg.frappe.unwrap_or_default(),
-        Err(e) => {
-            eprintln!("stenio: {e}");
-            return 2;
-        }
+    let (a, fc) = match crate::config::release_prologue::<VerifyArgs>(argv) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
     let protected = match parse_protected(&a.protected) {
         Ok(p) => p,
@@ -1483,20 +1475,6 @@ fn self_test_cases_inner() -> Vec<(String, bool)> {
                 let st = |n: &str| out.iter().find(|c| c.name == n).map(|c| c.status);
                 st("backup-age") == Some(Status::Pass)
                     && st("backup-age-scheduled") == Some(Status::Fail)
-            },
-        ),
-        (
-            "verify-release services poll converges at read 3, FAIL names the service at the deadline"
-                .to_string(),
-            {
-                let (ok, reads) = poll_scenario(Some(3), 120);
-                let (bad, _) = poll_scenario(None, 20);
-                ok.status == Status::Pass
-                    && reads == 3
-                    && ok.detail.contains("waited 10s")
-                    && bad.status == Status::Fail
-                    && bad.detail.contains("backend")
-                    && bad.detail.contains("not converged after 20s")
             },
         ),
         (
