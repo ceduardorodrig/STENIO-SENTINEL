@@ -47,6 +47,8 @@ pub struct Plan {
     pub rows: Vec<(String, String)>,
     /// Things a human still has to look at.
     pub warnings: Vec<String>,
+    /// GB-673: the mother check each discarded note went through, one line per mother.
+    pub checks: Vec<String>,
     queues: Vec<(Queue, PathBuf)>,
 }
 
@@ -175,6 +177,9 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
         return Err(format!("--date '{date}' is not YYYY-MM-DD"));
     }
     let mut seen = BTreeSet::new();
+    // GB-673: a discarded note names the row that absorbs it; that id is resolved before anything
+    // is planned, so a mother that closed, vanished or cannot absorb refuses the whole batch.
+    let checks = super::mother::check(root, items)?;
     // queue prefix -> (queue, dir, active before, active lines, archive before, archive lines)
     type Files = (Queue, PathBuf, String, Vec<String>, String, Vec<String>);
     let mut files: BTreeMap<String, Files> = BTreeMap::new();
@@ -324,6 +329,7 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
         changes,
         rows,
         warnings,
+        checks,
         queues,
     })
 }
@@ -365,7 +371,7 @@ pub fn apply(plan: &Plan) -> Result<(), String> {
 #[command(
     name = "stenio backlog close",
     about = "Move rows from backlog.md to backlog-archive.md and drop their ids from every `pending:` list",
-    after_help = "Batch file: one row per line, TAB separated: ID<TAB>note  or  ID<TAB>state<TAB>note.\nLines starting with '#' are ignored. All ids are validated before the first write."
+    after_help = "Batch file: one row per line, TAB separated: ID<TAB>note  or  ID<TAB>state<TAB>note.\nLines starting with '#' are ignored. All ids are validated before the first write.\nWith --state discarded the first id the note names (row:<ID> first) is the mother: it must exist in\nbacklog.md or backlog-archive.md, be open, and be class D, R or J, or nothing is written."
 )]
 struct CloseArgs {
     /// Ids that share --state and --note, e.g. GB-008 GB-138
@@ -560,6 +566,9 @@ pub fn run_cli(argv: &[String]) -> i32 {
         }
     };
     let verb = if a.dry_run { "would close" } else { "closed" };
+    for line in &p.checks {
+        println!("check {line}");
+    }
     for (id, row) in &p.rows {
         println!("{verb} {id}");
         if a.dry_run {
