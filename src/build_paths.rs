@@ -315,10 +315,13 @@ fn remediation(path: &str) -> String {
 }
 
 fn display_path(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .to_string()
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    // The audit root itself is the context of a root-level Dockerfile: an empty string reads as
+    // a missing value in the message, so it says `.`.
+    if relative.as_os_str().is_empty() {
+        return ".".to_string();
+    }
+    relative.to_string_lossy().to_string()
 }
 
 /// Line of the first line carrying `needle`; 1 when the value is written in a shape the raw
@@ -514,6 +517,10 @@ fn check_dockerfile(
             }
             missing += 1;
             let context_display = display_path(context, root);
+            let missing_display = targets
+                .first()
+                .map(|target| display_path(target, root))
+                .unwrap_or_else(|| source.clone());
             scan.violations.push(violation(
                 path,
                 instruction.line,
@@ -526,7 +533,7 @@ fn check_dockerfile(
                     display,
                     instruction.line
                 ),
-                remediation(&context_display),
+                remediation(&missing_display),
             ));
         }
     }
@@ -691,7 +698,7 @@ fn build_declaration(
             format!(
                 "Service '{service_name}' builds from '{dockerfile_raw}', which does not exist in context '{context_display}'."
             ),
-            remediation(&context_display),
+            remediation(&display_path(&dockerfile, file.root)),
         ));
         return;
     }

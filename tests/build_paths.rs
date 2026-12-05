@@ -97,6 +97,10 @@ fn reports_only_the_paths_the_build_would_miss() -> Result<(), Box<dyn std::erro
     // The missing COPY source, at its own line.
     assert!(output.contains("absent.txt"), "{output}");
     assert!(output.contains("Dockerfile:7"), "{output}");
+    // The context of a root-level Dockerfile is the tree itself, never an empty string, and the
+    // remediation names the missing path.
+    assert!(output.contains("build context '.'"), "{output}");
+    assert!(output.contains("Create 'absent.txt'"), "{output}");
     // The missing bind mount, at its own line.
     assert!(output.contains("./gone"), "{output}");
     assert!(output.contains("compose.yml:8"), "{output}");
