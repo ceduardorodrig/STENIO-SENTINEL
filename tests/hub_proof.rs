@@ -301,6 +301,85 @@ fn a_content_receipt_of_a_vault_goes_stale_when_a_note_changes() -> Fallible {
 }
 
 #[test]
+fn a_receipt_survives_mtime_churn_and_still_sees_every_content_change() -> Fallible {
+    let f = Fixture::new("churn")?;
+    let w = f.join("claude")?;
+    f.claim(&w, "row:GB-001")?;
+    let receipt = |tree: &std::path::Path, command: &[&str]| {
+        let mut args = vec![
+            "receipt",
+            "--worker",
+            &w,
+            "--row",
+            "GB-001",
+            "--tree",
+            tree.to_str().ok_or("path")?,
+            "--json",
+            "--",
+        ];
+        args.extend_from_slice(command);
+        let out = f.command().arg("hub").args(&args).output()?;
+        let value: Value = serde_json::from_slice(&out.stdout)?;
+        Ok::<_, Box<dyn std::error::Error>>((out.status.code(), value))
+    };
+    // (a) Every mtime moves, not one byte does: Syncthing rewriting a vault must not void a proof.
+    let notes = f.root.join("notes");
+    fs::create_dir_all(&notes)?;
+    fs::write(notes.join("session.md"), "one\n")?;
+    let touched = [
+        "sh",
+        "-c",
+        "find . -exec touch -d '2001-02-03 04:05:06' {} +",
+    ];
+    let (code, green) = receipt(&notes, &touched)?;
+    assert_eq!(
+        (code, &green["authoritative"]),
+        (Some(0), &json!(true)),
+        "{green}"
+    );
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+
+    // (b) A single byte stops the proof.
+    fs::write(notes.join("session.md"), "two\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // (c) A new file is delivered content, and removing it returns the tree to its proof.
+    let (code, green) = receipt(&notes, &["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    fs::write(notes.join("new.md"), "n\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::remove_file(notes.join("new.md"))?;
+    f.ok(&["closable", "--row", "GB-001"])?;
+
+    // (d) A deleted delivered file stops it too.
+    fs::remove_file(notes.join("session.md"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // The same four cases on a Git checkout, where the index's stat cache used to be the verdict.
+    let dir = checkout(&f)?;
+    let (code, green) = receipt(&dir, &touched)?;
+    assert_eq!(
+        (code, &green["authoritative"], &green["vcs"]),
+        (Some(0), &json!(true), &json!("git")),
+        "{green}"
+    );
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+
+    fs::write(dir.join("a.txt"), "two\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::write(dir.join("new.txt"), "n\n")?;
+    let (code, green) = receipt(&dir, &["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    fs::write(dir.join("later.txt"), "l\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::remove_file(dir.join("a.txt"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    Ok(())
+}
+
+#[test]
 fn a_done_row_without_a_receipt_is_claimed_again_for_it_and_closes() -> Fallible {
     let f = Fixture::new("done-receipt")?;
     let (w, other) = (f.join("claude")?, f.join("hermes")?);
