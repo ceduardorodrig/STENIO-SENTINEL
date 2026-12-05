@@ -185,11 +185,76 @@ const FALLBACK_GPU_CONSUMERS: [&str; 7] = [
 /// Location of the GPU consumer allowlist, relative to the audit root.
 const GPU_CONSUMERS_REL_PATH: &str = "mnemocine/network/gpu-consumers.txt";
 
-/// Parses the GPU consumer data file: one consumer per line, lowercase,
-/// `#` comments and blank lines ignored, surrounding whitespace trimmed.
+/// Built-in fallback allowlist of LLM consumers (GB-172), used when the data
+/// file is missing, unreadable or empty. It MUST stay in sync with the seed of
+/// `mnemocine/network/llm-consumers.txt`; the file is the source of truth.
+const FALLBACK_LLM_CONSUMERS: [&str; 6] = [
+    "hl-infer",
+    "stenio-hub",
+    "steniobot",
+    "autopilot",
+    "sae-core",
+    "miracena",
+];
+
+/// Location of the LLM consumer allowlist, relative to the audit root.
+const LLM_CONSUMERS_REL_PATH: &str = "mnemocine/network/llm-consumers.txt";
+
+/// Workloads allowed to reach an external model provider without a gateway:
+/// the gateways themselves.
+const LLM_GATEWAYS: [&str; 2] = ["hl-infer", "stenio-hub"];
+
+/// External LLM provider endpoints. Naming one of them means the call goes to a
+/// vendor instead of the declared gateway, spending the owner's paid quota
+/// (`governance/opencode-models.md:561-567`).
+const EXTERNAL_LLM_PROVIDERS: [&str; 11] = [
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "openrouter.ai",
+    "api.deepseek.com",
+    "api.mistral.ai",
+    "api.groq.com",
+    "api.together.xyz",
+    "api.cohere.ai",
+    "api.perplexity.ai",
+    "opencode.ai",
+];
+
+/// Client configuration that proves a workload consumes a model. A credential
+/// alone is not a bypass — its base URL may point at the gateway — so these
+/// only establish usage; the provider host above establishes the bypass.
+const LLM_CLIENT_MARKERS: [&str; 13] = [
+    "openai_api_key",
+    "anthropic_api_key",
+    "openrouter_api_key",
+    "gemini_api_key",
+    "google_generative_ai_api_key",
+    "deepseek_api_key",
+    "groq_api_key",
+    "mistral_api_key",
+    "xai_api_key",
+    "perplexity_api_key",
+    "openai_base_url",
+    "anthropic_base_url",
+    "llm_gateway",
+];
+
+/// The `HOMELAB-LLM-GATEWAY` decision for one workload.
+#[derive(Debug, PartialEq)]
+enum LlmGatewayHit {
+    /// The workload names an external provider: the direct bypass.
+    DirectProvider(&'static str),
+    /// The workload consumes a model but is not a declared consumer.
+    Undeclared,
+}
+
+/// Parses an allowlist data file: one name per line, lowercase, `#` comments
+/// and blank lines ignored, surrounding whitespace trimmed. The GPU and LLM
+/// consumer files share this format.
 ///
 /// Pure (no filesystem access) so it is unit-testable in isolation.
-fn parse_gpu_consumers(content: &str) -> Vec<String> {
+fn parse_name_list(content: &str) -> Vec<String> {
     content
         .lines()
         .map(|line| line.trim())
@@ -198,48 +263,169 @@ fn parse_gpu_consumers(content: &str) -> Vec<String> {
         .collect()
 }
 
-/// The built-in list as owned strings, ready to be threaded into the audit.
-fn fallback_gpu_consumers() -> Vec<String> {
-    FALLBACK_GPU_CONSUMERS
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect()
+/// A built-in allowlist as owned strings, ready to be threaded into the audit.
+fn fallback_names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|name| (*name).to_string()).collect()
 }
 
-/// Resolves the GPU consumer allowlist **once per audit** from the data file,
-/// falling back to the built-in list when the file is missing, unreadable or
-/// empty.
+/// Resolves an allowlist **once per audit** from its data file, falling back to
+/// the built-in list when the file is missing, unreadable or empty.
 ///
-/// Registering a new consumer is a data edit in
-/// `mnemocine/network/gpu-consumers.txt`; the engine never needs to change. The
-/// audit never fails on a missing or malformed file.
-/// Resolve the GPU consumer allowlist from the vault data file, falling back to
-/// the built-in list. Public so callers auditing a different root (e.g. the NAS
-/// compose mirror) can resolve it from the vault and pass it down.
-pub fn load_gpu_consumers(repo_root: &Path) -> Vec<String> {
-    let path = repo_root.join(GPU_CONSUMERS_REL_PATH);
-    match fs::read_to_string(&path) {
+/// Registering a new consumer is a data edit; the engine never needs to change.
+/// The audit never fails on a missing or malformed file.
+fn load_allowlist(repo_root: &Path, rel_path: &str, fallback: &[&str]) -> Vec<String> {
+    match fs::read_to_string(repo_root.join(rel_path)) {
         Ok(content) => {
-            let parsed = parse_gpu_consumers(&content);
+            let parsed = parse_name_list(&content);
             if parsed.is_empty() {
-                fallback_gpu_consumers()
+                fallback_names(fallback)
             } else {
                 parsed
             }
         }
-        Err(_) => fallback_gpu_consumers(),
+        Err(_) => fallback_names(fallback),
     }
 }
 
-/// A service may hold the GPU only if it is a registered consumer (see
-/// mnemocine/services/hl-infer.md). Matching stays case-insensitive substring,
-/// now against the resolved allowlist rather than a hardcoded constant. A NEW
-/// service that claims the device is the drift this rule exists to catch.
-fn is_registered_gpu_consumer(service_name: &str, allowed: &[String]) -> bool {
-    let name = service_name.to_lowercase();
+/// Resolve the GPU consumer allowlist from the vault data file, falling back to
+/// the built-in list. Public so callers auditing a different root (e.g. the NAS
+/// compose mirror) can resolve it from the vault and pass it down.
+pub fn load_gpu_consumers(repo_root: &Path) -> Vec<String> {
+    load_allowlist(repo_root, GPU_CONSUMERS_REL_PATH, &FALLBACK_GPU_CONSUMERS)
+}
+
+/// Resolve the LLM consumer allowlist (GB-172) from the vault data file,
+/// falling back to the built-in list.
+pub fn load_llm_consumers(repo_root: &Path) -> Vec<String> {
+    load_allowlist(repo_root, LLM_CONSUMERS_REL_PATH, &FALLBACK_LLM_CONSUMERS)
+}
+
+/// Case-insensitive substring match against a resolved allowlist. A NEW
+/// workload of the guarded class is the drift these rules exist to catch.
+fn matches_any(workload: &str, allowed: &[String]) -> bool {
+    let name = workload.to_lowercase();
     allowed
         .iter()
         .any(|allowed_name| name.contains(allowed_name.as_str()))
+}
+
+/// A service may hold the GPU only if it is a registered consumer (see
+/// mnemocine/services/hl-infer.md).
+fn is_registered_gpu_consumer(service_name: &str, allowed: &[String]) -> bool {
+    matches_any(service_name, allowed)
+}
+
+/// True when the workload is one of the declared LLM gateways.
+fn is_llm_gateway(workload: &str) -> bool {
+    let name = workload.to_lowercase();
+    LLM_GATEWAYS.iter().any(|gateway| name.contains(gateway))
+}
+
+/// The first external provider host named by `text`, if any.
+fn external_llm_provider(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    EXTERNAL_LLM_PROVIDERS
+        .iter()
+        .copied()
+        .find(|host| lower.contains(host))
+}
+
+/// True when `text` shows a model consumer: a provider host, a provider
+/// credential or a base-URL override. A gateway address alone does not count —
+/// routing through the gateway is what the rule wants, and a passing mention of
+/// `stenio-hub` in a comment is not a model call.
+fn mentions_llm_usage(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    EXTERNAL_LLM_PROVIDERS.iter().any(|m| lower.contains(m))
+        || LLM_CLIENT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Decides `HOMELAB-LLM-GATEWAY` for one workload. `None` means silence.
+///
+/// A declared consumer may use the gateway; it does not license a direct call,
+/// because the gateway is the single entry to a paid provider.
+fn llm_gateway_hit(workload: &str, text: &str, consumers: &[String]) -> Option<LlmGatewayHit> {
+    if is_llm_gateway(workload) {
+        return None;
+    }
+    if let Some(host) = external_llm_provider(text) {
+        return Some(LlmGatewayHit::DirectProvider(host));
+    }
+    if mentions_llm_usage(text) && !matches_any(workload, consumers) {
+        return Some(LlmGatewayHit::Undeclared);
+    }
+    None
+}
+
+/// Message and remediation shared by every surface of the rule.
+fn llm_gateway_message(workload: &str, hit: &LlmGatewayHit) -> (String, Option<String>) {
+    let remediation = "Route the call through the declared gateway (hl-infer / stenio-hub) and keep the provider credential there; a workload that only consumes the gateway is declared in mnemocine/network/llm-consumers.txt.";
+    match hit {
+        LlmGatewayHit::DirectProvider(host) => (
+            format!(
+                "Workload '{workload}' calls the external LLM provider '{host}' directly. The owner's paid quota is interactive use, so automation must not spend it: every model call goes through the declared gateway (hl-infer / stenio-hub)."
+            ),
+            Some(remediation.to_string()),
+        ),
+        LlmGatewayHit::Undeclared => (
+            format!(
+                "Workload '{workload}' consumes an LLM but is not a declared consumer in mnemocine/network/llm-consumers.txt."
+            ),
+            Some(remediation.to_string()),
+        ),
+    }
+}
+
+/// Line of the first marker that produced `hit`, for a report that points at
+/// the call instead of the top of the file.
+fn llm_marker_line(content: &str, hit: &LlmGatewayHit) -> usize {
+    content
+        .lines()
+        .position(|line| match hit {
+            LlmGatewayHit::DirectProvider(host) => line.to_lowercase().contains(host),
+            LlmGatewayHit::Undeclared => mentions_llm_usage(line),
+        })
+        .map(|index| index + 1)
+        .unwrap_or(1)
+}
+
+/// `HOMELAB-LLM-GATEWAY` for a systemd unit or a shell script: one file, one
+/// workload named after it.
+fn llm_gateway_file_violation(
+    workload: &str,
+    content: &str,
+    file_path: &str,
+    consumers: &[String],
+) -> Option<Violation> {
+    let hit = llm_gateway_hit(workload, content, consumers)?;
+    let (message, suggestion) = llm_gateway_message(workload, &hit);
+    let line_number = llm_marker_line(content, &hit);
+    let line = content
+        .lines()
+        .nth(line_number.saturating_sub(1))
+        .unwrap_or_default();
+    Some(Violation {
+        rule_id: "HOMELAB-LLM-GATEWAY".to_string(),
+        rule_name: "LLM Call Outside the Centralized Gateway".to_string(),
+        severity: Severity::Warning,
+        file_path: file_path.to_string(),
+        line_number,
+        snippet: mask_snippet(line),
+        message,
+        suggestion,
+    })
+}
+
+/// Text of a compose service that can carry a model endpoint or credential:
+/// image, command/entrypoint, environment and env_file.
+fn compose_service_text(service: &serde_yaml::Value) -> String {
+    let mut text = String::new();
+    for key in ["image", "command", "entrypoint", "environment", "env_file"] {
+        if let Some(value) = service.get(key) {
+            text.push_str(&serde_yaml::to_string(value).unwrap_or_default());
+        }
+    }
+    text
 }
 
 /// Systemd unit base name (strips `.service` / `.timer`).
@@ -375,7 +561,7 @@ pub fn compose_restart_cases() -> Vec<(String, bool)> {
     let bad = "services:\n  web:\n    image: x\n    restart: on-failure\n    healthcheck: {test: [CMD, true]}\n";
     let good = "services:\n  init:\n    image: x\n    restart: \"no\"\n  web:\n    image: x\n    restart: unless-stopped\n    healthcheck: {test: [CMD, true]}\n    depends_on:\n      init: {condition: service_completed_successfully}\n  job:\n    image: x\n    restart: \"no\"\n    profiles: [cold]\n";
     let fires = |text: &str| {
-        check_compose_file("fixture/compose.yml", text, &[])
+        check_compose_file("fixture/compose.yml", text, &[], &[])
             .iter()
             .any(|v| v.rule_id == "INFRA-COMPOSE-RESTART-POLICY")
     };
@@ -385,7 +571,12 @@ pub fn compose_restart_cases() -> Vec<(String, bool)> {
     ]
 }
 
-fn check_compose_file(path_str: &str, content: &str, gpu_consumers: &[String]) -> Vec<Violation> {
+fn check_compose_file(
+    path_str: &str,
+    content: &str,
+    gpu_consumers: &[String],
+    llm_consumers: &[String],
+) -> Vec<Violation> {
     let mut violations = Vec::new();
     let mirror_info = parse_mirror_path(path_str);
     let display_path = if let Some((host, rel_path)) = mirror_info {
@@ -610,6 +801,22 @@ fn check_compose_file(path_str: &str, content: &str, gpu_consumers: &[String]) -
                         ));
                     }
 
+                    // LLM single gateway (GB-172): a workload reaches a model
+                    // only through the declared gateway (hl-infer / stenio-hub).
+                    // A vendor endpoint named here is the paid quota being spent
+                    // outside the arbitration point.
+                    let service_text = compose_service_text(svc_val);
+                    if let Some(hit) = llm_gateway_hit(svc_name, &service_text, llm_consumers) {
+                        let (message, suggestion) = llm_gateway_message(svc_name, &hit);
+                        findings.push((
+                            "HOMELAB-LLM-GATEWAY",
+                            "LLM Call Outside the Centralized Gateway",
+                            Severity::Warning,
+                            message,
+                            suggestion,
+                        ));
+                    }
+
                     // Single materialization point for every structural finding
                     // of this service (keeps the emission DRY).
                     for (rule_id, rule_name, severity, message, suggestion) in findings {
@@ -663,7 +870,11 @@ fn check_compose_file(path_str: &str, content: &str, gpu_consumers: &[String]) -
 /// where the compose hygiene rules matter but the `SEC-*` rules do not: the mirror
 /// is captured content, not our authored tree (see `audit_infrastructure` for the
 /// `code_debt` rationale).
-pub fn audit_compose_dir(root: &Path, gpu_consumers: &[String]) -> InfraReport {
+pub fn audit_compose_dir(
+    root: &Path,
+    gpu_consumers: &[String],
+    llm_consumers: &[String],
+) -> InfraReport {
     let mut report = InfraReport {
         total_files_scanned: 0,
         messages: Vec::new(),
@@ -702,9 +913,12 @@ pub fn audit_compose_dir(root: &Path, gpu_consumers: &[String]) -> InfraReport {
             continue;
         };
         report.total_files_scanned += 1;
-        report
-            .violations
-            .extend(check_compose_file(&path_str, &content, &gpu_consumers));
+        report.violations.extend(check_compose_file(
+            &path_str,
+            &content,
+            gpu_consumers,
+            llm_consumers,
+        ));
     }
 
     report
@@ -1295,6 +1509,7 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
 
     // Resolved once for the whole audit and threaded into every compose check.
     let gpu_consumers = load_gpu_consumers(root);
+    let llm_consumers = load_llm_consumers(root);
 
     let mut walker = WalkBuilder::new(root);
     walker.hidden(false).git_ignore(true);
@@ -1407,7 +1622,12 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
         if is_compose {
             scanned_count += 1;
             if let Ok(content) = fs::read_to_string(&path) {
-                violations.extend(check_compose_file(&path_str, &content, &gpu_consumers));
+                violations.extend(check_compose_file(
+                    &path_str,
+                    &content,
+                    &gpu_consumers,
+                    &llm_consumers,
+                ));
             }
         }
 
@@ -1444,6 +1664,21 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                     violations.push(violation);
                 }
 
+                // HOMELAB-LLM-GATEWAY (GB-172): a unit that names an external
+                // model provider — or consumes one without being declared —
+                // bypasses the declared gateway.
+                if code_debt
+                    && !path_str.contains("/golden/")
+                    && let Some(violation) = llm_gateway_file_violation(
+                        unit_base_name(file_name),
+                        &content,
+                        &path_str,
+                        &llm_consumers,
+                    )
+                {
+                    violations.push(violation);
+                }
+
                 // ── 4. WordPress Hardening Guard (SEC-WORDPRESS-HARDENING) ────
                 if file_name == "wp-config.php" {
                     if !content.contains("DISALLOW_FILE_EDIT")
@@ -1469,6 +1704,20 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
         if file_name.ends_with(".sh") {
             scanned_count += 1;
             if let Ok(content) = fs::read_to_string(&path) {
+                // HOMELAB-LLM-GATEWAY (GB-172): a script that calls a model
+                // provider directly spends the owner's paid quota outside the
+                // declared gateway. `code_debt` keeps third-party trees out.
+                if code_debt && !path_str.contains("/golden/") {
+                    let workload = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or_default();
+                    if let Some(violation) =
+                        llm_gateway_file_violation(workload, &content, &path_str, &llm_consumers)
+                    {
+                        violations.push(violation);
+                    }
+                }
                 if !content.contains("set -euo pipefail") && !content.contains("set -e") {
                     violations.push(Violation {
                         rule_id: "INFRA-BASH-STRICT".to_string(),
@@ -1694,17 +1943,59 @@ services:
             .any(|violation| violation.rule_id == "HOMELAB-GPU-UNIFIED")
     }
 
-    /// The built-in allowlist, threaded into the compose check like a real audit.
-    fn allowed() -> Vec<String> {
-        fallback_gpu_consumers()
+    fn llm_gateway(violations: &[Violation]) -> bool {
+        violations
+            .iter()
+            .any(|violation| violation.rule_id == "HOMELAB-LLM-GATEWAY")
     }
+
+    /// The built-in allowlists, threaded into the compose check like a real audit.
+    fn allowed() -> Vec<String> {
+        fallback_names(&FALLBACK_GPU_CONSUMERS)
+    }
+
+    fn llm_allowed() -> Vec<String> {
+        fallback_names(&FALLBACK_LLM_CONSUMERS)
+    }
+
+    /// A declared consumer that reaches the model through the gateway.
+    const LLM_DECLARED_VIA_GATEWAY: &str = r#"
+services:
+  steniobot:
+    image: steniobot:latest
+    restart: unless-stopped
+    environment:
+      HL_INFER_URL: http://hl-infer:9095
+      OPENAI_API_KEY: ${STENIOBOT_LLM_KEY}
+"#;
+
+    /// A model consumer nobody declared in the data file.
+    const LLM_UNDECLARED_CONSUMER: &str = r#"
+services:
+  rogue-worker:
+    image: rogue-worker:latest
+    restart: unless-stopped
+    environment:
+      - OPENAI_API_KEY=${ROGUE_KEY}
+"#;
+
+    /// A declared consumer that calls the vendor instead of the gateway.
+    const LLM_DIRECT_PROVIDER: &str = r#"
+services:
+  steniobot:
+    image: steniobot:latest
+    restart: unless-stopped
+    environment:
+      - LLM_URL=https://api.openai.com/v1/chat/completions
+"#;
 
     #[test]
     fn flags_a_new_gpu_claim() {
         assert!(gpu_unified(&check_compose_file(
             "compose.yml",
             ROGUE,
-            &allowed()
+            &allowed(),
+            &llm_allowed()
         )));
     }
 
@@ -1713,7 +2004,8 @@ services:
         assert!(!gpu_unified(&check_compose_file(
             "compose.yml",
             REGISTERED,
-            &allowed()
+            &allowed(),
+            &llm_allowed()
         )));
     }
 
@@ -1722,12 +2014,14 @@ services:
         assert!(gpu_unified(&check_compose_file(
             "compose.yml",
             DEPLOY_DEVICES,
-            &allowed()
+            &allowed(),
+            &llm_allowed()
         )));
         assert!(gpu_unified(&check_compose_file(
             "compose.yml",
             ENV_CLAIM,
-            &allowed()
+            &allowed(),
+            &llm_allowed()
         )));
     }
 
@@ -1742,7 +2036,8 @@ services:
         assert!(!gpu_unified(&check_compose_file(
             "compose.yml",
             plain,
-            &allowed()
+            &allowed(),
+            &llm_allowed()
         )));
     }
 
@@ -1757,7 +2052,7 @@ hl-infer
 	ollama
 ";
         assert_eq!(
-            parse_gpu_consumers(raw),
+            parse_name_list(raw),
             vec![
                 "hl-infer".to_string(),
                 "steniorec".to_string(),
@@ -1770,23 +2065,26 @@ hl-infer
     fn data_file_consumer_is_not_flagged_and_unknown_claim_is() {
         // A list parsed from the data file (not the built-in fallback) governs
         // the rule exactly like the resolved audit list would.
-        let consumers = parse_gpu_consumers("# custom\ncustom-worker\n");
+        let consumers = parse_name_list("# custom\ncustom-worker\n");
         assert!(!gpu_unified(&check_compose_file(
             "compose.yml",
             CUSTOM_CONSUMER,
-            &consumers
+            &consumers,
+            &llm_allowed()
         )));
         assert!(gpu_unified(&check_compose_file(
             "compose.yml",
             ROGUE,
-            &consumers
+            &consumers,
+            &llm_allowed()
         )));
     }
 
     #[test]
     fn missing_file_falls_back_to_the_builtin_list() {
         let missing = Path::new("/nonexistent/stenio-gpu-consumers-do-not-create");
-        assert_eq!(load_gpu_consumers(missing), fallback_gpu_consumers());
+        assert_eq!(load_gpu_consumers(missing), allowed());
+        assert_eq!(load_llm_consumers(missing), llm_allowed());
     }
 
     #[test]
@@ -1811,6 +2109,103 @@ hl-infer
         assert_eq!(
             resolved,
             vec!["hl-infer".to_string(), "data-only-consumer".to_string()]
+        );
+    }
+
+    /// A declared consumer that reaches the model through the gateway is silent.
+    #[test]
+    fn declared_consumer_via_the_gateway_is_silent() {
+        assert!(!llm_gateway(&check_compose_file(
+            "compose.yml",
+            LLM_DECLARED_VIA_GATEWAY,
+            &allowed(),
+            &llm_allowed()
+        )));
+    }
+
+    /// A model consumer nobody declared is the drift, reported as a Warning.
+    #[test]
+    fn undeclared_consumer_is_flagged_as_a_warning() {
+        let violations = check_compose_file(
+            "compose.yml",
+            LLM_UNDECLARED_CONSUMER,
+            &allowed(),
+            &llm_allowed(),
+        );
+        let finding = violations
+            .iter()
+            .find(|violation| violation.rule_id == "HOMELAB-LLM-GATEWAY")
+            .expect("the undeclared consumer must be reported");
+        assert!(matches!(finding.severity, Severity::Warning));
+        assert!(finding.message.contains("not a declared consumer"));
+    }
+
+    /// A vendor endpoint is reported even for a declared consumer: the gateway
+    /// is the single entry to the paid quota.
+    #[test]
+    fn direct_provider_is_flagged_even_when_declared() {
+        let violations = check_compose_file(
+            "compose.yml",
+            LLM_DIRECT_PROVIDER,
+            &allowed(),
+            &llm_allowed(),
+        );
+        let finding = violations
+            .iter()
+            .find(|violation| violation.rule_id == "HOMELAB-LLM-GATEWAY")
+            .expect("the direct call must be reported");
+        assert!(finding.message.contains("api.openai.com"));
+    }
+
+    /// The gateway itself is the one workload allowed to name a provider.
+    #[test]
+    fn the_gateway_may_name_a_provider_directly() {
+        let compose = r#"
+services:
+  hl-infer:
+    image: hl-infer:local
+    restart: unless-stopped
+    environment:
+      - UPSTREAM=https://api.anthropic.com
+"#;
+        assert!(!llm_gateway(&check_compose_file(
+            "compose.yml",
+            compose,
+            &allowed(),
+            &llm_allowed()
+        )));
+    }
+
+    /// The same decision governs systemd units and shell scripts.
+    #[test]
+    fn units_and_scripts_carry_the_rule() {
+        let unit = "[Service]\nEnvironment=OPENAI_BASE_URL=https://api.openai.com/v1\n";
+        let finding = llm_gateway_file_violation(
+            "hl-autopilot-run",
+            unit,
+            "provisioning/systemd/hl-autopilot-run.service",
+            &llm_allowed(),
+        )
+        .expect("a unit naming a provider must be reported");
+        assert!(matches!(finding.severity, Severity::Warning));
+        assert_eq!(finding.line_number, 2);
+
+        let direct = "#!/bin/bash\nset -euo pipefail\ncurl -s https://openrouter.ai/api/v1\n";
+        assert!(
+            llm_gateway_file_violation("hl-autopilot-run", direct, "scripts/a.sh", &llm_allowed())
+                .is_some()
+        );
+
+        // A credential proves a model client; the gateway address says where it
+        // is pointed, so a passing mention of the gateway alone never fires.
+        let keyed = "#!/bin/bash\nset -euo pipefail\nexport OPENAI_API_KEY=$KEY\ncurl -s http://hl-infer:9095/v1/chat\n";
+        assert!(
+            llm_gateway_file_violation("hl-steniobot-sync", keyed, "scripts/b.sh", &llm_allowed())
+                .is_none()
+        );
+        assert!(
+            llm_gateway_file_violation("hl-rogue-sync", keyed, "scripts/c.sh", &llm_allowed())
+                .is_some()
         );
     }
 
