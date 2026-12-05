@@ -123,6 +123,17 @@ fn run_frappe(req: &Request, config: &SteniocheckConfig) -> Result<Vec<Violation
     Ok(violations)
 }
 
+/// Keeps the findings that name a file the base revision changed. `--diff` judges what changed;
+/// pre-existing findings elsewhere must not turn a one-line edit into a blocked turn.
+fn retain_changed(found: &mut Vec<Violation>, repo: &Path, changed: &[PathBuf]) {
+    found.retain(|v| {
+        changed.iter().any(|c| {
+            let name = c.strip_prefix(repo).unwrap_or(c);
+            Path::new(&v.file_path).ends_with(name)
+        })
+    });
+}
+
 pub fn run(req: &Request) -> Result<Outcome, String> {
     let prepared = prepare(req)?;
     run_prepared(req, prepared)
@@ -544,16 +555,8 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         let mut found = shell::audit(repo);
         found.extend(lockparity::audit(repo));
         if let Some(base) = diff_target {
-            let changed = match gitfiles::changed(repo, base) {
-                Ok(files) => files,
-                Err(e) => return Err(e),
-            };
-            found.retain(|v| {
-                changed.iter().any(|c| {
-                    let name = c.strip_prefix(repo).unwrap_or(c);
-                    Path::new(&v.file_path).ends_with(name)
-                })
-            });
+            let changed = gitfiles::changed(repo, base)?;
+            retain_changed(&mut found, repo, &changed);
         }
         report.violations.extend(found);
     }
@@ -698,12 +701,7 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         if let Some(base) = diff_target {
             let repo = dependabot::repo_root(&req.path, &scan_target);
             let changed = gitfiles::changed(repo, base)?;
-            found.retain(|v| {
-                changed.iter().any(|c| {
-                    let name = c.strip_prefix(repo).unwrap_or(c);
-                    Path::new(&v.file_path).ends_with(name)
-                })
-            });
+            retain_changed(&mut found, repo, &changed);
         }
         report.violations.extend(found);
     }
