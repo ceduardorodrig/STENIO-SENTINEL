@@ -147,6 +147,18 @@ authoritative replay receipt...`), so a body of text can never close a row on it
 archive refuses with `outside_engine` and names `stenio backlog adopt`, the owner's repair. The
 closing note cites the merge commit and the archive row carries the date.
 
+**An open row whose state changed is corrected in place, never archived.** When a blocker is
+resolved, work starts or a row is proven unblocked, the State cell is the fact to record — not a
+close:
+
+    stenio backlog set-state <ID> --state open|in-progress|blocked --note "<why>" [--dry-run]
+
+It rewrites only that cell, keeps the row and its `pending:` entry in `backlog.md`, and records one
+`backlog_write` event, so `stenio backlog verify` stays `same`. `--note` is mandatory and is printed
+in the report; `in-progress` is written as `in progress`. A closed state is refused here:
+`stenio backlog close --state` accepts only `resolved` or `discarded`, and refuses any other value
+before touching a row. `backlog note` remains append-only and never touches State.
+
 **Blind diff review (Goldfish, GB-522).** An ordinary pull request can also carry a review receipt
 from a reviewer that sees only the diff:
 

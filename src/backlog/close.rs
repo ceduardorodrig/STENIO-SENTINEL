@@ -376,7 +376,12 @@ pub fn apply(plan: &Plan) -> Result<(), String> {
 struct CloseArgs {
     /// Ids that share --state and --note, e.g. GB-008 GB-138
     ids: Vec<String>,
-    #[arg(long, default_value = "resolved", help = "resolved or discarded")]
+    #[arg(
+        long,
+        default_value = "resolved",
+        value_parser = ["resolved", "discarded"],
+        help = "resolved or discarded (an active state belongs to `stenio backlog set-state`)"
+    )]
     state: String,
     #[arg(
         long,
