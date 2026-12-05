@@ -9,6 +9,13 @@
 //! Baseline entries are `path` (accepts any number of findings, reported as unbounded) or
 //! `path count=N` (accepts at most N findings, so a new secret added to an already accepted file
 //! fails). `--history` also judges every commit of the repository (see [`history`]).
+//!
+//! GB-313: a test file that must carry a fake credential declares itself with a header comment
+//! `# stenio:synthetic-fixture reason="..."`. The declaration is honoured **only** when a path
+//! segment of the file is `tests/`, `fixtures/` or `examples/`; anywhere else it is refused and the
+//! run fails, so declaring a production file synthetic can never be the cheap way out. It excuses
+//! the SEC-PLAINTEXT-SECRET class (a) and (b) for that file only — the credential-shaped path rule
+//! (c) stays absolute, and the declaration is invisible to `--history` (that list is commits).
 
 mod history;
 
@@ -22,6 +29,25 @@ const MAX_FILE_BYTES: u64 = 1_048_576;
 const SCANNED_EXTENSIONS: &[&str] = &[
     "yml", "yaml", "env", "json", "sh", "conf", "service", "md", "php", "htaccess", "pem", "key",
 ];
+
+/// Header token that declares a file as a synthetic fixture (GB-313).
+const FIXTURE_MARKER: &str = "stenio:synthetic-fixture";
+/// The declaration must sit in the header: a marker buried in the body is not a declaration.
+const MARKER_HEADER_LINES: usize = 10;
+/// Roots where a declaration is honoured, matched on whole path segments: a nested test tree
+/// (`provisioning/tests/x.sh`) qualifies, `contest/` and `src/fixtures.rs` do not.
+const FIXTURE_ROOTS: &[&str] = &["tests", "fixtures", "examples"];
+
+/// What the header of a scanned file declares (GB-313).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Declaration {
+    /// No marker in the header: the file is judged exactly as before.
+    None,
+    /// `stenio:synthetic-fixture reason="..."`, honoured only under a [`FIXTURE_ROOTS`] segment.
+    Declared,
+    /// Marker without a non-empty `reason=`: refused, so a typo never becomes a silent no-op.
+    Malformed,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -136,32 +162,72 @@ fn read_baseline(path: &Path) -> Result<Baseline, String> {
         .collect())
 }
 
-/// Lines (1-based) of `rel` with a SEC-PLAINTEXT-SECRET finding; values are dropped here.
-fn finding_lines(repo: &Path, rel: &str) -> Vec<usize> {
+/// True when a whole path segment of `rel` is a fixture root (GB-313).
+pub fn under_fixture_root(rel: &str) -> bool {
+    rel.split('/')
+        .any(|segment| FIXTURE_ROOTS.contains(&segment))
+}
+
+/// Value of `reason=` in `rest`, quotes stripped; `None` when the key is absent.
+fn reason_after(rest: &str) -> Option<String> {
+    let (_, value) = rest.split_once("reason=")?;
+    let value = value.trim();
+    let quoted = |q: char| {
+        value
+            .strip_prefix(q)
+            .and_then(|s| s.split_once(q))
+            .map(|(v, _)| v)
+    };
+    let value = quoted('"').or_else(|| quoted('\'')).unwrap_or(value);
+    Some(value.trim().to_string())
+}
+
+/// Declaration carried by the header of `content`; only a comment line counts (GB-313).
+pub fn declaration(content: &str) -> Declaration {
+    for line in content.lines().take(MARKER_HEADER_LINES) {
+        let trimmed = line.trim_start();
+        if !(trimmed.starts_with('#') || trimmed.starts_with("//")) {
+            continue;
+        }
+        let Some((_, rest)) = line.split_once(FIXTURE_MARKER) else {
+            continue;
+        };
+        return match reason_after(rest) {
+            Some(reason) if !reason.is_empty() => Declaration::Declared,
+            _ => Declaration::Malformed,
+        };
+    }
+    Declaration::None
+}
+
+/// Finding lines (1-based) and header declaration of `rel`; values are dropped here.
+fn scan_file(repo: &Path, rel: &str) -> (Vec<usize>, Declaration) {
     let p = repo.join(rel);
     // Same file types the engine's infrastructure audit reads: source code (`*.rs`, `*.py`) is
     // out of scope for SEC-PLAINTEXT-SECRET and would only add identifier noise.
     let ext = crate::rule::effective_extension(&p);
     if !SCANNED_EXTENSIONS.contains(&ext.as_str()) {
-        return Vec::new();
+        return (Vec::new(), Declaration::None);
     }
     let Ok(meta) = std::fs::symlink_metadata(&p) else {
-        return Vec::new();
+        return (Vec::new(), Declaration::None);
     };
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return Vec::new();
+        return (Vec::new(), Declaration::None);
     }
     let Ok(content) = std::fs::read_to_string(&p) else {
-        return Vec::new();
+        return (Vec::new(), Declaration::None);
     };
+    // Templates are skipped whole; a marker there would excuse nothing, so it is not read.
     if rel.contains(".template") || rel.contains(".example") || rel.contains("templates/") {
-        return Vec::new();
+        return (Vec::new(), Declaration::None);
     }
     let sops_doc = content.contains("sops:") && content.contains("mac:");
-    crate::infra::plaintext_secret_violations(rel, &content, sops_doc)
+    let hits = crate::infra::plaintext_secret_violations(rel, &content, sops_doc)
         .into_iter()
         .map(|v| v.line_number)
-        .collect()
+        .collect();
+    (hits, declaration(&content))
 }
 
 pub fn evaluate(repo: &Path, baseline: &Baseline) -> Result<GuardReport, String> {
@@ -171,10 +237,37 @@ pub fn evaluate(repo: &Path, baseline: &Baseline) -> Result<GuardReport, String>
     let mut fails = 0usize;
     let base_name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let mut findings = std::collections::BTreeMap::new();
+    let mut declarations = std::collections::BTreeMap::new();
     for rel in &tracked {
-        let hits = finding_lines(repo, rel);
+        let (hits, decl) = scan_file(repo, rel);
         if !hits.is_empty() {
             findings.insert(rel.clone(), hits);
+        }
+        if decl != Declaration::None {
+            declarations.insert(rel.clone(), decl);
+        }
+    }
+    // GB-313: a declaration is honoured only under a fixture root; elsewhere it is a finding of its
+    // own and the file keeps every SEC-PLAINTEXT-SECRET hit it would have had.
+    let mut excused: BTreeSet<String> = BTreeSet::new();
+    for (rel, decl) in &declarations {
+        match decl {
+            Declaration::Malformed => {
+                fails += 1;
+                lines.push(format!(
+                    "FAIL (e) synthetic-fixture declaration without a reason=: {rel}"
+                ));
+            }
+            Declaration::Declared if !under_fixture_root(rel) => {
+                fails += 1;
+                lines.push(format!(
+                    "FAIL (e) synthetic-fixture declaration outside tests/, fixtures/, examples/: {rel}"
+                ));
+            }
+            Declaration::Declared => {
+                excused.insert(rel.clone());
+            }
+            Declaration::None => {}
         }
     }
     let accepted = |rel: &str, n: usize| match baseline.get(rel) {
@@ -183,6 +276,13 @@ pub fn evaluate(repo: &Path, baseline: &Baseline) -> Result<GuardReport, String>
         None => false,
     };
     for (rel, hits) in &findings {
+        if excused.contains(rel) {
+            lines.push(format!(
+                "info (e) declared synthetic fixture, {} finding(s) excused: {rel}",
+                hits.len()
+            ));
+            continue;
+        }
         if accepted(rel, hits.len()) {
             continue;
         }
@@ -212,7 +312,8 @@ pub fn evaluate(repo: &Path, baseline: &Baseline) -> Result<GuardReport, String>
     let mut harmless = 0usize;
     for rel in &ignored {
         let cred = credential_shaped_name(&base_name(rel));
-        let leaks = findings.get(rel).is_some_and(|h| !accepted(rel, h.len()));
+        let leaks =
+            !excused.contains(rel) && findings.get(rel).is_some_and(|h| !accepted(rel, h.len()));
         if cred || leaks {
             fails += 1;
             lines.push(format!(
@@ -344,7 +445,11 @@ fn fixture(tag: &str, files: &[(&str, &str)], ignore_after: Option<&str>) -> Pat
     let _ = std::fs::create_dir_all(&dir);
     git(&dir, &["init", "-q"]);
     for (n, c) in files {
-        let _ = std::fs::write(dir.join(n), c);
+        let p = dir.join(n);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, c);
     }
     git(&dir, &["add", "-A"]);
     git(&dir, &["commit", "-q", "-m", "x"]);
@@ -416,6 +521,32 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         &["a.conf count=1"],
     );
     let c3 = judge(&fixture("j", &[("a.conf", &two)], None), &["a.conf"]);
+    // GB-313: a declared synthetic fixture is green under tests/, refused in the production tree.
+    let declared = format!(
+        "# stenio:synthetic-fixture reason=\"fake DB password asserted by the checkout test\"\n{secret}"
+    );
+    let d1 = judge(
+        &fixture("l", &[("tests/fixtures/checkout.conf", &declared)], None),
+        &[],
+    );
+    let d2 = judge(
+        &fixture("m", &[("src/checkout.conf", &declared)], None),
+        &[],
+    );
+    let d3 = judge(
+        &fixture("n", &[("tests/fixtures/checkout.conf", &secret)], None),
+        &[],
+    );
+    let no_reason = format!("# stenio:synthetic-fixture\n{secret}");
+    let d4 = judge(
+        &fixture("o", &[("tests/checkout.conf", &no_reason)], None),
+        &[],
+    );
+    // The declaration never excuses (c): a credential-shaped name stays red even under tests/.
+    let d5 = judge(
+        &fixture("p", &[("tests/fixtures/app.env", &declared)], None),
+        &[],
+    );
     // History: a secret removed from the tree stays in the log until its commit:path is accepted.
     let hist = fixture("k", &[("old.conf", &secret), ("x.env", "A=1\n")], None);
     let _ = std::fs::remove_file(hist.join("old.conf"));
@@ -463,6 +594,8 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         && !leaks_value(&r2)
         && !leaks_value(&r3)
         && !leaks_value(&c2)
+        && !leaks_value(&d1)
+        && !leaks_value(&d2)
         && with_history.as_ref().is_some_and(|r| !leaks_value(r));
     vec![
         (
@@ -476,6 +609,34 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         (
             "secrets-guard: bare baseline entry still accepts, reported unbounded".to_string(),
             c3.fails == 0 && has(&c3, "unbounded, pin it with count=2"),
+        ),
+        (
+            "secrets-guard: declared fixture under tests/ passes without a baseline".to_string(),
+            d1.fails == 0
+                && has(&d1, "declared synthetic fixture")
+                && d1
+                    .lines
+                    .last()
+                    .is_some_and(|l| l.starts_with("stenio: PASS secrets-guard")),
+        ),
+        (
+            "secrets-guard: the same declaration under src/ is refused and fails (a)+(e)"
+                .to_string(),
+            d2.fails == 2
+                && has(&d2, "(e) synthetic-fixture declaration outside")
+                && has(&d2, "(a)"),
+        ),
+        (
+            "secrets-guard: no declaration, same fixture path, fails as before".to_string(),
+            d3.fails == 1 && has(&d3, "(a)") && !has(&d3, "declared synthetic fixture"),
+        ),
+        (
+            "secrets-guard: declaration without a reason= is refused".to_string(),
+            d4.fails == 2 && has(&d4, "without a reason=") && has(&d4, "(a)"),
+        ),
+        (
+            "secrets-guard: a declared credential-shaped fixture still fails (c)".to_string(),
+            d5.fails == 1 && has(&d5, "(c)") && !has(&d5, "(a)"),
         ),
         (
             "secrets-guard: deleted secret invisible without --history".to_string(),
