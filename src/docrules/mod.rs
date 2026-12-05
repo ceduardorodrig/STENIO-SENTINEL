@@ -227,6 +227,43 @@ pub fn finding(
     }
 }
 
+/// The output of one document rule: what it writes through, in one place.
+///
+/// A rule that built its own `finding` call carried the file, line and severity plumbing in
+/// every branch (and the same six lines grew in a dozen rules). Through here a violation is
+/// still built by [`finding`] alone, and a rule names only path, line, severity and message.
+pub struct Report<'a> {
+    out: &'a mut Vec<Violation>,
+    explain: &'a RuleExplanation,
+    ctx: &'a Ctx,
+}
+
+impl<'a> Report<'a> {
+    pub fn new(out: &'a mut Vec<Violation>, explain: &'a RuleExplanation, ctx: &'a Ctx) -> Self {
+        Report { out, explain, ctx }
+    }
+
+    /// One violation at the line whose 0-based index in the document is `idx`.
+    pub fn at(
+        &mut self,
+        path: &Path,
+        idx: usize,
+        line: &str,
+        severity: Severity,
+        message: impl Into<String>,
+    ) {
+        let file = self.ctx.display(path);
+        self.out.push(finding(
+            self.explain,
+            severity,
+            file,
+            idx + 1,
+            line,
+            message.into(),
+        ));
+    }
+}
+
 /// `(index, line)` of the prose: YAML frontmatter and fenced code blocks are skipped.
 pub fn prose_lines(content: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
@@ -347,15 +384,21 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     RULES.iter().flat_map(|r| (r.self_test)()).collect()
 }
 
+/// The names of the cases of `cases` that did not hold.
+#[cfg(test)]
+pub fn failed_cases(cases: Vec<(String, bool)>) -> Vec<String> {
+    cases
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| name)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn every_document_rule_is_red_on_its_broken_fixture_and_green_on_the_good_one() {
-        let failed: Vec<String> = super::self_test_cases()
-            .into_iter()
-            .filter(|(_, ok)| !ok)
-            .map(|(name, _)| name)
-            .collect();
+        let failed = super::failed_cases(super::self_test_cases());
         assert!(failed.is_empty(), "failed cases: {failed:?}");
     }
 }

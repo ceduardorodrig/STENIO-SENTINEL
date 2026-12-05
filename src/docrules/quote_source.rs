@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use regex::Regex;
 
 use super::sources::Sources;
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -50,8 +50,8 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     };
     let mut sources = Sources::new(ctx);
     let mut stems: Option<HashMap<String, usize>> = None;
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
-        let file = ctx.display(&path);
         let bases = Sources::declared_bases(&content);
         for (idx, line) in prose_lines(&content) {
             for c in quoted.captures_iter(line) {
@@ -83,17 +83,11 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                         .all(|part| hay.contains(part.trim_end_matches(['.', ','])))
                 });
                 if !found {
-                    out.push(finding(
-                        &RULE.explain,
-                        Severity::Warning,
-                        file.clone(),
-                        idx + 1,
-                        &c[0],
-                        format!(
-                            "line {first} of '{}' does not contain the quoted text",
-                            &c[2]
-                        ),
-                    ));
+                    let why = format!(
+                        "line {first} of '{}' does not contain the quoted text",
+                        &c[2]
+                    );
+                    report.at(&path, idx, &c[0], Severity::Warning, why);
                 }
             }
             for c in bare.captures_iter(line) {
@@ -109,17 +103,11 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                 });
                 let n = stems.get(&c[1].to_lowercase()).copied().unwrap_or(0);
                 if n >= 2 {
-                    out.push(finding(
-                        &RULE.explain,
-                        Severity::Warning,
-                        file.clone(),
-                        idx + 1,
-                        &c[0],
-                        format!(
-                            "'{}' names {n} documents in the vault; cite the path",
-                            &c[1]
-                        ),
-                    ));
+                    let why = format!(
+                        "'{}' names {n} documents in the vault; cite the path",
+                        &c[1]
+                    );
+                    report.at(&path, idx, &c[0], Severity::Warning, why);
                 }
             }
         }
