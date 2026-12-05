@@ -42,6 +42,7 @@ pub mod integrity;
 pub mod note;
 pub mod outside;
 pub mod queue_index;
+pub mod repair_text;
 pub mod set_state;
 #[cfg(test)]
 mod wave_tests;
