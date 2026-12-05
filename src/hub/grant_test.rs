@@ -460,8 +460,8 @@ fn g9_a_signature_made_for_something_else_is_refused() -> Outcome {
 
 /// A security key signature as OpenSSH builds it, with chosen presence flags.
 fn security_key(doc: &str, flags: u8) -> Result<(String, Proof), Box<dyn std::error::Error>> {
-    use p256::ecdsa::signature::Signer as _;
     use sha2::{Digest, Sha256};
+    use signature::Signer as _;
     use ssh_key::private::Ed25519Keypair;
     use ssh_key::public::{KeyData, SkEd25519};
     use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey, Signature, SshSig};
