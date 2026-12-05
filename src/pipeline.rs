@@ -473,12 +473,20 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
 
     // ── Live Docker log rotation (LOG-ROTATION-DRIFT, GB-550) ─────────────
     // A container's LogConfig is fixed when it is created, so neither the compose files nor
-    // `daemon.json` can answer this: only the live host can. `--fast` is the git-diff path and
-    // never reaches the network; a host that cannot be read is reported as not observed.
+    // `daemon.json` can answer this: only the live host can. The probe applies where the policy is
+    // declared in the tree — a fixture or another repository without the guide stays offline (the
+    // absence of the declaration is not a violation). `--fast` is the git-diff path, a sandbox
+    // cannot see a host, and a host that cannot be read is reported, never judged.
+    let declares_log_policy = req
+        .path
+        .join("mnemocine/guides/docker-log-rotation.md")
+        .is_file()
+        || scan_target.join("guides/docker-log-rotation.md").is_file();
     let log_drift_only = only_rule.filter(|r| r.eq_ignore_ascii_case(hostops::log_drift::RULE_ID));
     let in_sandbox = std::env::var_os(crate::isolate::IPC_ENV).is_some();
     let should_audit_log_drift = log_drift_only.is_some()
         || (is_homelab_active
+            && declares_log_policy
             && tag_lower.is_none()
             && only_rule.is_none()
             && !req.fast
