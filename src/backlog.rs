@@ -341,7 +341,8 @@ fn audit_queue(repo_root: &Path, base_dir: &Path, q: &Queue) -> BacklogReport {
             item.line,
         ));
         if CLOSED_STATES.contains(&item.state.as_str()) {
-            violations.push(state_violation(
+            push_state_mismatch(
+                &mut violations,
                 &active_display,
                 item,
                 format!(
@@ -352,7 +353,7 @@ fn audit_queue(repo_root: &Path, base_dir: &Path, q: &Queue) -> BacklogReport {
                     "Move the row to {} and drop its id from the document's `pending:` list.",
                     ARCHIVE_REL
                 ),
-            ));
+            );
         }
         violations.extend(check_forward(
             &q.prefix,
@@ -405,7 +406,8 @@ fn audit_queue(repo_root: &Path, base_dir: &Path, q: &Queue) -> BacklogReport {
             ARCHIVE_LAYOUT,
         ));
         if ACTIVE_STATES.contains(&item.state.as_str()) {
-            violations.push(state_violation(
+            push_state_mismatch(
+                &mut violations,
                 &archive_display,
                 item,
                 format!(
@@ -416,7 +418,7 @@ fn audit_queue(repo_root: &Path, base_dir: &Path, q: &Queue) -> BacklogReport {
                     "Move the row back to {} while the item is still open.",
                     BACKLOG_REL
                 ),
-            ));
+            );
         }
         // The Ref stays informational here — but it must still resolve.
         violations.extend(check_forward(
@@ -723,6 +725,17 @@ fn check_forward(
     found
 }
 
+/// Records one state mismatch of `item` against the document that holds it.
+fn push_state_mismatch(
+    out: &mut Vec<Violation>,
+    display: &str,
+    item: &Item,
+    message: String,
+    suggestion: String,
+) {
+    out.push(state_violation(display, item, message, suggestion));
+}
+
 fn state_violation(display: &str, item: &Item, message: String, suggestion: String) -> Violation {
     Violation {
         rule_id: "HOMELAB-BACKLOG-STATE".to_string(),
@@ -764,6 +777,18 @@ fn split_row(line: &str) -> Vec<String> {
 }
 
 /// Normalizes a header cell for comparison (`**Ref**` → `ref`).
+/// The normalised header of the table that governs `lines[at]`: the nearest one above the row.
+/// A row with no header above it is refused, because nothing can be written without one.
+fn governing_header(lines: &[String], at: usize, id: &str) -> Result<Vec<String>, String> {
+    lines[..at]
+        .iter()
+        .rev()
+        .map(|l| integrity::cells(l))
+        .find(|c| c.first().is_some_and(|f| normalize_header(f) == "id"))
+        .map(|c| c.iter().map(|h| normalize_header(h)).collect())
+        .ok_or_else(|| format!("{id}: no table header above the row; nothing written"))
+}
+
 fn normalize_header(cell: &str) -> String {
     cell.trim()
         .trim_matches(|c: char| c == '*' || c == '`' || c.is_whitespace())

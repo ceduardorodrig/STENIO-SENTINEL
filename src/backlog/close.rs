@@ -238,13 +238,7 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
             }
         };
         // The header that governs this row is the nearest one above it.
-        let active_header: Vec<String> = active[..at]
-            .iter()
-            .rev()
-            .map(|l| cells(l))
-            .find(|c| c.first().is_some_and(|f| normalize_header(f) == "id"))
-            .map(|c| c.iter().map(|h| normalize_header(h)).collect())
-            .ok_or_else(|| format!("{id}: no table header above the row; nothing written"))?;
+        let active_header = super::governing_header(active.as_slice(), at, id.as_str())?;
         let row = cells(&active[at]);
         if row.len() != active_header.len() {
             return Err(format!(

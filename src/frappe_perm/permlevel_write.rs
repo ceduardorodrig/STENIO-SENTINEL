@@ -1,7 +1,7 @@
 //! `FRAPPE-PERMLEVEL-WRITE-PARITY` (GB-186): an editable field above level 0 that no role can
 //! write is silently reset on save.
 
-use super::{Case, Rule, Tree, data_field, doctype_file, flag, int_of, str_of, viol};
+use super::{Case, Rule, Tree, doctype_file, flag, int_of};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -26,33 +26,27 @@ pub static RULE: Rule = Rule {
 };
 
 fn run(t: &Tree) -> Vec<Violation> {
-    let mut out = Vec::new();
-    for d in t.docs.iter().filter(|d| !d.is_child()) {
-        let writes = |level: i64| {
+    super::audit_permlevel_fields(&RULE, t, |d, f, name, level| {
+        let writes = |at: i64| {
             d.perms()
                 .iter()
-                .any(|p| int_of(p, "permlevel") == level && flag(p, "write"))
+                .any(|p| int_of(p, "permlevel") == at && flag(p, "write"))
         };
-        if !writes(0) {
-            continue; // nobody edits this DocType at all
+        // Nobody edits this DocType at all, so no level of it is silently lost.
+        if !writes(0) || level == 0 || flag(f, "read_only") || flag(f, "is_virtual") {
+            return None;
         }
-        for f in d.fields().iter().filter(|f| data_field(f)) {
-            let level = int_of(f, "permlevel");
-            if level == 0 || flag(f, "read_only") || flag(f, "is_virtual") || writes(level) {
-                continue;
-            }
-            let name = str_of(f, "fieldname");
-            out.push(viol(
-                &RULE,
-                &d.rel,
-                d.field_line(name),
-                &format!("{name} permlevel {level}"),
-                format!("`{}.{name}` is at permlevel {level} and no role has write=1 there: the field is silently read-only, a save restores the stored value.", d.name),
-                "Add write=1 to an approved level row, or mark the field read_only.",
-            ));
+        if writes(level) {
+            return None;
         }
-    }
-    out
+        Some((
+            format!(
+                "`{}.{name}` is at permlevel {level} and no role has write=1 there: the field is silently read-only, a save restores the stored value.",
+                d.name
+            ),
+            "Add write=1 to an approved level row, or mark the field read_only.",
+        ))
+    })
 }
 
 fn cases() -> Vec<Case> {
