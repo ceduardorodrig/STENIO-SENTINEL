@@ -4959,9 +4959,25 @@ fn rule_rehearsal_parity(c: &Ctx) -> Vec<Violation> {
 // GB-165/GB-214/GB-196: the order of the calls in the release orchestrator decides whether a
 // release number is spent on an offline check. The parsing lives in `release_order.rs`.
 
-/// The release script: `STENIO_FRAPPE_RELEASE`, `[frappe] release_file`, the two documented repo
-/// positions, then a bounded search from the app root and its parent (GB-230: real path first).
+/// The root of the git repository that contains `root` (the root itself included). `.git` is a
+/// directory in a normal checkout and a file in a linked worktree; both count.
+fn git_repo_root(root: &Path) -> Option<PathBuf> {
+    let real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    real.ancestors()
+        .find(|d| d.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// The release script: `STENIO_FRAPPE_RELEASE`, `[frappe] release_file`, then the documented
+/// positions at the app root and at the root of the git repository that contains it (GB-312).
+/// A `release.sh` nested under an ancestor (`docs/exemplo/`, `mut/`) is an example or a scratch
+/// copy of another tree, not this app's orchestrator, so it is never accepted.
 fn release_script(c: &Ctx) -> Option<PathBuf> {
+    const POSITIONS: [&str; 3] = [
+        "release.sh",
+        "scripts/release.sh",
+        "compose/frappe/scripts/release.sh",
+    ];
     let configured = std::env::var("STENIO_FRAPPE_RELEASE")
         .ok()
         .into_iter()
@@ -4976,15 +4992,12 @@ fn release_script(c: &Ctx) -> Option<PathBuf> {
             }
         })
         .collect();
-    candidates.push(c.root.join("scripts/release.sh"));
-    candidates.push(c.root.join("compose/frappe/scripts/release.sh"));
+    candidates.extend(POSITIONS.iter().map(|p| c.root.join(p)));
     if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(p);
     }
-    let accept = |p: &Path| read(p).contains("release-checks.sh");
-    ancestors(&c.root, 1)
-        .into_iter()
-        .find_map(|a| find_in(&a, "release.sh", 4, &accept))
+    let repo = git_repo_root(&c.root)?;
+    POSITIONS.iter().map(|p| repo.join(p)).find(|p| p.is_file())
 }
 
 fn rule_release_order(c: &Ctx) -> Vec<Violation> {
@@ -5049,13 +5062,23 @@ struct MoneyOperand {
     attribute: bool,
 }
 
-/// The operand grammar shared by both sides of a threshold comparison.
-const MONEY_OPERAND: &str = r"(?:(?:flt|float)\(\s*[^()]*\)|\(\s*[A-Za-z_][\w.]*\s+or\s+0(?:\.0)?\s*\)|[A-Za-z_][\w.]*\s+or\s+0(?:\.0)?|[A-Za-z_][\w.]*)";
+/// The operand grammar shared by both sides of a threshold comparison. A numeric coefficient
+/// (`2 * doc.price`) and a bare numeric literal (`5000 <= flt(doc.price)`) are part of the
+/// operand: the defect GB-311 was that the left side accepted neither, so a mirrored threshold
+/// hid the Currency field.
+const MONEY_OPERAND: &str = r"(?:(?:\d[\d_]*(?:\.\d+)?\s*\*\s*)?(?:(?:flt|float)\(\s*[^()]*\)|\(\s*[A-Za-z_][\w.]*\s+or\s+0(?:\.0)?\s*\)|[A-Za-z_][\w.]*\s+or\s+0(?:\.0)?|[A-Za-z_][\w.]*)|\d[\d_]*(?:\.\d+)?)";
 
 /// Reads one comparison side as a Currency field: `X`, `(X or 0)`, `flt(X)`, `flt(X or 0)`,
-/// `doc.X`, `self.X`.
+/// `doc.X`, `self.X`, and the same with a numeric coefficient (`2 * doc.X`).
 fn money_operand(expr: &str, currency: &BTreeSet<String>) -> Option<MoneyOperand> {
     let mut e = expr.trim();
+    // GB-311: the coefficient multiplies the amount; the field is what follows the `*`.
+    if let Some((coef, rest)) = e.split_once('*')
+        && coef.trim().replace('_', "").parse::<f64>().is_ok()
+        && !rest.contains('*')
+    {
+        e = rest.trim();
+    }
     let mut coerced = false;
     for wrapper in ["flt", "float"] {
         if let Some(rest) = e.strip_prefix(wrapper) {
@@ -7233,6 +7256,37 @@ mod tests {
         );
     }
 
+    /// GB-312: a `release.sh` nested in the repository that contains the app (`docs/exemplo/`)
+    /// is not the app's orchestrator. The tree is `<root>/app` with `<root>/.git`, so this is the
+    /// same repository — belonging to it is not enough; the script must sit at the app root or at
+    /// the repository root. A `release.sh` at the app root is still judged.
+    #[test]
+    fn release_script_ignores_a_copy_outside_the_app_root() {
+        let cfg = FrappeConfig {
+            app: Some("app".into()),
+            ..FrappeConfig::default()
+        };
+        let bad = "git push origin refs/tags/v1\nrelease-checks.sh\nbash rehearse.sh\n";
+        let outside = app_tree(vec![
+            (".git/HEAD", "ref: refs/heads/main\n".to_string()),
+            ("docs/exemplo/release.sh", bad.to_string()),
+        ]);
+        let got = audit_rule_with("rel-outside", &outside, "FRAPPE-RELEASE-ORDER", &cfg);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].severity, Severity::Warning);
+        assert!(
+            got[0].message.contains("No release script was found"),
+            "{}",
+            got[0].message
+        );
+
+        let inside = app_tree(vec![("release.sh", bad.to_string())]);
+        let got = audit_rule_with("rel-inside", &inside, "FRAPPE-RELEASE-ORDER", &cfg);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].severity, Severity::Error);
+        assert_eq!(got[0].line_number, 1);
+    }
+
     // ── FRAPPE-CURRENCY-THRESHOLD-UNSET ────────────────────────────────────
     // `Thing.price` is the only Currency of the tree; `code` is Data and `value` is a local
     // parameter, so the rule has to resolve the name against the DocType JSON to stay quiet.
@@ -7308,6 +7362,23 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(got[0].message.contains("`price`"), "{}", got[0].message);
         assert_eq!(got[0].line_number, 5);
+    }
+
+    /// GB-311: the mirrored form puts a number on the left (`5000 <= flt(doc.price)`), and the
+    /// coefficient rides on the money operand (`LIMIT <= 2 * doc.price`). Neither may hide the
+    /// Currency field the rule exists to find.
+    #[test]
+    fn currency_threshold_reads_a_number_on_the_left() {
+        let module = "LIMIT = 250000\n\n\ndef is_large(doc):\n\tif LIMIT <= 2 * doc.price:\n\t\treturn True\n\treturn False\n\n\ndef over_flat(doc):\n\tif 5000 <= flt(doc.price):\n\t\treturn True\n\treturn False\n";
+        let got = audit_rule(
+            "money-left",
+            &price_app(module),
+            "FRAPPE-CURRENCY-THRESHOLD-UNSET",
+        );
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].line_number, 5);
+        assert_eq!(got[1].line_number, 11);
+        assert!(got.iter().all(|v| v.message.contains("`price`")), "{got:?}");
     }
 
     // ── FRAPPE-PERMISSION-SCOPE ────────────────────────────────────────────
