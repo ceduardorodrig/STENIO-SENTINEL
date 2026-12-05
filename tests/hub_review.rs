@@ -181,22 +181,11 @@ fn a_protected_pull_request_emits_the_grant_request_it_needs() -> Fallible {
         refused["grant_request"]["act"],
         serde_json::json!("merge.approve")
     );
-
-    // Asking without an enrolled signer says so, and still names the exact command.
-    let args = [
-        "merge",
-        "--worker",
-        &worker,
-        "--repo",
-        "o/r",
-        "--pr",
-        "7",
-        "--request-grant",
-    ];
-    let (code, auto) = f.hub(&args)?;
-    assert_eq!(code, 1, "{auto}");
-    assert_eq!(auto["grant_error"]["code"], serde_json::json!("grants_off"));
-    assert_eq!(auto["grant_request"]["command"], serde_json::json!(command));
+    // The refusal when no signer is enrolled (`grants_off`) is proven in
+    // `src/hub/merge_test.rs`, whose case pins an empty trust root explicitly. This test must
+    // not read the host's `/etc/stenio/owner-signers.toml`: a host with a signer would answer
+    // the request instead of refusing it, and a green suite would depend on the machine rather
+    // than on the code.
     Ok(())
 }
 

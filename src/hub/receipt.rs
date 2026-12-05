@@ -12,7 +12,9 @@
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -92,14 +94,6 @@ fn artifact(name: &[u8]) -> Option<&'static str> {
     })
 }
 
-/// The pathspecs that keep `git status` and `git diff` away from artifact directories.
-fn exclusion_pathspecs() -> Vec<String> {
-    ARTIFACT_DIRS
-        .iter()
-        .map(|name| format!(":(top,exclude,glob)**/{name}/**"))
-        .collect()
-}
-
 fn git(dir: &Path, args: &[&str]) -> HubResult<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
@@ -137,70 +131,90 @@ fn is_git_tree(dir: &Path) -> HubResult<bool> {
     Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
-/// HEAD plus a hash of every difference from it: status, staged and unstaged changes and the
-/// content of untracked files. Ignored files (build output) are left out, and so is any file
-/// inside an artifact directory: it is counted in `excluded`, never hashed.
+/// HEAD plus the bytes of every file Git delivers: the paths in the index and the untracked files
+/// Git does not ignore. The fingerprint is never taken from `git status` or `git diff`: those
+/// answer from the index's stat cache, so a file whose mtime moved is only a hint to Git and a
+/// tree rewritten by a sync tool (Syncthing preserves bytes and rewrites mtime) must not lose a
+/// proof whose bytes are identical. A tracked path that vanished from the worktree is hashed as a
+/// deletion. Ignored files (build output) are left out, and so is any file inside an artifact
+/// directory: it is counted in `excluded`, never hashed.
 fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
     refuse_hidden(dir)?;
     let commit = String::from_utf8_lossy(&git(dir, &["rev-parse", "HEAD"])?)
         .trim()
         .to_string();
-    let specs = exclusion_pathspecs();
-    let excludes: Vec<&str> = specs.iter().map(String::as_str).collect();
-    let mut status = vec![
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--",
-    ];
-    status.extend(&excludes);
-    let mut diff = vec![
-        "diff",
-        "HEAD",
-        "--binary",
-        "--no-ext-diff",
-        "--no-color",
-        "--",
-    ];
-    diff.extend(&excludes);
-    let mut hash = Sha256::new();
-    for args in [status.as_slice(), diff.as_slice()] {
-        let part = git(dir, args)?;
-        hash.update(part.len().to_le_bytes());
-        hash.update(part);
-    }
     let top = String::from_utf8_lossy(&git(dir, &["rev-parse", "--show-toplevel"])?)
         .trim_end()
         .to_string();
     let top = Path::new(&top);
-    let listed = git(top, &["ls-files", "-o", "--exclude-standard", "-z"])?;
-    let mut total = 0u64;
+    let mut listed: Vec<(Vec<u8>, bool)> = Vec::new();
+    for (args, untracked) in [
+        (&["ls-files", "--cached", "-z"][..], false),
+        (
+            &["ls-files", "--others", "--exclude-standard", "-z"][..],
+            true,
+        ),
+    ] {
+        let found = git(top, args)?;
+        for name in found.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            listed.push((name.to_vec(), untracked));
+        }
+    }
     let mut excluded = Excluded::default();
-    for name in listed.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let path = top.join(String::from_utf8_lossy(name).as_ref());
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        if !meta.is_file() {
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    let mut total = 0u64;
+    for (name, untracked) in listed {
+        let path = top.join(OsStr::from_bytes(&name));
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => Some(meta),
+            // A tracked path deleted from the worktree is a change, not a failure to read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(HubError::Usage(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        if let Some(known) = artifact(&name) {
+            if untracked
+                && let Some(meta) = meta.as_ref()
+                && meta.is_file()
+            {
+                excluded.record(known, 1, meta.len());
+            }
             continue;
         }
-        if let Some(known) = artifact(name) {
-            excluded.record(known, 1, meta.len());
+        if untracked
+            && let Some(meta) = meta.as_ref()
+            && meta.is_file()
+        {
+            total += meta.len();
+            if total > UNTRACKED_LIMIT {
+                return Err(HubError::refused(
+                    "tree_too_large",
+                    "untracked files exceed 64 MiB, so the tree cannot be fingerprinted",
+                    "commit them or add them to .gitignore",
+                )
+                .with("excluded", excluded.to_json()));
+            }
+        }
+        kept.push(name);
+    }
+    kept.sort();
+    kept.dedup();
+    let mut hash = Sha256::new();
+    for name in kept {
+        let path = top.join(OsStr::from_bytes(&name));
+        // A submodule is a directory in the index: its working HEAD is the content it delivers.
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            hash.update(name.len().to_le_bytes());
+            hash.update(&name);
+            hash.update(b"gitlink");
+            hash.update(git(&path, &["rev-parse", "HEAD"]).unwrap_or_default());
             continue;
         }
-        total += meta.len();
-        if total > UNTRACKED_LIMIT {
-            return Err(HubError::refused(
-                "tree_too_large",
-                "untracked files exceed 64 MiB, so the tree cannot be fingerprinted",
-                "commit them or add them to .gitignore",
-            )
-            .with("excluded", excluded.to_json()));
-        }
-        let body = std::fs::read(&path)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        hash.update(name);
-        hash.update(Sha256::digest(&body));
+        hash_path(&mut hash, &name, &path, true, Vanished::Deleted)?;
     }
     Ok(Snapshot {
         vcs: VCS_GIT.to_string(),
@@ -281,26 +295,7 @@ fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
             .unwrap_or(&path)
             .as_os_str()
             .as_encoded_bytes();
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        hash.update(name.len().to_le_bytes());
-        hash.update(name);
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&path)
-                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-            let target = target.as_os_str().as_encoded_bytes();
-            hash.update(b"link");
-            hash.update(target.len().to_le_bytes());
-            hash.update(target);
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        let body = std::fs::read(&path)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        hash.update(b"file");
-        hash.update(Sha256::digest(&body));
+        hash_path(&mut hash, name, &path, false, Vanished::Error)?;
     }
     Ok(Snapshot {
         vcs: VCS_CONTENT.to_string(),
@@ -329,6 +324,85 @@ fn size_label(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+/// How a fingerprint treats a path that is no longer in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Vanished {
+    /// A plain directory is walked and hashed at once: a path that disappeared is a race to report.
+    Error,
+    /// A checkout lists its index: a tracked path missing from the worktree is a deletion.
+    Deleted,
+}
+
+/// Feeds one path into `hash`: its name, then its content. A symlink is hashed by its target, a
+/// file by its bytes, a path the checkout still tracks but the worktree no longer has as a
+/// deletion. `git` adds the executable bit, which Git tracks, and marks a submodule; a plain
+/// directory keeps the exact byte stream it had before, so its receipts survive this change.
+fn hash_path(
+    hash: &mut Sha256,
+    name: &[u8],
+    path: &Path,
+    git: bool,
+    vanished: Vanished,
+) -> HubResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    hash.update(name.len().to_le_bytes());
+    hash.update(name);
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && vanished == Vanished::Deleted => {
+            hash.update(b"deleted");
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(HubError::Usage(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+        let target = target.as_os_str().as_encoded_bytes();
+        hash.update(b"link");
+        hash.update(target.len().to_le_bytes());
+        hash.update(target);
+    } else if meta.is_file() {
+        hash.update(b"file");
+        if git {
+            let exec = meta.permissions().mode() & 0o111 != 0;
+            hash.update(if exec { b"x" } else { b"-" });
+        }
+        hash.update(file_digest(path)?);
+    } else if git {
+        // A directory Git tracks is a gitlink; git_snapshot hashes its HEAD before reaching here.
+        hash.update(b"other");
+    }
+    Ok(())
+}
+
+/// The SHA-256 of a file's bytes, read in fixed chunks so a large delivered file never lands in
+/// memory whole.
+fn file_digest(path: &Path) -> HubResult<[u8; 32]> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    let out = digest.finalize();
+    let mut sha = [0u8; 32];
+    sha.copy_from_slice(&out);
+    Ok(sha)
 }
 
 /// Every regular file and symlink below `dir`, in a tree without hidden (editor or VCS) state.
@@ -1245,6 +1319,85 @@ mod tests {
         std::fs::write(dir.join("notes/note.md"), "two\n").expect("note");
         assert_ne!(snapshot(&dir).expect("changed").tree, first.tree);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Moves a path's mtime, the way Syncthing does when it rewrites a file it received.
+    fn touch(path: &Path) {
+        let out = Command::new("touch")
+            .args(["-d", "2001-02-03 04:05:06"])
+            .arg(path)
+            .output()
+            .expect("touch");
+        assert!(out.status.success(), "touch failed");
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn checkout(dir: &Path) {
+        git_ok(dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").expect("a");
+        git_ok(dir, &["add", "-A"]);
+        git_ok(dir, &["commit", "-qm", "init"]);
+    }
+
+    #[test]
+    fn a_touched_tree_keeps_its_fingerprint_and_an_edit_still_moves_it() {
+        let dir = scratch("mtime-content");
+        std::fs::create_dir_all(dir.join("notes")).expect("notes");
+        std::fs::write(dir.join("notes/note.md"), "one\n").expect("note");
+        let first = snapshot(&dir).expect("first");
+
+        // Syncthing preserves bytes and rewrites mtime: the proof must survive it.
+        touch(&dir.join("notes/note.md"));
+        touch(&dir.join("notes"));
+        assert_eq!(snapshot(&dir).expect("touched").tree, first.tree);
+
+        // One byte is a content change, whatever the timestamps say.
+        std::fs::write(dir.join("notes/note.md"), "two\n").expect("note");
+        assert_ne!(snapshot(&dir).expect("edited").tree, first.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_checkout_is_fingerprinted_by_bytes_not_by_gits_stat_cache() {
+        let dir = scratch("mtime-git");
+        checkout(&dir);
+        let first = snapshot(&dir).expect("first");
+        assert_eq!(first.vcs, VCS_GIT);
+
+        // A mtime-only change: git status says clean and so must the fingerprint, but for the
+        // content reason, not because an index entry matched.
+        touch(&dir.join("a.txt"));
+        assert_eq!(snapshot(&dir).expect("touched").tree, first.tree);
+
+        // A same-size edit is detected from the bytes even when Git's stat cache is told to
+        // trust what it has. This is the class the fingerprint no longer delegates to Git.
+        git_ok(&dir, &["config", "core.ignoreStat", "true"]);
+        std::fs::write(dir.join("a.txt"), "two\n").expect("edit");
+        assert_ne!(snapshot(&dir).expect("edited").tree, first.tree);
+        git_ok(&dir, &["config", "core.ignoreStat", "false"]);
+
+        // A new file is delivered content; a deleted tracked file is a deletion marker.
+        let before_new = snapshot(&dir).expect("before new");
+        std::fs::write(dir.join("new.txt"), "n\n").expect("new");
+        let with_new = snapshot(&dir).expect("new");
+        assert_ne!(with_new.tree, before_new.tree);
+        std::fs::remove_file(dir.join("a.txt")).expect("remove");
+        assert_ne!(snapshot(&dir).expect("deleted").tree, with_new.tree);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
