@@ -4,6 +4,14 @@
 //! not a Git checkout (GB-519, the Obsidian vault) is fingerprinted by the content hash of its
 //! delivered files, so a changed file turns the receipt stale just as a moved HEAD does.
 //!
+//! The engine's own bookkeeping is not delivered work: the queue files (`backlog.md`,
+//! `backlog-archive.md`) and the `pending:` index line of every document are written by
+//! `backlog close` and `opportunity add`, so hashing them made the act of closing a row stale the
+//! proof of every earlier close in that tree. They are left out here and their bytes are bound
+//! instead by the `backlog_write` events in the ledger, which `stenio backlog verify` and the next
+//! close compare (`DOC-BACKLOG-OUTSIDE-ENGINE`). A hand edit of the queue is caught there; a
+//! change to a document body is still caught by this fingerprint.
+//!
 //! `--stage pr-diff` (GB-522) records a blind diff review instead: the reviewer reads only the
 //! pull request diff on its input, and the receipt binds the repository, pull request, exact head
 //! and diff hash. `hub merge` judges that receipt, so a passing review of the verified head is the
@@ -45,6 +53,14 @@ const ARTIFACT_DIRS: [&str; 7] = [
     ".cache",
     "__pycache__",
 ];
+/// The engine's own bookkeeping files, by name at any depth: the active queue and its archive.
+/// `backlog close` and `opportunity add` rewrite them as the act of bookkeeping, so hashing them
+/// would stale every receipt in the tree on the next close. Their bytes are pinned by the
+/// `backlog_write` events instead (`DOC-BACKLOG-OUTSIDE-ENGINE`).
+const QUEUE_FILES: [&str; 2] = ["backlog.md", "backlog-archive.md"];
+/// The frontmatter key the engine maintains in every linked document: closing a row removes its
+/// id from the list, and adding one inserts it. It is an index, not delivered content.
+const PENDING_KEY: &[u8] = b"pending:";
 
 /// What a fingerprint left out, so the reader sees the tree it did not prove.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +69,10 @@ pub struct Excluded {
     pub dirs: Vec<String>,
     pub files: u64,
     pub bytes: u64,
+    /// Queue files left out of the fingerprint (the ledger verifies their bytes).
+    pub queue: u64,
+    /// Documents whose engine-maintained `pending:` line was left out of its digest.
+    pub pending: u64,
 }
 
 impl Excluded {
@@ -65,12 +85,15 @@ impl Excluded {
         self.bytes += bytes;
     }
 
+    /// Whether no build output was left out. Queue and `pending:` bookkeeping live in their own
+    /// counters: their absence is not a volume a reader has to be warned about.
     pub fn is_empty(&self) -> bool {
         self.files == 0 && self.bytes == 0
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"dirs": self.dirs, "files": self.files, "bytes": self.bytes})
+        json!({"dirs": self.dirs, "files": self.files, "bytes": self.bytes,
+            "queue": self.queue, "pending": self.pending})
     }
 }
 
@@ -92,6 +115,12 @@ fn artifact(name: &[u8]) -> Option<&'static str> {
             .copied()
             .find(|known| known.as_bytes() == part)
     })
+}
+
+/// Whether a path names one of the engine's queue files, by its last component.
+fn queue_file(name: &[u8]) -> bool {
+    let last = name.rsplit(|b| *b == b'/').next().unwrap_or(name);
+    QUEUE_FILES.iter().any(|known| known.as_bytes() == last)
 }
 
 fn git(dir: &Path, args: &[&str]) -> HubResult<Vec<u8>> {
@@ -185,6 +214,11 @@ fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
             }
             continue;
         }
+        if queue_file(&name) {
+            // Bookkeeping, not delivered work: the ledger records its bytes on every engine write.
+            excluded.queue += 1;
+            continue;
+        }
         if untracked
             && let Some(meta) = meta.as_ref()
             && meta.is_file()
@@ -214,7 +248,14 @@ fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
             hash.update(git(&path, &["rev-parse", "HEAD"]).unwrap_or_default());
             continue;
         }
-        hash_path(&mut hash, &name, &path, true, Vanished::Deleted)?;
+        hash_path(
+            &mut hash,
+            &name,
+            &path,
+            true,
+            Vanished::Deleted,
+            &mut excluded,
+        )?;
     }
     Ok(Snapshot {
         vcs: VCS_GIT.to_string(),
@@ -237,7 +278,7 @@ fn content_snapshot(dir: &Path) -> HubResult<Snapshot> {
 /// parameter so a test proves the refusal without writing 64 MiB. Artifact directories are not
 /// delivered files: they are left out of both the measurement and the hash, and reported.
 fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
-    let (mut files, excluded) = collect_files(dir)?;
+    let (mut files, mut excluded) = collect_files(dir)?;
     files.sort();
     let mut sizes: Vec<(u64, &Path)> = Vec::new();
     let mut total = 0u64;
@@ -295,7 +336,14 @@ fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
             .unwrap_or(&path)
             .as_os_str()
             .as_encoded_bytes();
-        hash_path(&mut hash, name, &path, false, Vanished::Error)?;
+        hash_path(
+            &mut hash,
+            name,
+            &path,
+            false,
+            Vanished::Error,
+            &mut excluded,
+        )?;
     }
     Ok(Snapshot {
         vcs: VCS_CONTENT.to_string(),
@@ -338,13 +386,15 @@ enum Vanished {
 /// Feeds one path into `hash`: its name, then its content. A symlink is hashed by its target, a
 /// file by its bytes, a path the checkout still tracks but the worktree no longer has as a
 /// deletion. `git` adds the executable bit, which Git tracks, and marks a submodule; a plain
-/// directory keeps the exact byte stream it had before, so its receipts survive this change.
+/// directory keeps the exact byte stream it had before, so its receipts survive this change. In a
+/// Markdown file the engine-maintained `pending:` line is left out (see [`PENDING_KEY`]).
 fn hash_path(
     hash: &mut Sha256,
     name: &[u8],
     path: &Path,
     git: bool,
     vanished: Vanished,
+    excluded: &mut Excluded,
 ) -> HubResult<()> {
     use std::os::unix::fs::PermissionsExt;
     hash.update(name.len().to_le_bytes());
@@ -375,7 +425,11 @@ fn hash_path(
             let exec = meta.permissions().mode() & 0o111 != 0;
             hash.update(if exec { b"x" } else { b"-" });
         }
-        hash.update(file_digest(path)?);
+        let (digest, normalised) = file_digest(name, path)?;
+        if normalised {
+            excluded.pending += 1;
+        }
+        hash.update(digest);
     } else if git {
         // A directory Git tracks is a gitlink; git_snapshot hashes its HEAD before reaching here.
         hash.update(b"other");
@@ -384,25 +438,57 @@ fn hash_path(
 }
 
 /// The SHA-256 of a file's bytes, read in fixed chunks so a large delivered file never lands in
-/// memory whole.
-fn file_digest(path: &Path) -> HubResult<[u8; 32]> {
-    let mut file = std::fs::File::open(path)
+/// memory whole. A Markdown file is fed line by line with its frontmatter `pending:` line left
+/// out: the engine rewrites that index on every close, and it is not delivered content. The flag
+/// says whether a line was left out, so the receipt reports the documents it did not prove whole.
+fn file_digest(name: &[u8], path: &Path) -> HubResult<([u8; 32], bool)> {
+    let file = std::fs::File::open(path)
         .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
     let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        if read == 0 {
-            break;
+    let mut normalised = false;
+    if name.ends_with(b".md") {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut front = false;
+        let mut first = true;
+        loop {
+            line.clear();
+            let read = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+            if read == 0 {
+                break;
+            }
+            let body = line.trim_ascii_end();
+            if first {
+                first = false;
+                front = body == b"---".as_slice();
+            } else if front && (body == b"---".as_slice() || body == b"...".as_slice()) {
+                front = false;
+            } else if front && body.starts_with(PENDING_KEY) {
+                normalised = true;
+                continue;
+            }
+            digest.update(&line);
         }
-        digest.update(&buffer[..read]);
+    } else {
+        let mut reader = std::io::BufReader::new(file);
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+        }
     }
     let out = digest.finalize();
     let mut sha = [0u8; 32];
     sha.copy_from_slice(&out);
-    Ok(sha)
+    Ok((sha, normalised))
 }
 
 /// Every regular file and symlink below `dir`, in a tree without hidden (editor or VCS) state.
@@ -434,6 +520,10 @@ fn collect_files(dir: &Path) -> HubResult<(Vec<PathBuf>, Excluded)> {
                 }
                 pending.push(path);
             } else if !name.as_encoded_bytes().starts_with(b".") {
+                if queue_file(name.as_encoded_bytes()) {
+                    excluded.queue += 1;
+                    continue;
+                }
                 files.push(path);
             }
         }
@@ -1319,6 +1409,91 @@ mod tests {
         std::fs::write(dir.join("notes/note.md"), "two\n").expect("note");
         assert_ne!(snapshot(&dir).expect("changed").tree, first.tree);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_engines_bookkeeping_does_not_move_a_content_fingerprint() {
+        let dir = scratch("bookkeeping");
+        std::fs::create_dir_all(dir.join("mnemocine/servers")).expect("queue");
+        std::fs::write(
+            dir.join("mnemocine/backlog.md"),
+            "| ID | Item |\n|---|---|\n| HB-1 | one |\n",
+        )
+        .expect("queue");
+        let archive = dir.join("mnemocine/backlog-archive.md");
+        std::fs::write(&archive, "| ID | Item |\n|---|---|\n").expect("archive");
+        let area = dir.join("mnemocine/servers/ybytu.md");
+        std::fs::write(
+            &area,
+            "---\ntags: [server]\npending: [HB-1, HB-2]\n---\n# ybytu\nbody\n",
+        )
+        .expect("area");
+        let first = snapshot(&dir).expect("first");
+        assert_eq!(first.excluded.queue, 2, "{first:?}");
+        assert_eq!(first.excluded.pending, 1, "{first:?}");
+
+        // Closing a row: the archive gains a row, the queue loses one, the index loses the id.
+        std::fs::write(
+            dir.join("mnemocine/backlog.md"),
+            "| ID | Item |\n|---|---|\n",
+        )
+        .expect("closed");
+        std::fs::write(&archive, "| ID | Item |\n|---|---|\n| HB-1 | one |\n").expect("archive");
+        std::fs::write(
+            &area,
+            "---\ntags: [server]\npending: [HB-2]\n---\n# ybytu\nbody\n",
+        )
+        .expect("pending");
+        assert_eq!(snapshot(&dir).expect("closed").tree, first.tree);
+
+        // A change to the document body is delivered work and still moves the fingerprint.
+        std::fs::write(
+            &area,
+            "---\ntags: [server]\npending: [HB-2]\n---\n# ybytu\nanother body\n",
+        )
+        .expect("body");
+        assert_ne!(snapshot(&dir).expect("edited").tree, first.tree);
+
+        // A change outside the frontmatter that looks like the index is delivered content.
+        std::fs::write(&area, "---\ntags: [server]\n---\nbody\npending: [HB-3]\n").expect("body");
+        assert_ne!(snapshot(&dir).expect("body").tree, first.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_checkout_leaves_out_the_same_bookkeeping() {
+        let dir = scratch("bookkeeping-git");
+        checkout(&dir);
+        std::fs::write(dir.join("backlog.md"), "| ID | Item |\n|---|---|\n").expect("queue");
+        std::fs::write(dir.join("backlog-archive.md"), "| ID | Item |\n|---|---|\n")
+            .expect("archive");
+        std::fs::write(
+            dir.join("area.md"),
+            "---\npending: [GB-1]\n---\n# area\nbody\n",
+        )
+        .expect("area");
+        git_ok(&dir, &["add", "-A"]);
+        git_ok(&dir, &["commit", "-qm", "queue"]);
+        let first = snapshot(&dir).expect("first");
+        assert_eq!(first.excluded.queue, 2, "{first:?}");
+
+        // The queue moves as it does after a close; the fingerprint does not.
+        std::fs::write(
+            dir.join("backlog.md"),
+            "| ID | Item |\n|---|---|\n| GB-1 | x |\n",
+        )
+        .expect("queue");
+        std::fs::write(dir.join("area.md"), "---\npending: []\n---\n# area\nbody\n")
+            .expect("pending");
+        assert_eq!(snapshot(&dir).expect("closed").tree, first.tree);
+
+        std::fs::write(
+            dir.join("area.md"),
+            "---\npending: []\n---\n# area\nedited\n",
+        )
+        .expect("body");
+        assert_ne!(snapshot(&dir).expect("edited").tree, first.tree);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
