@@ -10,6 +10,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     "digest",
     "dispatch",
     "drift",
+    "frappe-cabal",
     "frappe-drift",
     "gate",
     "hostops",
