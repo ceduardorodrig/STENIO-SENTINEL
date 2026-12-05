@@ -18,6 +18,8 @@ pub const EVENT_KINDS: [&str; 3] = ["checkpoint", "progress", "note"];
 pub const EXPIRED: &str = "expired";
 const RELEASED: &str = "released";
 const HANDBACK: &str = "handback";
+/// A claim ended only to be taken again under a newer fence of its own holder.
+const RENEWED: &str = "renewed";
 
 #[derive(Debug, Clone)]
 pub struct Claim {
@@ -834,6 +836,7 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         let now = now_ms();
         let expires = now + ttl_ms;
         let mut taken = Vec::new();
+        let mut renewed = Vec::new();
         let mut takeovers = Vec::new();
         for wanted in &wanted {
             let name = match wanted.kind {
@@ -870,7 +873,24 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                 Err(rusqlite::Error::SqliteFailure(e, _))
                     if e.code == rusqlite::ErrorCode::ConstraintViolation =>
                 {
-                    return Err(held(tx, &name));
+                    // The unique index reports the resource taken. When the caller is its own
+                    // holder, the claim is renewed into this fence instead of reading as
+                    // contention (a retry, or a request that repeats one of its resources). The
+                    // index stays load-bearing: without it this path never runs, and the
+                    // self-test's mutant claims the same row twice.
+                    let live = previous
+                        .as_ref()
+                        .filter(|c| c.released.is_none() && c.holder == who.id);
+                    let Some(live) = live else {
+                        return Err(held(tx, &name));
+                    };
+                    end_claim(tx, live, RENEWED, None)?;
+                    tx.execute(
+                        "INSERT INTO claims(resource, holder, fence, run, acquired, ttl_ms, expires) \
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![name, who.id, fence, run, now, ttl_ms, expires],
+                    )?;
+                    renewed.push(name.clone());
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -912,6 +932,9 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         touch(tx, &who.id)?;
         let mut answer = json!({"ok": true, "fence": fence, "resources": taken, "run": run,
             "expires": iso(expires), "takeover": takeovers});
+        if !renewed.is_empty() {
+            answer["renewed"] = json!(renewed);
+        }
         let told = quota::advisories(tx, &cfg.quota, &who.account)?;
         if !told.is_empty() {
             answer["warning"] = json!(told.join("; "));
