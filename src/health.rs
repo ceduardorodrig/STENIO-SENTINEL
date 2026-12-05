@@ -699,20 +699,7 @@ mod tests {
     use crate::ports::{ActiveSocket, PortEntry, PortExceptions};
 
     fn entry(host: &str, port: u16, proto: &str, bind: &str, defect: bool) -> PortEntry {
-        PortEntry {
-            host: host.into(),
-            port,
-            proto: proto.into(),
-            bind: bind.into(),
-            service: "svc".into(),
-            justification: if defect {
-                "exposed. **⚠️ defect**".into()
-            } else {
-                "documented".into()
-            },
-            doc_link: "doc".into(),
-            defect,
-        }
+        PortEntry::fixture(host, port, proto, bind, defect)
     }
 
     fn socket(ip: &str, port: u16, proto: &str) -> ActiveSocket {

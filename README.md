@@ -221,6 +221,15 @@ Subcommands: `opportunity add`, `hub`, `run`, `sentinel`, `sweep`, `compare-engi
 - `.steniocheck-whitelist-registry.json` keys are exact relative paths; an empty key or non-object exits `2`, and an entry naming no file is `SCAN-EXEMPTION-STALE`.
 - `--diff`, `--fast`, and `--history` exit `2` when Git fails or the tree is not a work tree. Staged content is audited from a private temporary checkout of the index when the working copy differs; `--fix` then exits `2`.
 
+### Self-Test Scratch
+
+`stenio --self-test` runs its fixtures in a child process whose `TMPDIR` is one directory created for that run, and the parent removes the whole tree when the child ends — including a child that panics (release builds use `panic = "abort"`), aborts or is signalled, which a destructor inside the child could not survive. Concurrent runs therefore cannot read or delete each other's files, and a `stenio-*` directory left by another agent no longer makes a clean run look dirty (GB-303). `--verbose` prints the path; `STENIO_SELF_TEST_DIR` pins it and accepts only an absent or empty directory. The proof scoped to one run:
+
+```bash
+SELF_TEST_DIR=$(mktemp -d)
+STENIO_SELF_TEST_DIR="$SELF_TEST_DIR" stenio --self-test >/dev/null && ! ls -d "$SELF_TEST_DIR"
+```
+
 ### Frappe Release Flow
 
 Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project name in the engine; `--config <file>` overrides).
@@ -236,6 +245,7 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 - `stenio verify-host --host H --config <toml> --repo-root <dir>`: `[[parity.files]]` hashes over SSH, container restart policies, engine-version parity (`stenio_container`), unit restart limits (`unit_restarts_max`), and failed-unit limits (`failed_units_max`).
 - `stenio verify-release --host H --tag T [--project-dir D] [--repo R] [--public-url https://…] [--repo-compose F] [--host-compose F] [--protected-record 'DocType:name:modified'] [--expect-main] [--wait-secs N]`: read-only post-deploy checks over SSH, one PASS/FAIL/WARN line each, exit `1` on any FAIL. Covers backup age (manual and scheduled), host-name parity, compose key parity, compose hash parity, and polling service convergence.
 - `stenio release-engine --tag vX [--repo .] [--host H] [--container C] [--compose-dir D] [--service S] [--image-repo R] [--wait-secs N] [--build-timeout-secs N] [--install-dir D] [--rollout <file>] [--skip-ci] [--dry-run]`: tag-to-hosts release with rollback copies, image retag/pull, rollout parity across `deploy/rollout.toml` targets, rollback retention, self-test, hook fixtures, and vault/homelab scopes.
+- `stenio release-bump --to <X.Y.Z> [--path .] [--dry-run] [--no-pr]`: the version bump as one command. It writes the three files a release must agree on — `Cargo.toml` (`[package] version`), the `stenio-sentinel` entry of `Cargo.lock`, and the `stenio-check` action default (`VERSION="${INPUT_VERSION:-vX.Y.Z}"`) — as one `chore(release): X.Y.Z` commit, and opens the pull request. Before writing it refuses when another tracked file still names the old version (`target/`, `.git/` and `CHANGELOG*` are not read) and when `--to` does not move forward; the same version on all three is a no-op that exits 0; `--dry-run` prints the three diffs; `--no-pr` stops after the commit.
 - `stenio binary-parity --installed <bin> [--built <bin>]`: same bytes and every subcommand answers. `stenio drift --repo <scripts dir> --deployed <dir>`: behaviour differences between versioned and deployed scripts, comments ignored.
 - `stenio sweep [--days 7] [--owner <login>]...`: GitHub network sweep through `gh api` for red runs, failing PR checks, Dependabot alerts without a PR, and conflicting lockfile PRs. A failed `gh` call is `unverified` and fails the sweep.
 - `stenio compare-engines --old <bin> --new <bin> [--owner <login>]... [--repo <owner/name>]... [--tree PATH[=scope,...]]... [--trees <list>]... [--clone-timeout N] [--allow-skip owner/name]`: shallow-clones each repository, reads its CI scope, runs both engines, and fails when the new engine adds an `ERROR`, a passing run starts failing, an exit code is outside `0|1`, or a declared tree is missing. Branches the workflows trigger on are compared too.
@@ -425,7 +435,7 @@ It does not stop whoever can become root on the verifying host. Steps: `stenio h
 |---|:---:|:---:|---|
 | `RUST-NO-UNWRAP` | Rust | **ERROR** | Strictly forbids `.unwrap()` and `.expect()` in production code. |
 | `ARCH-NO-PYTHON` | Arch | **ERROR** | Enforces 100% native Rust backend sovereignty (ADR-036). A recognised Frappe app (`hooks.py` + a DocType) is exempt as expected Python; a `.py` outside the app package still fails (GB-181). |
-| `ARCH-DRY-DUPLICATION` | Code | **ERROR/WARN** | Two-layer detection with adaptive severity: substantial logic duplication → ERROR; low-density or short structural matches → WARN. |
+| `ARCH-DRY-DUPLICATION` | Code | **ERROR/WARN** | Two-layer detection with adaptive severity: substantial logic duplication → ERROR; low-density or short structural matches → WARN. Two branches that extract the same helper still owe one owner at rebase time: keep the helper already on `main` and delete the twin (recipe in `governance/stenio-troubleshooting.md` §6.2). |
 | `DOC-VIBE-DISCLAIMER` | Docs | **ERROR** | Enforces the standardized human-AI governance disclaimer across all repositories. |
 | `DOC-BACKLOG-DRIFT` | Docs | **ERROR/WARN** | Backlog traceability: the active queue (`mnemocine/backlog.md`) and each document's `pending:` frontmatter must agree bidirectionally. Adaptive severity — a drift on a 🔴 item blocks; any other drift warns. |
 | `DOC-BACKLOG-QUEUE-PARITY` | Docs | **ERROR** | The `## 2. Queues` table of `governance/backlog-method.md` and the embedded registry (`backlog-queues.toml`) must agree queue by queue: same queues, same prefixes, the label must be the registry `name` and `Location` must resolve to its `dir`. Silent when the document or the table is absent (hub/product repos). Born from GB-066, where the table said "SUMÆNIMÁ Hub" while the TOML said `hub`. |

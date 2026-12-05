@@ -27,6 +27,27 @@ pub struct PortEntry {
     pub defect: bool,
 }
 
+#[cfg(test)]
+impl PortEntry {
+    /// A catalog row as `ports.md` declares it; `defect` mirrors the `⚠️ defect` marker §2 uses.
+    pub(crate) fn fixture(host: &str, port: u16, proto: &str, bind: &str, defect: bool) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            proto: proto.into(),
+            bind: bind.into(),
+            service: "svc".into(),
+            justification: if defect {
+                "exposed. **⚠️ defect**".into()
+            } else {
+                "documented".into()
+            },
+            doc_link: "doc".into(),
+            defect,
+        }
+    }
+}
+
 /// Accepted wildcard-bind exceptions declared by §4 of the canonical matrix.
 ///
 /// The set is parsed from `mnemocine/network/ports.md` (§4 "Legitimate `0.0.0.0`
@@ -746,20 +767,7 @@ mod tests {
 
     /// Builds a catalog row; `defect` mirrors the document's `⚠️ defect` marker.
     fn entry(host: &str, port: u16, proto: &str, bind: &str, defect: bool) -> PortEntry {
-        PortEntry {
-            host: host.into(),
-            port,
-            proto: proto.into(),
-            bind: bind.into(),
-            service: "svc".into(),
-            justification: if defect {
-                "exposed. **⚠️ defect**".into()
-            } else {
-                "documented".into()
-            },
-            doc_link: "doc".into(),
-            defect,
-        }
+        PortEntry::fixture(host, port, proto, bind, defect)
     }
 
     fn socket(ip: &str, port: u16, proto: &str) -> ActiveSocket {

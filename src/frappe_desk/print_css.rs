@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::support::*;
+use crate::explain::RuleExplanation;
 
 /// One declaration of a style rule that reaches paper.
 pub(super) struct Decl {
@@ -89,6 +90,25 @@ fn tokens(selector: &str) -> Vec<String> {
 /// `or_print_media` also `@media print`) with the declarations that reach paper: not inside a
 /// screen-only media query and not under a class or id that print hides. Inline `style=`
 /// attributes count, with an empty selector.
+/// Runs `judge` on every declaration of every printable page and builds the finding of each one
+/// it rejects. The print rules differ only in the predicate and the message.
+pub(super) fn print_lint(
+    e: &RuleExplanation,
+    c: &Ctx,
+    or_print_media: bool,
+    mut judge: impl FnMut(&Decl) -> Option<String>,
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (p, decls) in printable(c, or_print_media) {
+        for d in decls {
+            if let Some(msg) = judge(&d) {
+                out.push(decl_finding(e, c, &p, &d, msg));
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn printable(c: &Ctx, or_print_media: bool) -> Vec<(PathBuf, Vec<Decl>)> {
     let (Ok(style), Ok(inline)) = (
         Regex::new(r"(?is)<style[^>]*>(.*?)</style>"),

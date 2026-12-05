@@ -60,6 +60,7 @@ mod ports;
 mod pre_release;
 mod reconcile;
 mod registry;
+mod release_bump;
 mod release_engine;
 mod release_file_gate;
 mod release_order;
@@ -71,6 +72,7 @@ mod rule_fixtures;
 mod secrets_guard;
 mod secrets_suite;
 mod selectors;
+mod selftest_scratch;
 mod semantic;
 mod sentinel;
 mod shell;
@@ -101,7 +103,7 @@ use rule::{Rule, Severity};
     author = "Sumænimá Platform",
     version = env!("CARGO_PKG_VERSION"),
     about = "StenioSentinel — Universal Governance & Homelab Engine in Rust",
-    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n  backlog note      Append a dated note to an open row without changing State\n  backlog set-state Rewrite only the State cell of an open row (open, in-progress, blocked)\n  preflight         Alias of --pre-release --static-only"
+    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n  backlog note      Append a dated note to an open row without changing State\n  backlog set-state Rewrite only the State cell of an open row (open, in-progress, blocked)\n  release-bump      Move Cargo.toml, Cargo.lock and the action default to one version; refuse a stale pin, commit, open the PR\n  preflight         Alias of --pre-release --static-only"
 )]
 struct Args {
     #[arg(
@@ -169,6 +171,12 @@ struct Args {
 
     #[arg(long, help = "Run synthetic self-test suite of engine rules")]
     self_test: bool,
+
+    #[arg(
+        long,
+        help = "Print the private scratch directory the self-test uses (removed when it ends)"
+    )]
+    verbose: bool,
 
     #[arg(
         long,
@@ -2219,6 +2227,7 @@ fn main() -> Result<()> {
             std::process::exit(secrets_guard::run_cli(&rest))
         }
         Some("pre-release") => std::process::exit(pre_release::run_cli(&argv[1..])),
+        Some("release-bump") => std::process::exit(release_bump::run_cli(&argv[1..])),
         Some("release-engine") => std::process::exit(release_engine::run_cli(&argv[1..])),
         Some("compare-engines") => {
             let mut rest = vec!["stenio compare-engines".to_string()];
@@ -2649,6 +2658,12 @@ fn main() -> Result<()> {
 
     // ── Self-Test Mode (--self-test) ──────────────────────────────────────
     if args.self_test {
+        // GB-303: every fixture writes under `std::env::temp_dir()`, so the run happens in a
+        // child whose TMPDIR is private to it. The parent removes the tree even when the child
+        // panics, aborts or is signalled.
+        if !selftest_scratch::in_child() {
+            std::process::exit(selftest_scratch::run_isolated(&argv, args.verbose));
+        }
         run_self_tests(&prepared.rules)?;
         return Ok(());
     }

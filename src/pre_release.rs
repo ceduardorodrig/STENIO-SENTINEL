@@ -881,23 +881,7 @@ enum Variant {
 }
 
 fn sh(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "tag.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    crate::util::git_fixture(dir, &["-c", "tag.gpgsign=false"], args).unwrap_or(false)
 }
 
 fn build_repo(v: Variant) -> Option<(PathBuf, PathBuf)> {
