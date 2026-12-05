@@ -33,6 +33,7 @@ const BACKLOG: &str = "Read the queues of the vault.
 Usage: stenio backlog [--path <vault>] [--search <term>]
        stenio backlog --next-id <HB|SB|MB|GB>
        stenio backlog close <ids> --note <proof> [--state resolved|discarded] [--dry-run]
+       stenio backlog set-state <id> --state open|in-progress|blocked --note <why> [--dry-run]
 
 `stenio opportunity add` writes a new row; `stenio backlog close --help` lists its options.";
 
