@@ -288,8 +288,9 @@ fn commit(
     prefixes.sort();
     prefixes.dedup();
     // An archive changed outside the engine is refused before anything is written: the owner
-    // repairs it with `stenio backlog adopt`, and the refusal says so.
-    if !dry_run && let Err(e) = super::outside::refuse_changed(root, &prefixes) {
+    // repairs it with `stenio backlog adopt`, and the refusal says so. A dry run reports the same
+    // refusal, as `guard::guarded` promises.
+    if let Err(e) = super::outside::refuse_changed(root, &prefixes) {
         return Err(guard::failure_text(&e));
     }
     let plan = guard::guarded(root, &prefixes, worker, dry_run, || {
