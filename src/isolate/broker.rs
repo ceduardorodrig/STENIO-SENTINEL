@@ -26,8 +26,8 @@ pub struct Context {
     /// `owner/name` of the task repository.
     pub repo: Option<String>,
     pub work: PathBuf,
-    /// The host directory whose backlog queues a run may search.
-    pub queues: PathBuf,
+    /// The host directory whose backlog queues a run may search, when one was discovered.
+    pub queues: Option<PathBuf>,
     /// Where the run keeps its own bare copy for publication; the sandbox cannot see it.
     pub state: PathBuf,
     /// The network profile this run was started with. A claim of a row of another profile is
@@ -84,8 +84,10 @@ pub fn vet(args: &[String], ctx: &Context) -> Result<Vec<String>, String> {
         }
     }
     // The supervisor, not the sandbox, names the directory of the queues.
-    if sub == "backlog" {
-        rest.push(format!("--path={}", ctx.queues.display()));
+    if sub == "backlog"
+        && let Some(queues) = &ctx.queues
+    {
+        rest.push(format!("--path={}", queues.display()));
     }
     if own {
         let worker = ctx

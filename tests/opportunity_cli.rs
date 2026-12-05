@@ -18,14 +18,28 @@ fn bin() -> &'static str {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(bin())
+    spawn(None, args)
+}
+
+/// The same command from `dir`, so the vault has to be discovered from there (GB-339).
+fn run_in(dir: &Path, args: &[&str]) -> Output {
+    spawn(Some(dir), args)
+}
+
+fn spawn(dir: Option<&Path>, args: &[&str]) -> Output {
+    let mut command = Command::new(bin());
+    command
         .args(args)
         // This machine's ledger, local or served, must not decide the test.
         .env("HOME", std::env::temp_dir().join("stenio-cli-no-ledger"))
         .env_remove("STENIO_HUB_DB")
         .env_remove("STENIO_HUB_URL")
         .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_STATE_HOME");
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    command
         .output()
         .unwrap_or_else(|e| panic!("cannot run {}: {e}", bin()))
 }
@@ -55,11 +69,17 @@ fn vault(label: &str) -> Vault {
 }
 
 fn add_args(root: &Path, title: &str, dry_run: bool) -> Vec<String> {
+    let mut args = row_args(title, dry_run);
+    args.insert(2, root.display().to_string());
+    args.insert(2, "--path".to_string());
+    args
+}
+
+/// The same command without `--path`: the vault has to be discovered (GB-339).
+fn row_args(title: &str, dry_run: bool) -> Vec<String> {
     let mut args = vec![
         "opportunity".to_string(),
         "add".to_string(),
-        "--path".to_string(),
-        root.display().to_string(),
         "--title".to_string(),
         title.to_string(),
         "--evidence".to_string(),
@@ -77,6 +97,14 @@ fn add_args(root: &Path, title: &str, dry_run: bool) -> Vec<String> {
         args.push("--dry-run".to_string());
     }
     args
+}
+
+/// A directory with no queue under it, so discovery from there finds nothing.
+fn no_vault(label: &str) -> Vault {
+    let root = std::env::temp_dir().join(format!("stenio-cli-{}-{label}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    assert!(fs::create_dir_all(&root).is_ok());
+    Vault(root)
 }
 
 #[test]
@@ -233,5 +261,75 @@ fn bare_ref_links_the_document_beside_the_queue_and_drifts_in_neither_direction(
     assert!(
         text.contains("DOC-BACKLOG-DRIFT") && text.contains("GB-003"),
         "the audit must report the old link, else the check above proves nothing:\n{text}"
+    );
+}
+
+/// GB-339: the engine no longer assumes where the owner's vault is. Without `--path` and with no
+/// queue reachable from the working directory, the command refuses, names `--path` and writes
+/// nothing — it does not fall back to a path of its own.
+#[test]
+fn without_path_and_without_a_discoverable_vault_the_command_refuses() {
+    let empty = no_vault("nowhere");
+    let args = row_args("NO-VAULT-RULE", false);
+    let out = run_in(
+        &empty.0,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "a refusal exits 1: {err}");
+    assert!(
+        err.contains("no backlog queue"),
+        "the refusal must say what is missing: {err}"
+    );
+    assert!(
+        err.contains("--path"),
+        "the refusal must name --path: {err}"
+    );
+    assert!(
+        !err.contains("agentic-ai"),
+        "the engine must not name a host path: {err}"
+    );
+    assert_eq!(
+        fs::read_dir(&empty.0).map(Iterator::count).unwrap_or(1),
+        0,
+        "nothing may be written when the vault is unknown"
+    );
+}
+
+/// GB-339: the two ways the vault may be known — an explicit `--path` from an unrelated
+/// directory, and discovery from inside the vault — both write the row into that vault.
+#[test]
+fn explicit_path_and_discovered_vault_both_add_the_row() {
+    let v = vault("resolve");
+    let elsewhere = no_vault("elsewhere");
+    let explicit = add_args(&v.0, "EXPLICIT-RULE", false);
+    let out = run_in(
+        &elsewhere.0,
+        &explicit.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    assert!(
+        out.status.success(),
+        "--path must be enough: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let discovered = row_args("DISCOVERED-RULE", false);
+    let out = run_in(
+        &v.0.join("governance"),
+        &discovered.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    assert!(
+        out.status.success(),
+        "discovery from inside the vault must be enough: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let queue = fs::read_to_string(v.0.join("governance/backlog.md")).unwrap_or_default();
+    assert!(
+        queue.contains("EXPLICIT-RULE") && queue.contains("DISCOVERED-RULE"),
+        "both rows must land in the vault:\\n{queue}"
+    );
+    assert_eq!(
+        fs::read_dir(&elsewhere.0).map(Iterator::count).unwrap_or(1),
+        0,
+        "an explicit --path must not write into the working directory"
     );
 }

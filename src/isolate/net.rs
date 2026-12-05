@@ -359,7 +359,11 @@ pub fn reach(
 /// that row is checked after the claim is made (`execute`). No row, a closed row, an unknown row
 /// and `--no-ledger` stay on the code profile (they are refused when the row belongs to an
 /// infrastructure queue).
-pub fn grant(row: Option<&str>, no_ledger: bool, queues: &Path) -> Result<NetworkProfile, String> {
+pub fn grant(
+    row: Option<&str>,
+    no_ledger: bool,
+    queues: Option<&Path>,
+) -> Result<NetworkProfile, String> {
     let profile = crate::backlog::network_profile(row);
     if profile != NetworkProfile::Infrastructure {
         return Ok(profile);
@@ -370,6 +374,11 @@ pub fn grant(row: Option<&str>, no_ledger: bool, queues: &Path) -> Result<Networ
             "{raw}: the infrastructure network needs a live ledger claim on an open row; drop --no-ledger"
         ));
     }
+    let queues = queues.ok_or_else(|| {
+        format!(
+            "{raw}: the infrastructure network needs the open row in a backlog queue, and no queue was found from here: run from the vault or pass --path <vault root>"
+        )
+    })?;
     let id = crate::hub::resource::row_id(raw).map_err(|e| e.to_string())?;
     match crate::backlog::active_row_state(queues, &id) {
         Some(state) if crate::backlog::is_active_state(&state) => Ok(profile),

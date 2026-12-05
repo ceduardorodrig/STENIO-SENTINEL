@@ -116,7 +116,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(a) => a,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let root = crate::opportunity::vault_root(a.path.as_deref());
+    let root = match crate::opportunity::vault_root_cli(a.path.as_deref()) {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
     let id = a.id.trim().to_uppercase();
     let prefix = match registry()
         .into_iter()
