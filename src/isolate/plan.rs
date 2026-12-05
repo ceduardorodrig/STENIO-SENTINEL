@@ -31,6 +31,9 @@ pub struct Profile {
     pub hosts: &'static [&'static str],
     /// The harness's own provider credential, mounted only with `--with-credential`.
     pub credentials: &'static [&'static str],
+    /// Credentials the harness refreshes at start-up. They are copied into the run and mounted
+    /// writable; the host file is never made writable.
+    pub refreshed_credentials: &'static [&'static str],
 }
 
 pub const PROFILES: &[Profile] = &[
@@ -44,6 +47,7 @@ pub const PROFILES: &[Profile] = &[
         programs: &[],
         hosts: &[],
         credentials: &[],
+        refreshed_credentials: &[],
     },
     Profile {
         name: "opencode",
@@ -55,6 +59,7 @@ pub const PROFILES: &[Profile] = &[
         programs: &[".opencode/bin"],
         hosts: &[".opencode.ai", "models.dev"],
         credentials: &[".local/share/opencode/auth.json"],
+        refreshed_credentials: &[],
     },
     Profile {
         name: "claude-code",
@@ -66,6 +71,7 @@ pub const PROFILES: &[Profile] = &[
         programs: &[".local/share/claude", ".local/bin"],
         hosts: &["api.anthropic.com"],
         credentials: &[".claude/.credentials.json"],
+        refreshed_credentials: &[],
     },
     Profile {
         name: "antigravity",
@@ -77,6 +83,7 @@ pub const PROFILES: &[Profile] = &[
         programs: &[".local/bin"],
         hosts: &[".googleapis.com"],
         credentials: &[],
+        refreshed_credentials: &[],
     },
     Profile {
         name: "hermes",
@@ -93,6 +100,9 @@ pub const PROFILES: &[Profile] = &[
         ],
         hosts: &[],
         credentials: &[".hermes/auth.json"],
+        // Hermes refreshes the token in place, so its credential must be writable inside the
+        // sandbox. The run gets a copy; the host's `~/.hermes` stays read-only.
+        refreshed_credentials: &[".hermes/auth.json"],
     },
 ];
 
@@ -412,6 +422,9 @@ pub struct Plan {
     pub env: Vec<(String, String)>,
     /// Files the supervisor made and where the sandbox reads them.
     pub provided: Vec<(PathBuf, PathBuf)>,
+    /// A writable copy of a file the supervisor made (a refreshed credential), and where the
+    /// sandbox reads it. The source is a per-run copy, never the host file.
+    pub writable_provided: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The files of `/etc` a program needs to resolve names and trust certificates; nothing else.
@@ -538,6 +551,9 @@ impl Plan {
         }
         for (from, to) in &self.provided {
             push(&mut a, &["--ro-bind", &text(from), &text(to)]);
+        }
+        for (from, to) in &self.writable_provided {
+            push(&mut a, &["--bind", &text(from), &text(to)]);
         }
         push(&mut a, &["--ro-bind", &text(&self.exe), BIN]);
         push(&mut a, &["--ro-bind", &text(&self.ipc), IPC]);

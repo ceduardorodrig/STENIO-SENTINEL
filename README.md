@@ -357,7 +357,9 @@ stenio run publish --branch agent/<name> --title "<title>"   # typed inside the 
   login in a private persistent directory (first login: `--stdin`). Every harness is told to read
   `stenio hub guide`. With `--with-credential`, variables the owner names in `run.toml`
   (`[credential_env.hermes]`, `file` and `names`) are handed over in the process environment; no
-  environment value is ever written on a command line.
+  environment value is ever written on a command line. Hermes refreshes `~/.hermes/auth.json` at
+  start-up, so its sandbox gets a writable copy of that file under the run state; the host
+  `~/.hermes` is never mounted writable.
 - Receipts (`stenio hub receipt` inside) run the command in a second sandbox with the same limits.
   Ctrl+C or a stop of the supervisor checkpoints and releases every claim of the run.
   `stenio dispatch`, `digest` and `gate report` are refused inside: they read the host.
