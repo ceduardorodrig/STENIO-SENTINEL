@@ -1401,6 +1401,17 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
         remediation: "Exit non-zero, or record it and print a non-success marker.",
     },
     RuleExplanation {
+        id: "INFRA-NET-NO-TIMEOUT",
+        name: "Network Call Without A Time Bound",
+        severity: "WARN",
+        tag: "shell",
+        summary: "curl, xh, wget, ssh and tailscale ssh in a shell script or in a unit's ExecStart= with no bound: no `timeout N` in front, no --max-time / --timeout / -T after it, no -o ConnectTimeout= for ssh, and no option bag ($CURL[@]) that carries one. --connect-timeout alone does not count: it bounds the handshake, not a transfer that stalls afterwards.",
+        rationale: "Three calls hung in the homelab: the ntfy publisher's curl, the xh poll and the Kuma dump's tailscale ssh; the poll took 36 s and every sender ends in `|| true`, so the failure was silent (GB-317, guide notification-load-reduction.md §F9).",
+        bad_example: "body=$(xh --print b get \"$BASE/$TOPIC/json?poll=1\")\nout=\"$(tailscale ssh \"root@$REMOTE\" \"sqlite3 db 'VACUUM INTO x'\")\"",
+        good_example: "body=$(xh --timeout 240 --print b get \"$BASE/$TOPIC/json?poll=1\")\nout=\"$(timeout 300 tailscale ssh \"root@$REMOTE\" \"sqlite3 db 'VACUUM INTO x'\")\"",
+        remediation: "Bound the call (--max-time/--timeout/-T, -o ConnectTimeout=N, or `timeout N` in front). A deliberate unbounded call declares `# net-timeout-exempt: <reason>` on its own line or on the line above it; without a reason the comment silences nothing.",
+    },
+    RuleExplanation {
         id: "LOCK-VERSION-PARITY",
         name: "Cargo.lock Behind Cargo.toml",
         severity: "ERROR",
