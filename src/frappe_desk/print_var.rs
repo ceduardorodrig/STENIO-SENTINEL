@@ -1,7 +1,7 @@
 //! FRAPPE-PRINT-NO-CSS-VAR (GB-192).
 
 use super::super::*;
-use super::print_css::printable;
+use super::print_css::print_lint;
 use super::support::*;
 use crate::explain::RuleExplanation;
 
@@ -18,29 +18,19 @@ pub(super) const EXPLAIN: RuleExplanation = RuleExplanation {
 };
 
 pub(super) fn run(c: &Ctx) -> Vec<Violation> {
-    let mut out = Vec::new();
-    for (p, decls) in printable(c, false) {
-        for d in decls {
-            let shorthand = d.property == "background" || d.property.starts_with("border");
-            let page = d.property == "background"
-                && d.selector
-                    .split(',')
-                    .all(|s| matches!(s.trim(), "html" | "body"));
-            if shorthand && !page && d.value.contains("var(") {
-                out.push(finding(
-                    &EXPLAIN,
-                    &rel(&c.root, &p),
-                    d.line,
-                    &format!("{}: {}", d.property, d.value),
-                    format!(
-                        "`{}: {}` on printed selector `{}`: the print engine drops the whole declaration.",
-                        d.property, d.value, d.selector
-                    ),
-                ));
-            }
-        }
-    }
-    out
+    print_lint(&EXPLAIN, c, false, |d| {
+        let shorthand = d.property == "background" || d.property.starts_with("border");
+        let page = d.property == "background"
+            && d.selector
+                .split(',')
+                .all(|s| matches!(s.trim(), "html" | "body"));
+        (shorthand && !page && d.value.contains("var(")).then(|| {
+            format!(
+                "`{}: {}` on printed selector `{}`: the print engine drops the whole declaration.",
+                d.property, d.value, d.selector
+            )
+        })
+    })
 }
 
 pub(super) fn cases() -> Vec<(String, bool)> {

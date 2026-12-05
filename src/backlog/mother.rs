@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::close::{CloseItem, header_above, rows_of};
+use super::close::{CloseItem, rows_of};
 use super::ghost::class_in;
 use super::integrity::cells;
 use super::{ARCHIVE_REL, BACKLOG_REL, queue_index};
@@ -130,13 +130,13 @@ fn resolve(root: &Path, id: &str) -> Result<Found, String> {
     let active = read(&queue.active())?;
     let archive = read(&queue.archive())?;
     let dashed = format!("{prefix}-");
-    if let Some((header, row)) = row_with_header(&active, id, &dashed) {
+    if let Some((header, row)) = row_with_header(&active, id, &dashed)? {
         return Ok(Found::Open {
             class: class_in(&header, &row),
             file: shown(root, &queue.active()),
         });
     }
-    if let Some((header, row)) = row_with_header(&archive, id, &dashed) {
+    if let Some((header, row)) = row_with_header(&archive, id, &dashed)? {
         return Ok(Found::Archived {
             state: field(&header, &row, &["state", "estado", "status"]),
             date: field(&header, &row, &["closed", "fechado"]),
@@ -154,12 +154,17 @@ fn shown(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
+/// One queue row: the header that governs it and its cells.
+type Row = (Vec<String>, Vec<String>);
+
 /// The header that governs `at` (the nearest one above it) and the row's cells.
-fn row_with_header(text: &str, id: &str, prefix: &str) -> Option<(Vec<String>, Vec<String>)> {
+fn row_with_header(text: &str, id: &str, prefix: &str) -> Result<Option<Row>, String> {
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    let at = *rows_of(&lines, id, prefix).first()?;
-    let header = header_above(&lines, at)?;
-    Some((header, cells(&lines[at])))
+    let Some(at) = rows_of(&lines, id, prefix).first().copied() else {
+        return Ok(None);
+    };
+    let header = super::governing_header(&lines, at, id)?;
+    Ok(Some((header, cells(&lines[at]))))
 }
 
 fn field(header: &[String], row: &[String], names: &[&str]) -> String {

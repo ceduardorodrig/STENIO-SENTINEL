@@ -1,7 +1,7 @@
 //! ARCH-PRINT-QTWEBKIT (GB-174).
 
 use super::super::*;
-use super::print_css::printable;
+use super::print_css::print_lint;
 use super::support::*;
 use crate::explain::RuleExplanation;
 
@@ -18,26 +18,16 @@ pub(super) const EXPLAIN: RuleExplanation = RuleExplanation {
 };
 
 pub(super) fn run(c: &Ctx) -> Vec<Violation> {
-    let mut out = Vec::new();
-    for (p, decls) in printable(c, true) {
-        for d in decls {
-            let grid = (d.property == "display" && d.value.contains("grid"))
-                || d.property.starts_with("grid-template");
-            if grid {
-                out.push(finding(
-                    &EXPLAIN,
-                    &rel(&c.root, &p),
-                    d.line,
-                    &format!("{}: {}", d.property, d.value),
-                    format!(
-                        "`{}: {}` on printable selector `{}`: QtWebKit has no CSS Grid.",
-                        d.property, d.value, d.selector
-                    ),
-                ));
-            }
-        }
-    }
-    out
+    print_lint(&EXPLAIN, c, true, |d| {
+        let grid = (d.property == "display" && d.value.contains("grid"))
+            || d.property.starts_with("grid-template");
+        grid.then(|| {
+            format!(
+                "`{}: {}` on printable selector `{}`: QtWebKit has no CSS Grid.",
+                d.property, d.value, d.selector
+            )
+        })
+    })
 }
 
 pub(super) fn cases() -> Vec<(String, bool)> {

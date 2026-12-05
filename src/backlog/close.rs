@@ -99,16 +99,6 @@ pub(super) fn rows_of(lines: &[String], id: &str, prefix: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The header that governs the row at `at`: the nearest `| ID |` header above it, normalized.
-pub(super) fn header_above(lines: &[String], at: usize) -> Option<Vec<String>> {
-    lines[..at]
-        .iter()
-        .rev()
-        .map(|l| cells(l))
-        .find(|c| c.first().is_some_and(|f| normalize_header(f) == "id"))
-        .map(|c| c.iter().map(|h| normalize_header(h)).collect())
-}
-
 pub(super) fn clean_note(note: &str) -> String {
     note.replace('|', "/")
         .split_whitespace()
@@ -253,8 +243,7 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
             }
         };
         // The header that governs this row is the nearest one above it.
-        let active_header = header_above(active, at)
-            .ok_or_else(|| format!("{id}: no table header above the row; nothing written"))?;
+        let active_header = super::governing_header(active.as_slice(), at, id.as_str())?;
         let row = cells(&active[at]);
         if row.len() != active_header.len() {
             return Err(format!(
@@ -387,7 +376,12 @@ pub fn apply(plan: &Plan) -> Result<(), String> {
 struct CloseArgs {
     /// Ids that share --state and --note, e.g. GB-008 GB-138
     ids: Vec<String>,
-    #[arg(long, default_value = "resolved", help = "resolved or discarded")]
+    #[arg(
+        long,
+        default_value = "resolved",
+        value_parser = ["resolved", "discarded"],
+        help = "resolved or discarded (an active state belongs to `stenio backlog set-state`)"
+    )]
     state: String,
     #[arg(
         long,

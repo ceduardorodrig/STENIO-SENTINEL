@@ -23,6 +23,7 @@ mod domains; // GB-259
 mod false_alive; // GB-231
 mod fundamental_probe; // GB-232
 mod kuma; // GB-014 GB-015
+pub mod log_drift; // GB-550
 mod lua_load_api; // GB-234
 mod lua_shutdown; // GB-239
 mod mtu_budget; // GB-254
@@ -70,6 +71,7 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
     fundamental_probe::EXPLAIN,  // GB-232
     kuma::EXPLAIN_LOOPBACK,      // GB-014
     kuma::EXPLAIN_NOTIFY,        // GB-015
+    log_drift::EXPLAIN,          // GB-550
     lua_load_api::EXPLAIN,       // GB-234
     lua_shutdown::EXPLAIN,       // GB-239
     mtu_budget::EXPLAIN,         // GB-254
@@ -103,6 +105,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         "domains" => domains::run_cli(rest),               // GB-259
         "false-alive" => false_alive::run_cli(rest),       // GB-231
         "kuma" => kuma::run_cli(rest),                     // GB-014 GB-015
+        "log-drift" => log_drift::run_cli(rest),           // GB-550
         "mtu" => mtu_budget::run_cli(rest),                // GB-254
         "onfailure" => onfailure::run_cli(rest),           // GB-016
         "ports" => ports_vs_ss::run_cli(rest),             // GB-013
@@ -125,6 +128,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     all.extend(false_alive::self_test_cases()); // GB-231
     all.extend(fundamental_probe::self_test_cases()); // GB-232
     all.extend(kuma::self_test_cases()); // GB-014 GB-015
+    all.extend(log_drift::self_test_cases()); // GB-550
     all.extend(lua_load_api::self_test_cases()); // GB-234
     all.extend(lua_shutdown::self_test_cases()); // GB-239
     all.extend(mtu_budget::self_test_cases()); // GB-254
@@ -167,6 +171,44 @@ fn violation(
         message,
         suggestion: Some(suggestion.to_string()),
     }
+}
+
+/// Runs `judge` over every call of every `.lua` source and collects the ERRORs it returns as
+/// `(message, suggestion)`. The two Lua rules differ only in the predicate, never in the scan.
+fn lua_lint(
+    rule_id: &str,
+    files: &[SourceFile],
+    mut judge: impl FnMut(&lua_load_api::LuaCall) -> Option<(String, &'static str)>,
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for f in files.iter().filter(|f| f.path.ends_with(".lua")) {
+        for call in lua_load_api::lua_calls(&f.content) {
+            if let Some((message, suggestion)) = judge(&call) {
+                lua_finding(&mut out, rule_id, f, &call, message, suggestion);
+            }
+        }
+    }
+    out
+}
+
+/// One ERROR of a Lua lint, anchored at the call: the rule, the file, the line and the snippet.
+fn lua_finding(
+    out: &mut Vec<Violation>,
+    rule_id: &str,
+    file: &SourceFile,
+    call: &lua_load_api::LuaCall,
+    message: String,
+    suggestion: &str,
+) {
+    out.push(violation(
+        rule_id,
+        Severity::Error,
+        &file.path,
+        call.line,
+        &call.text,
+        message,
+        suggestion,
+    ));
 }
 
 const SKIP_DIRS: &[&str] = &[
@@ -386,18 +428,26 @@ fn host_arg(args: &[String]) -> Option<String> {
 
 /// Runs a fixed read-only shell command on `host` (`local` or an ssh name).
 fn host_run(host: &str, command: &str) -> Result<String, String> {
+    host_run_secs(host, command, 20)
+}
+
+/// Same probe with an explicit ssh budget: a fleet sweep that fans out over five hosts cannot
+/// inherit the single-host 20 s default (a stalled edge VM would hide the others).
+fn host_run_secs(host: &str, command: &str, timeout_secs: u64) -> Result<String, String> {
     let this = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     if host == "local" || host.eq_ignore_ascii_case(this.trim()) {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
-        let out = crate::verify_release::spawn_with_timeout(c, std::time::Duration::from_secs(60))?;
+        let budget = timeout_secs + 60;
+        let out =
+            crate::verify_release::spawn_with_timeout(c, std::time::Duration::from_secs(budget))?;
         return if out.code == 0 {
             Ok(out.stdout)
         } else {
             Err(format!("command exited {}", out.code))
         };
     }
-    match crate::remote::run_ssh(host, command, 20) {
+    match crate::remote::run_ssh(host, command, timeout_secs) {
         crate::remote::RemoteOutcome::Success(s) => Ok(s),
         other => Err(format!("{other:?}")),
     }
