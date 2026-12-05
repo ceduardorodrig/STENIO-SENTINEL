@@ -89,21 +89,11 @@ pub fn prepare(req: &Request) -> Result<Prepared, String> {
         selectors::check_only(only, &declared_scope, &all_rules)?;
     }
     // A derived repository (third-party fork) keeps what protects its author; the laws that
-    // describe how the author builds their own software do not apply to upstream code.
-    if is(&["fork", "derived"]) {
-        let kept = [
-            "SEC-",
-            "VAULT-",
-            "DOC-",
-            "GOV-LEFTOVER-TEST-ARTIFACTS",
-            "HOMELAB-",
-            "INFRA-",
-        ];
-        rules.retain(|r| kept.iter().any(|p| r.id.starts_with(p)));
-    }
-    // A generated mirror of live configuration: secrets and infrastructure syntax only.
-    if is(&["mirror", "snapshot", "generated"]) {
-        let kept = ["SEC-", "INFRA-", "GOV-LEFTOVER-TEST-ARTIFACTS"];
+    // describe how the author builds their own software do not apply to upstream code. A generated
+    // mirror of live configuration keeps secrets and infrastructure syntax only. One table, owned
+    // by `selectors::scope_keeps`.
+    if is(&["fork", "derived"]) || is(&["mirror", "snapshot", "generated"]) {
+        let kept = selectors::scope_keeps(&declared_scope).unwrap_or_default();
         rules.retain(|r| kept.iter().any(|p| r.id.starts_with(p)));
     }
     Ok(Prepared {
