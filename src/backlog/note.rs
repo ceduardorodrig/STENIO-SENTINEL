@@ -9,7 +9,7 @@ use clap::Parser;
 
 use super::close::{clean_note, rows_of};
 use super::integrity::cells;
-use super::{BACKLOG_REL, extract_id, normalize_header, registry, resolve_queue_dir};
+use super::{BACKLOG_REL, extract_id, registry, resolve_queue_dir};
 use crate::opportunity::guarded_write;
 
 #[derive(Parser, Debug)]
@@ -73,13 +73,7 @@ pub fn plan_note(
             ));
         }
     };
-    let header: Vec<String> = lines[..at]
-        .iter()
-        .rev()
-        .map(|l| cells(l))
-        .find(|c| c.first().is_some_and(|f| normalize_header(f) == "id"))
-        .map(|c| c.iter().map(|h| normalize_header(h)).collect())
-        .ok_or_else(|| format!("{id}: no table header above the row; nothing written"))?;
+    let header = super::governing_header(&lines, at, id.as_str())?;
     let mut row = cells(&lines[at]);
     if row.len() != header.len() {
         return Err(format!(

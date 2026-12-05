@@ -1,7 +1,7 @@
 //! `FRAPPE-PERMLEVEL-ROW-PARITY` (GB-146): a level used by a field needs a readable permission
 //! row, and a row above level 0 must read; a declared deny map keeps roles off a level.
 
-use super::{Case, Rule, Tree, data_field, doctype_file, flag, int_of, read, str_of, viol};
+use super::{Case, Rule, Tree, doctype_file, flag, int_of, read, str_of, viol};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -73,25 +73,17 @@ fn run(t: &Tree) -> Vec<Violation> {
             )
         })
         .collect();
-    for d in t.docs.iter().filter(|d| !d.is_child()) {
-        for f in d.fields().iter().filter(|f| data_field(f)) {
-            let level = int_of(f, "permlevel");
-            let readable = d
-                .perms()
-                .iter()
-                .any(|p| int_of(p, "permlevel") == level && flag(p, "read"));
-            if level > 0 && !readable {
-                let name = str_of(f, "fieldname");
-                out.push(viol(
-                    &RULE,
-                    &d.rel,
-                    d.field_line(name),
-                    &format!("{name} permlevel {level}"),
-                    format!("`{}.{name}` is at permlevel {level} and no permission row of that level reads it: every role but Administrator is locked out.", d.name),
-                    "Add a permission row at that level with read=1 for the approved roles.",
-                ));
-            }
+    out.extend(super::audit_permlevel_fields(&RULE, t, |d, _f, name, level| {
+        let readable = d
+            .perms()
+            .iter()
+            .any(|p| int_of(p, "permlevel") == level && flag(p, "read"));
+        if level == 0 || readable {
+            return None;
         }
+        Some((format!("`{}.{name}` is at permlevel {level} and no permission row of that level reads it: every role but Administrator is locked out.", d.name), "Add a permission row at that level with read=1 for the approved roles."))
+    }));
+    for d in t.docs.iter().filter(|d| !d.is_child()) {
         for (i, p) in d.perms().iter().enumerate() {
             let (role, level) = (str_of(p, "role"), int_of(p, "permlevel"));
             if level == 0 {

@@ -23,6 +23,24 @@ pub(super) fn finding(
     }
 }
 
+/// A finding of `e` on one declaration of a printable page: the file, the line of the
+/// declaration and its `property: value` as the snippet.
+pub(super) fn decl_finding(
+    e: &RuleExplanation,
+    c: &Ctx,
+    page: &std::path::Path,
+    d: &super::print_css::Decl,
+    msg: String,
+) -> Violation {
+    finding(
+        e,
+        &rel(&c.root, page),
+        d.line,
+        &format!("{}: {}", d.property, d.value),
+        msg,
+    )
+}
+
 /// Files of the app package with one of the extensions, tests excluded.
 pub(super) fn sources<'a>(c: &'a Ctx, exts: &'a [&str]) -> impl Iterator<Item = &'a PathBuf> {
     c.files.iter().filter(move |p| {
