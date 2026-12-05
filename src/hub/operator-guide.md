@@ -133,6 +133,20 @@ recorded in the merge record; `stenio hub merges` shows it as a warning, and onl
 the question. It records worker, harness, model, session, host, repository, pull request, title,
 head, merge commit, file count, checks, time and how to undo; `stenio hub merges` reads it back.
 
+**A merge closes nothing by itself (and now it can close what a receipt proves).** The record names
+the merge commit; a row cited by the body (`Closes GB-NNN`, `Fixes HB-NNN`, `Resolves SB-NNN`) stays
+open until it is closed, and the text of the pull request is a request, never a permission. After the
+merge, this command reads the merged pull request and closes the cited rows **only** where the ledger
+holds an authoritative replay receipt for that row (`stenio hub receipt --row <ID> --tree <dir>` on the
+tree that has the work) and the queue's archive is not drifted from the engine's last write:
+
+    stenio backlog close-from-pr --repo <owner/name> --pr <n> [--date YYYY-MM-DD] [--dry-run]
+
+Each row it cannot prove stays open and is printed with the reason (`left open GB-001: no
+authoritative replay receipt...`), so a body of text can never close a row on its own; a drifted
+archive refuses with `outside_engine` and names `stenio backlog adopt`, the owner's repair. The
+closing note cites the merge commit and the archive row carries the date.
+
 **Blind diff review (Goldfish, GB-522).** An ordinary pull request can also carry a review receipt
 from a reviewer that sees only the diff:
 
