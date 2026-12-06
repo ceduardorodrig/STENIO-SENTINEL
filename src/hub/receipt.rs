@@ -1042,7 +1042,7 @@ pub fn measure(dir: &Path, command: &[String]) -> HubResult<Value> {
     }))
 }
 
-fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
+pub(super) fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
     let found: Option<String> = conn
         .query_row(
             "SELECT payload FROM events WHERE type = ?1 AND resource = ?2 \
@@ -1214,7 +1214,7 @@ fn refuse_hidden(dir: &Path) -> HubResult<()> {
 }
 
 /// Whether the newest receipt still proves its tree.
-fn judge(receipt: &Value) -> HubResult<()> {
+pub(super) fn judge(receipt: &Value) -> HubResult<()> {
     check_shape(receipt)?;
     let text = |key: &str| receipt[key].as_str().unwrap_or_default().to_string();
     let again = "run `stenio hub receipt` again on the final tree";
