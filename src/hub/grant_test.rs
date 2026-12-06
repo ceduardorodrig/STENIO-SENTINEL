@@ -677,6 +677,26 @@ fn g12_the_audit_verifies_every_signed_act_again() -> Outcome {
         report["problems"].to_string().contains("does not cover"),
         "{report}"
     );
+    // A question whose deadline passed is answered by the ledger itself, not by an owner act:
+    // `owner::apply_defaults` writes `via = "deadline"`, and nobody decided anything there.
+    let f = Fixture::new()?;
+    let mut store = f.store()?;
+    f.enroll(true, "")?;
+    assert!(grant::required(&mut store)?);
+    store.write(|tx| {
+        super::store::append(
+            tx,
+            super::store::NewEvent {
+                worker: "",
+                run: None,
+                kind: "answer",
+                resource: "",
+                payload: serde_json::json!({"id": 1, "answer": "stay blocked", "via": "deadline"}),
+            },
+        )
+        .map(|_| ())
+    })?;
+    assert_eq!(clean(&mut store)?["ok"], true);
     Ok(())
 }
 
