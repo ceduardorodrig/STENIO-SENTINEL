@@ -38,6 +38,7 @@ pub mod receipt;
 pub mod remote;
 pub mod resource;
 pub mod route;
+mod schema;
 mod selftest;
 pub mod server;
 pub mod signers;

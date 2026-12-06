@@ -705,6 +705,9 @@ fn execute(command: Cmd) -> HubResult<Value> {
             request_grant,
             grant_for,
         } => {
+            // The policy comes from the settings file: a client config in the environment is
+            // never parsed as settings, and a missing settings file is named before the forge.
+            Config::check_for_merge()?;
             let options = merge::Options {
                 require_review,
                 request_grant,
