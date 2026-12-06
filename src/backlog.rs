@@ -35,6 +35,7 @@
 //! from the table header, so the layout can grow (e.g. `Recurrence`) without touching the
 //! engine.
 
+pub mod artefact;
 pub mod close;
 pub mod close_from_pr;
 pub mod ghost;
