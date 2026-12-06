@@ -617,7 +617,10 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
         let content = forge
             .raw(&format!("repos/{repo}/contents/{path}?ref={head}"))
             .map_err(|e| {
-                refuse("acl_failed", format!("{path} at {head} cannot be read: {e}"))
+                refuse(
+                    "acl_failed",
+                    format!("{path} at {head} cannot be read: {e}"),
+                )
             })?;
         let lock_path = match path.rsplit_once('/') {
             Some((dir, _)) => format!("{dir}/policy.lock"),
@@ -631,9 +634,8 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
                     format!("{lock_path} at {head} cannot be read: {e}"),
                 )
             })?;
-        let report = crate::acl::check_texts(&content, Some(&lock_text)).map_err(|e| {
-            refuse("acl_failed", format!("{path} at {head}: {e}"))
-        })?;
+        let report = crate::acl::check_texts(&content, Some(&lock_text))
+            .map_err(|e| refuse("acl_failed", format!("{path} at {head}: {e}")))?;
         if !report.ok() {
             let said: Vec<String> = report
                 .findings
