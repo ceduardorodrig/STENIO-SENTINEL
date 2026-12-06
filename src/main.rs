@@ -726,6 +726,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(verify_release::self_test_cases())
         .chain(pre_release::self_test_cases())
         .chain(infra::compose_restart_cases())
+        .chain(infra::socket_proxy_cases())
         .chain(backlog::self_test_cases())
         .chain(backlog::close_from_pr::self_test_cases())
         .chain(backlog::outside::self_test_cases())
