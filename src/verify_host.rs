@@ -6,7 +6,6 @@
 //! come from `docker inspect` (fixed command) and follow `INFRA-COMPOSE-RESTART-POLICY`.
 
 use clap::Parser;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -295,16 +294,6 @@ pub fn check_version(t: &dyn Transport, container: &str) -> Line {
     }
 }
 
-fn local_hash(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(
-        Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
-}
-
 pub fn run_cli(argv: &[String]) -> i32 {
     let a = match HostArgs::try_parse_from(argv) {
         Ok(a) => a,
@@ -348,7 +337,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
     );
     let mut lines: Vec<Line> = files
         .iter()
-        .map(|f| check_parity(&t, f, local_hash(&a.repo_root.join(&f.repo))))
+        .map(|f| {
+            check_parity(
+                &t,
+                f,
+                crate::util::sha256_file_hex(&a.repo_root.join(&f.repo)),
+            )
+        })
         .collect();
     lines.push(check_policies(&t));
     if let Some(max) = parity.unit_restarts_max {

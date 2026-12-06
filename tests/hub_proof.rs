@@ -166,19 +166,21 @@ fn commit(dir: &std::path::Path) -> Fallible {
 }
 
 fn close(f: &Fixture) -> Result<(bool, String), Box<dyn std::error::Error>> {
-    let out = f
-        .command()
-        .args([
-            "backlog",
-            "close",
-            "GB-001",
-            "--note",
-            "done",
-            "--dry-run",
-            "--path",
-        ])
-        .arg(f.vault())
-        .output()?;
+    close_row(f, "GB-001", true)
+}
+
+/// `backlog close <id> --note done`, dry or real, under the fixture's vault.
+fn close_row(
+    f: &Fixture,
+    id: &str,
+    dry_run: bool,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let mut command = f.command();
+    command.args(["backlog", "close", id, "--note", "done"]);
+    if dry_run {
+        command.arg("--dry-run");
+    }
+    let out = command.arg("--path").arg(f.vault()).output()?;
     Ok((
         out.status.success(),
         format!(
@@ -297,6 +299,191 @@ fn a_content_receipt_of_a_vault_goes_stale_when_a_note_changes() -> Fallible {
     assert_eq!(code, Some(0), "{green}");
     f.ok(&["closable", "--row", "GB-001"])?;
     assert!(close(&f)?.0);
+    Ok(())
+}
+
+#[test]
+fn three_closes_in_a_row_leave_every_receipt_valid() -> Fallible {
+    let f = Fixture::new("three-closes")?;
+    let w = f.join("claude")?;
+    let tree = f.vault();
+    let record = |row: &str| -> Fallible {
+        f.claim(&w, &format!("row:{row}"))?;
+        let out = f
+            .command()
+            .arg("hub")
+            .args(["receipt", "--worker", &w, "--row", row, "--tree"])
+            .arg(&tree)
+            .args(["--json", "--", "true"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (code, value) = finish(out)?;
+        assert_eq!(code, 0, "{row} -> {value}");
+        Ok(())
+    };
+    let closed = ["GB-001", "GB-002", "GB-003"];
+    for (n, row) in closed.iter().enumerate() {
+        record(row)?;
+        let (done, why) = close_row(&f, row, false)?;
+        assert!(done, "{row}: {why}");
+        // The act of closing rewrites the queue and the `pending:` index of area.md. Every
+        // receipt recorded so far must still prove the tree, not only the newest one.
+        for earlier in &closed[..=n] {
+            f.ok(&["closable", "--row", earlier])?;
+        }
+    }
+
+    // (c) A real work file changed: the proof stops, including for a row already closed.
+    let area = f.vault().join("governance/area.md");
+    let body = fs::read_to_string(&area)?;
+    fs::write(&area, format!("{body}\nedited body\n"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // (d) A hand edit of the queue is invisible to the fingerprint on purpose: the ledger's own
+    // record is the mechanism that catches it, and the next close refuses outside the engine.
+    record("GB-004")?;
+    let archive = f.vault().join("governance/backlog-archive.md");
+    let text = fs::read_to_string(&archive)?;
+    fs::write(
+        &archive,
+        format!("{text}| GB-900 | hand edit | x | 🟡 | resolved | 2026-12-04 | — |\n"),
+    )?;
+    f.ok(&["closable", "--row", "GB-004"])?;
+    let (done, why) = close_row(&f, "GB-004", false)?;
+    assert!(!done && why.contains("changed outside the engine"), "{why}");
+    Ok(())
+}
+
+#[test]
+fn a_receipt_survives_mtime_churn_and_still_sees_every_content_change() -> Fallible {
+    let f = Fixture::new("churn")?;
+    let w = f.join("claude")?;
+    f.claim(&w, "row:GB-001")?;
+    let receipt = |tree: &std::path::Path, command: &[&str]| {
+        let mut args = vec![
+            "receipt",
+            "--worker",
+            &w,
+            "--row",
+            "GB-001",
+            "--tree",
+            tree.to_str().ok_or("path")?,
+            "--json",
+            "--",
+        ];
+        args.extend_from_slice(command);
+        let out = f.command().arg("hub").args(&args).output()?;
+        let value: Value = serde_json::from_slice(&out.stdout)?;
+        Ok::<_, Box<dyn std::error::Error>>((out.status.code(), value))
+    };
+    // (a) Every mtime moves, not one byte does: Syncthing rewriting a vault must not void a proof.
+    let notes = f.root.join("notes");
+    fs::create_dir_all(&notes)?;
+    fs::write(notes.join("session.md"), "one\n")?;
+    let touched = [
+        "sh",
+        "-c",
+        "find . -exec touch -d '2001-02-03 04:05:06' {} +",
+    ];
+    let (code, green) = receipt(&notes, &touched)?;
+    assert_eq!(
+        (code, &green["authoritative"]),
+        (Some(0), &json!(true)),
+        "{green}"
+    );
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+
+    // (b) A single byte stops the proof.
+    fs::write(notes.join("session.md"), "two\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // (c) A new file is delivered content, and removing it returns the tree to its proof.
+    let (code, green) = receipt(&notes, &["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    fs::write(notes.join("new.md"), "n\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::remove_file(notes.join("new.md"))?;
+    f.ok(&["closable", "--row", "GB-001"])?;
+
+    // (d) A deleted delivered file stops it too.
+    fs::remove_file(notes.join("session.md"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // The same four cases on a Git checkout, where the index's stat cache used to be the verdict.
+    let dir = checkout(&f)?;
+    let (code, green) = receipt(&dir, &touched)?;
+    assert_eq!(
+        (code, &green["authoritative"], &green["vcs"]),
+        (Some(0), &json!(true), &json!("git")),
+        "{green}"
+    );
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+
+    fs::write(dir.join("a.txt"), "two\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::write(dir.join("new.txt"), "n\n")?;
+    let (code, green) = receipt(&dir, &["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    fs::write(dir.join("later.txt"), "l\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::remove_file(dir.join("a.txt"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    Ok(())
+}
+
+#[test]
+fn a_done_row_without_a_receipt_is_claimed_again_for_it_and_closes() -> Fallible {
+    let f = Fixture::new("done-receipt")?;
+    let (w, other) = (f.join("claude")?, f.join("hermes")?);
+    let fence = f.claim(&w, "row:GB-001")?.to_string();
+    f.ok(&[
+        "handback",
+        "--lesson",
+        "none",
+        "--worker",
+        &w,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence,
+        "--verdict",
+        "done",
+        "--proof",
+        "cargo test: ok",
+    ])?;
+
+    // The row is final for another worker; what is missing is the receipt, not the result.
+    f.refused(&["claim", "--worker", &other, "row:GB-001"], "row_final")?;
+    f.refused(&["closable", "--row", "GB-001"], "no_receipt")?;
+    let (closed, why) = close(&f)?;
+    assert!(!closed && why.contains("no_receipt"), "{why}");
+
+    // Its own worker takes it once more, with no new run, and records the receipt it lacked.
+    let again = f.claim(&w, "row:GB-001")?;
+    assert!(again > fence.parse::<i64>()?, "{again}");
+    let out = f
+        .command()
+        .arg("hub")
+        .args(["receipt", "--worker", &w, "--row", "GB-001", "--tree"])
+        .arg(f.vault())
+        .args(["--json", "--", "true"])
+        .output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let receipt: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(receipt["vcs"], json!("content"), "{receipt}");
+
+    // With the receipt the row closes, and it is final again: a new attempt needs a new run.
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+    f.refused(&["claim", "--worker", &w, "row:GB-001"], "row_final")?;
     Ok(())
 }
 

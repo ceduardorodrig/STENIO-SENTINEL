@@ -6,7 +6,7 @@ use std::path::Path;
 
 use regex::Regex;
 
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -44,6 +44,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     ) else {
         return;
     };
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         let rel = ctx.display(&path).to_lowercase();
         let translation = ["locale/", "i18n/", "pt-br", "pt_br", "ptbr", ".pt.md"]
@@ -63,17 +64,11 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
             .filter(|(_, l)| crate::comments::is_portuguese_comment(&noise.replace_all(l, " ")))
             .collect();
         if let Some((idx, line)) = hits.first() {
-            out.push(finding(
-                &RULE.explain,
-                Severity::Warning,
-                ctx.display(&path),
-                idx + 1,
-                line,
-                format!(
-                    "{} line(s) of Portuguese prose in a tier A repository",
-                    hits.len()
-                ),
-            ));
+            let why = format!(
+                "{} line(s) of Portuguese prose in a tier A repository",
+                hits.len()
+            );
+            report.at(&path, *idx, line, Severity::Warning, why);
         }
     }
 }
