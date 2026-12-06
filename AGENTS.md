@@ -47,6 +47,33 @@ The `INFRA-COMPOSE-*` checks (YAML syntax, restart policy, **healthcheck presenc
 - `SEC-*` rules are deliberately **not** run on the mirror: it is captured content, not our authored tree.
 - A service may declare the documented exception for **distroless** images instead of a healthcheck: `labels: {homelab.healthcheck: watchdog}` (covered by an external watchdog — the `dns-watchdog` crate in `MNEMOCINE-OPS/provisioning/`).
 
+## Build paths resolved statically (`BUILD-PATH-EXISTS`, GB-193 — 2026-12-04)
+
+`src/build_paths.rs` resolves every path a build would read and reports the ones that do not
+exist, with `path:line`. `docker compose config`, `docker build --check` and even `docker build
+--dry-run` accept a broken path; only the real build fails, usually mid-release.
+
+- **Dockerfile `COPY`/`ADD`** — each source is resolved against the **build context**, never the
+  Dockerfile's directory: the context comes from the compose service that builds it
+  (`build.context`, `dockerfile`); with no compose declaration it is the Dockerfile's parent.
+  A leading `/` and every `../` are stripped, as Docker does
+  ([Dockerfile reference](https://docs.docker.com/reference/dockerfile/#copy)).
+- **Compose** — `build.context`, `build.dockerfile` (relative to its context) and every relative
+  bind mount of a **file** (`./conf/app.conf:/etc/app.conf` and the long `type: bind` form) are
+  checked against the compose file's directory. A missing bind **directory** (`./logs`,
+  `./models`) is a note: Docker creates it empty on first start, so it never fails the start.
+- **Skipped with a note, never accused:** `COPY --from=` (another stage or image), a remote
+  `ADD` URL, a source carrying a build variable (`${ARG}`), a wildcard (resolved through its
+  literal directory prefix), an absolute host path, a named volume, `dockerfile_inline`, a
+  remote build context, and a **variant** Dockerfile (`Dockerfile.umami`) that no compose build
+  declares and whose sources resolve nowhere in the tree — an upstream recipe kept for
+  reference, not ours to judge. The note is one line per file in the `Build Path Subsystem`
+  section.
+- **Generated paths are declared, not tolerated:** `build-path-allowlist.txt` at the audit root,
+  one repository-relative prefix per line, `#` starts a comment.
+- Runs in the `hub` and `homelab` scopes (`--tag infra`, `--only BUILD-PATH-EXISTS`); the read-only
+  mirror and `golden/` copies are not walked, because their paths belong to the source host.
+
 ## DRY engine coverage (`ARCH-DRY-DUPLICATION`, v4.1 — 2026-10-09)
 
 The DRY engine runs in **two layers** and grades severity (it never silences):

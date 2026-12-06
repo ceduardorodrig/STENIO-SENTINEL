@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backlog::{self, audit_backlog};
 use crate::baseline::Whitelist;
+use crate::build_paths;
 use crate::config::SteniocheckConfig;
 use crate::cv::audit_curriculum_vitae;
 use crate::doc::audit_documentation;
@@ -582,6 +583,23 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         report.violations.extend(found);
     }
 
+    // ── Build paths (BUILD-PATH-EXISTS, GB-193) ────────────────────────────
+    // A COPY/ADD source, a compose build declaration and a relative bind mount are resolved
+    // against the tree the build would read; the build is the only other place that notices a
+    // path was renamed or deleted, and it notices during a release.
+    let mut build_messages = Vec::new();
+    let should_audit_build = (is_hub_active || is_homelab_active)
+        && (tag_lower.as_deref() == Some("infra") || tag_lower.is_none())
+        && only_rule.is_none_or(|s| s.eq_ignore_ascii_case(build_paths::RULE_ID));
+    if should_audit_build {
+        let found = build_paths::audit(&req.path);
+        report.total_files_scanned += found.total_files_scanned;
+        build_messages = found.messages;
+        let mut found_violations = found.violations;
+        selectors::retain_tag(&mut found_violations, tag_lower.as_deref(), &all_rules);
+        report.violations.extend(found_violations);
+    }
+
     // ── CI workflow rules (CI-STEP-STENIO-PARITY GB-262, CI-RUST-COMPILE-ON-DEPENDENCY-PR GB-272, CI-RULE-SCOPE-NEVER-INVOKED GB-283)
     let should_audit_ci = (tag_lower.as_deref() == Some("ci") || tag_lower.is_none())
         && only_rule
@@ -769,6 +787,11 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
             is_homelab_active && !homelab_messages.is_empty(),
             "Mnemocine Homelab Subsystem (Infrastructure)",
             homelab_messages,
+        ),
+        (
+            should_audit_build && !build_messages.is_empty(),
+            "Build Path Subsystem (Dockerfile & Compose)",
+            build_messages,
         ),
         (
             is_vault_active && !vault_messages.is_empty(),

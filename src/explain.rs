@@ -1511,6 +1511,17 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
         remediation: "Set restart: unless-stopped; keep one-shots at restart: \"no\" with a dependant waiting for completion.",
     },
     RuleExplanation {
+        id: "BUILD-PATH-EXISTS",
+        name: "Build Path Does Not Exist",
+        severity: "ERROR",
+        tag: "infra",
+        summary: "A Dockerfile COPY/ADD source, a compose build.context or build.dockerfile and a relative compose bind mount must exist in the tree, resolved against the build context the service declares. The finding names the file, the line and the missing path.",
+        rationale: "GB-193 measured the class twice: docker compose config, docker build --check and docker build --dry-run all accept a compose file whose dockerfile is absent, so a renamed or deleted path is found only when a release runs the build (app/Dockerfile.vision stayed referenced after 910a8e8 deleted it). A COPY source is relative to the build context, never to the Dockerfile's directory, so the rule resolves the context from the compose service first. COPY --from=, a remote ADD URL, a ${ARG} source and a wildcard are skipped with a note, not accused: only the build knows their value. A generated path is declared in build-path-allowlist.txt (one repository-relative prefix per line).",
+        bad_example: "services:\\n  app:\\n    build:\\n      dockerfile: app/Dockerfile.vision\\n    volumes:\\n      - ./conf/site.conf:/etc/site.conf",
+        good_example: "services:\\n  app:\\n    build:\\n      context: app\\n      dockerfile: Dockerfile\\n    volumes:\\n      - ./conf/site.conf:/etc/site.conf   # conf/site.conf exists",
+        remediation: "Create the path, fix the reference, or declare a path the build generates in build-path-allowlist.txt. Run `stenio --only BUILD-PATH-EXISTS --path <tree>` to see every resolved source.",
+    },
+    RuleExplanation {
         id: "VIZ-PANEL-SCHEMA",
         name: "Dashboard Panel Type Against The Field It Measures",
         severity: "ERROR",
