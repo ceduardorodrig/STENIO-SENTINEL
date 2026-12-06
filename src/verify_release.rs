@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::config::FrappeConfig;
@@ -1277,13 +1278,19 @@ const HOST_COMPOSE_DRIFT: &str =
     "services:\n  backend:\n    environment:\n      DB_HOST: db\n      SESSION_COOKIE_SECURE: 1\n";
 
 /// A compose file on disk: the parity check reads the repository side locally, so a fixture has to
-/// exist as a real file.
+/// exist as a real file. The path is fixed per process and the file is never removed: `self_test_cases`
+/// used to delete the directory when it returned, and `offline_checks` runs it in parallel with the
+/// compose-hash cases, so a reader could see the file gone and the case went red on a many-core
+/// runner (CI, 2026-12-05). The file is ~100 bytes in the system temp directory.
 fn compose_fixture(text: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("stenio-vr-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("compose.yml");
-    let _ = std::fs::write(&path, text);
-    path
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("stenio-vr-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("compose.yml")
+    });
+    let _ = std::fs::write(path, text);
+    path.clone()
 }
 
 fn fixture_opts() -> Opts {
@@ -1389,10 +1396,8 @@ fn good_fake(o: &Opts) -> BTreeMap<Cmd, (i32, String)> {
 pub fn self_test_cases() -> Vec<(String, bool)> {
     let mut cases = self_test_cases_inner();
     cases.extend(published::self_test_cases());
-    // The parity check needs a real compose file; the fixture directory is not an artifact to keep.
-    let _ = std::fs::remove_dir_all(
-        std::env::temp_dir().join(format!("stenio-vr-{}", std::process::id())),
-    );
+    // The compose fixture is deliberately left in the system temp directory: removing it here raced
+    // the compose-hash cases that `offline_checks` runs in parallel (see `compose_fixture`).
     cases
 }
 
