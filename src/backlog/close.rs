@@ -168,107 +168,174 @@ fn documents(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Computes every change needed to close `items` under `root`; writes nothing.
-pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String> {
+/// A queue's files as they were before the first change, keyed by prefix:
+/// (queue, dir, active before, active lines, archive before, archive lines).
+type Loaded = (Queue, PathBuf, String, Vec<String>, String, Vec<String>);
+
+/// A row a wave could not close, and the reason its own check gave.
+#[derive(Clone, Debug)]
+pub struct Skip {
+    pub id: String,
+    pub why: String,
+}
+
+/// What placing one row produced.
+struct Placed {
+    row: String,
+    warning: Option<String>,
+    check: Vec<String>,
+}
+
+/// Validates one row and places it in the in-memory queue files; mutates nothing before the last
+/// check passes.
+///
+/// Every refusal here concerns this row alone, so a wave can leave it open and close the others.
+/// `with_mother` runs GB-673's mother check for this row — a wave pays one row for a bad mother —
+/// where [`plan`] checks every mother of the batch once and before anything else.
+fn place(
+    root: &Path,
+    item: &CloseItem,
+    id: &str,
+    date: &str,
+    files: &mut BTreeMap<String, Loaded>,
+    discarding: &[String],
+    with_mother: bool,
+) -> Result<Placed, String> {
+    if !CLOSED_STATES.contains(&item.state.as_str()) {
+        return Err(format!(
+            "{id}: state '{}' is not 'resolved' or 'discarded'",
+            item.state
+        ));
+    }
+    if clean_note(&item.note).is_empty() {
+        return Err(format!("{id}: a closing note is mandatory"));
+    }
+    let check = if with_mother {
+        super::mother::check_one(root, item, discarding)?
+    } else {
+        Vec::new()
+    };
+    let q = registry()
+        .into_iter()
+        .find(|q| extract_id(id, &q.prefix).is_some())
+        .ok_or_else(|| format!("{id}: no queue has this prefix (backlog-queues.toml)"))?;
+    if !files.contains_key(&q.prefix) {
+        let dir = resolve_queue_dir(root, &q)
+            .ok_or_else(|| format!("{id}: queue {} not found under {}", q.name, root.display()))?;
+        let read = |name: &str| {
+            let p = dir.join(name);
+            fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))
+        };
+        let active = read(BACKLOG_REL)?;
+        let archive = read(ARCHIVE_REL)?;
+        let al = active.split('\n').map(str::to_string).collect();
+        let hl = archive.split('\n').map(str::to_string).collect();
+        files.insert(q.prefix.clone(), (q.clone(), dir, active, al, archive, hl));
+    }
+    let Some((_, _, _, active, _, archive)) = files.get_mut(&q.prefix) else {
+        return Err(format!("{id}: queue not loaded"));
+    };
+
+    let archived = rows_of(archive, id, &q.prefix);
+    if let Some(i) = archived.first() {
+        return Err(format!(
+            "{id} is already in {ARCHIVE_REL} (line {}); nothing written",
+            i + 1
+        ));
+    }
+    let found = rows_of(active, id, &q.prefix);
+    let at = match found.as_slice() {
+        [one] => *one,
+        [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
+        many => {
+            let lines: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
+            return Err(format!(
+                "{id} identifies {} rows of {BACKLOG_REL} (lines {}): renumber first; nothing written",
+                many.len(),
+                lines.join(", ")
+            ));
+        }
+    };
+    // The header that governs this row is the nearest one above it.
+    let active_header = super::governing_header(active.as_slice(), at, id)?;
+    let row = cells(&active[at]);
+    if row.len() != active_header.len() {
+        return Err(format!(
+            "{id}: line {} has {} cells, the header has {} (an unescaped '|'?); fix the row first; nothing written",
+            at + 1,
+            row.len(),
+            active_header.len()
+        ));
+    }
+    let table = id_table(archive)
+        .ok_or_else(|| format!("{id}: {ARCHIVE_REL} has no '| ID |' table; nothing written"))?;
+    let new_row = archive_row(&table.header, &active_header, &row, item, date);
+    archive.insert(table.last + 1, new_row.clone());
+    active.remove(at);
+    let warning = active_header
+        .iter()
+        .position(|h| h.starts_with("recurr") || h.starts_with("recorr"))
+        .and_then(|i| row.get(i))
+        .filter(|c| c.chars().any(|c| c.is_ascii_digit()))
+        .map(|rec| {
+            format!("{id} recurred from {rec}: check the 'Recurred-by' cell of that archived row")
+        });
+    Ok(Placed {
+        row: new_row,
+        warning,
+        check,
+    })
+}
+
+/// Plans every row; `skip` decides what one row's refusal costs.
+///
+/// Without `skip` the batch is all-or-nothing: the first refusal is the plan's error (GB-252).
+/// With `skip` the row is reported and the others are planned — a wave closes what passed and
+/// says what it left open.
+fn plan_each(
+    root: &Path,
+    items: &[CloseItem],
+    date: &str,
+    skip: bool,
+) -> Result<(Plan, Vec<Skip>), String> {
     if items.is_empty() {
         return Err("no id to close".to_string());
     }
     if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
         return Err(format!("--date '{date}' is not YYYY-MM-DD"));
     }
-    let mut seen = BTreeSet::new();
+    let discarding: Vec<String> = items
+        .iter()
+        .filter(|i| i.state == "discarded")
+        .map(|i| i.id.trim().to_uppercase())
+        .collect();
     // GB-673: a discarded note names the row that absorbs it; that id is resolved before anything
     // is planned, so a mother that closed, vanished or cannot absorb refuses the whole batch.
-    let checks = super::mother::check(root, items)?;
-    // queue prefix -> (queue, dir, active before, active lines, archive before, archive lines)
-    type Files = (Queue, PathBuf, String, Vec<String>, String, Vec<String>);
-    let mut files: BTreeMap<String, Files> = BTreeMap::new();
+    let mut checks = if skip {
+        Vec::new()
+    } else {
+        super::mother::check(root, items)?
+    };
+    let mut files: BTreeMap<String, Loaded> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
+    let mut skipped: Vec<Skip> = Vec::new();
+    let mut seen = BTreeSet::new();
 
     for item in items {
         let id = item.id.trim().to_uppercase();
         if !seen.insert(id.clone()) {
             return Err(format!("{id} is listed twice"));
         }
-        if !CLOSED_STATES.contains(&item.state.as_str()) {
-            return Err(format!(
-                "{id}: state '{}' is not 'resolved' or 'discarded'",
-                item.state
-            ));
-        }
-        if clean_note(&item.note).is_empty() {
-            return Err(format!("{id}: a closing note is mandatory"));
-        }
-        let q = registry()
-            .into_iter()
-            .find(|q| extract_id(&id, &q.prefix).is_some())
-            .ok_or_else(|| format!("{id}: no queue has this prefix (backlog-queues.toml)"))?;
-        if !files.contains_key(&q.prefix) {
-            let dir = resolve_queue_dir(root, &q).ok_or_else(|| {
-                format!("{id}: queue {} not found under {}", q.name, root.display())
-            })?;
-            let read = |name: &str| {
-                let p = dir.join(name);
-                fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))
-            };
-            let active = read(BACKLOG_REL)?;
-            let archive = read(ARCHIVE_REL)?;
-            let al = active.split('\n').map(str::to_string).collect();
-            let hl = archive.split('\n').map(str::to_string).collect();
-            files.insert(q.prefix.clone(), (q.clone(), dir, active, al, archive, hl));
-        }
-        let Some((_, _, _, active, _, archive)) = files.get_mut(&q.prefix) else {
-            return Err(format!("{id}: queue not loaded"));
-        };
-
-        let archived = rows_of(archive, &id, &q.prefix);
-        if let Some(i) = archived.first() {
-            return Err(format!(
-                "{id} is already in {ARCHIVE_REL} (line {}); nothing written",
-                i + 1
-            ));
-        }
-        let found = rows_of(active, &id, &q.prefix);
-        let at = match found.as_slice() {
-            [one] => *one,
-            [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
-            many => {
-                let lines: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
-                return Err(format!(
-                    "{id} identifies {} rows of {BACKLOG_REL} (lines {}): renumber first; nothing written",
-                    many.len(),
-                    lines.join(", ")
-                ));
+        match place(root, item, &id, date, &mut files, &discarding, skip) {
+            Ok(placed) => {
+                rows.push((id, placed.row));
+                warnings.extend(placed.warning);
+                checks.extend(placed.check);
             }
-        };
-        // The header that governs this row is the nearest one above it.
-        let active_header = super::governing_header(active.as_slice(), at, id.as_str())?;
-        let row = cells(&active[at]);
-        if row.len() != active_header.len() {
-            return Err(format!(
-                "{id}: line {} has {} cells, the header has {} (an unescaped '|'?); fix the row first; nothing written",
-                at + 1,
-                row.len(),
-                active_header.len()
-            ));
+            Err(why) if skip => skipped.push(Skip { id, why }),
+            Err(why) => return Err(why),
         }
-        let table = id_table(archive)
-            .ok_or_else(|| format!("{id}: {ARCHIVE_REL} has no '| ID |' table; nothing written"))?;
-        let new_row = archive_row(&table.header, &active_header, &row, item, date);
-        archive.insert(table.last + 1, new_row.clone());
-        active.remove(at);
-        let rec = active_header
-            .iter()
-            .position(|h| h.starts_with("recurr") || h.starts_with("recorr"))
-            .and_then(|i| row.get(i))
-            .filter(|c| c.chars().any(|c| c.is_ascii_digit()));
-        if let Some(rec) = rec {
-            warnings.push(format!(
-                "{id} recurred from {rec}: check the 'Recurred-by' cell of that archived row"
-            ));
-        }
-        rows.push((id, new_row));
     }
 
     let ids: Vec<String> = rows.iter().map(|(i, _)| i.clone()).collect();
@@ -325,13 +392,36 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     let mut changes = archives;
     changes.extend(actives);
     changes.extend(docs);
-    Ok(Plan {
-        changes,
-        rows,
-        warnings,
-        checks,
-        queues,
-    })
+    Ok((
+        Plan {
+            changes,
+            rows,
+            warnings,
+            checks,
+            queues,
+        },
+        skipped,
+    ))
+}
+
+/// Computes every change needed to close `items` under `root`; writes nothing.
+///
+/// All-or-nothing: one row that fails its own check refuses the batch (GB-252).
+pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String> {
+    plan_each(root, items, date, false).map(|(plan, _)| plan)
+}
+
+/// Computes what a wave can close and what it must leave open; writes nothing, takes no lock.
+///
+/// A row that fails its own check is a [`Skip`] and costs nothing to the others. A refusal that
+/// belongs to the file rather than to a row — an empty batch, a repeated id, an invalid date — is
+/// still an error, because leaving "the file" open would say nothing.
+pub fn plan_wave(
+    root: &Path,
+    items: &[CloseItem],
+    date: &str,
+) -> Result<(Plan, Vec<Skip>), String> {
+    plan_each(root, items, date, true)
 }
 
 /// Writes the plan; on a failure the files already written are restored.

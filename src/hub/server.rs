@@ -33,6 +33,9 @@ use super::{
 /// How long the queue write claim of one engine write lasts if its end never arrives.
 const WRITE_LEASE_MS: i64 = 120_000;
 
+/// The most events one wave may record: a queue has hundreds of rows, never thousands.
+const MAX_WAVE_EVENTS: usize = 500;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Client {
@@ -293,6 +296,47 @@ fn guard_begin(store: &mut Store, writer: &str, prefixes: &[String]) -> HubResul
     })
 }
 
+/// The per-row and batch events of a wave, sent by the engine that measured and named them: the
+/// ledger stores them and decides nothing (backlog-method.md section 6). Any other kind is refused,
+/// so this operation cannot write receipts, claims questions or grants through the back door.
+fn wave_events(store: &mut Store, worker: &str, args: &Map<String, Value>) -> HubResult<Value> {
+    let events = args
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if events.len() > MAX_WAVE_EVENTS {
+        return Err(HubError::Usage(format!(
+            "a wave records at most {MAX_WAVE_EVENTS} events"
+        )));
+    }
+    let count = events.len();
+    store.write(|tx| {
+        for event in &events {
+            let kind = match event["kind"].as_str().unwrap_or_default() {
+                "backlog_row" => "backlog_row",
+                "backlog_wave" => "backlog_wave",
+                other => {
+                    return Err(HubError::Usage(format!(
+                        "{other} is not a wave event (backlog_row or backlog_wave)"
+                    )));
+                }
+            };
+            append(
+                tx,
+                NewEvent {
+                    worker,
+                    run: None,
+                    kind,
+                    resource: event["resource"].as_str().unwrap_or_default(),
+                    payload: event["payload"].clone(),
+                },
+            )?;
+        }
+        Ok(json!({"ok": true, "events": count}))
+    })
+}
+
 /// After the write: ends the claims that `guard_begin` took and records what changed.
 fn guard_end(
     store: &mut Store,
@@ -373,6 +417,11 @@ pub fn dispatch(
                 &strings(&args, "prefixes"),
                 args.get("written").filter(|v| !v.is_null()),
             );
+        }
+        "wave_events" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            return wave_events(&mut store, &worker, &args);
         }
         "queue_history" => {
             return store.read(|c| Ok(json!({"ok": true, "events": guard::recorded_writes(c)?})));
