@@ -1366,6 +1366,48 @@ fn check_self_test(r: &dyn Runner, a: &RelArgs) -> Line {
     }
 }
 
+/// GB-036: a tag may not ship while the gate on the engine's own tree is red. The release used to
+/// run only `--scope vault|homelab` at the end, so the engine could be tagged and deployed while
+/// `stenio --gate --path governance/stenio` was blocking on its own sources. The check runs before
+/// the build, using the installed engine (the one executing the release), because the tag's binary
+/// does not exist yet.
+fn check_engine_gate(r: &dyn Runner, a: &RelArgs) -> Line {
+    let dir = match install_dir(a) {
+        Ok(d) => d,
+        Err(e) => return fail("engine-gate", e),
+    };
+    let argv = vec![
+        dir.join("stenio").display().to_string(),
+        "--gate".to_string(),
+        "--path".to_string(),
+        a.repo.display().to_string(),
+    ];
+    match r.run(None, &argv, Duration::from_secs(600)) {
+        Ok(o) if out_ok(&o) => pass(
+            "engine-gate",
+            format!("--gate --path {}: 0 blocking violations", a.repo.display()),
+        ),
+        Ok(o) => {
+            let detail = o
+                .stdout
+                .lines()
+                .find(|l| l.contains("blocking violation"))
+                .map(str::trim)
+                .unwrap_or("gate rejected the engine tree")
+                .to_string();
+            fail(
+                "engine-gate",
+                format!(
+                    "{detail} (--gate --path {} exited {}): the engine tree must be green before the build",
+                    a.repo.display(),
+                    o.code
+                ),
+            )
+        }
+        Err(e) => fail("engine-gate", e),
+    }
+}
+
 fn check_scope(r: &dyn Runner, a: &RelArgs, scope: &str, vault: &Path) -> Line {
     let name: &'static str = if scope == "vault" {
         "scope-vault"
@@ -1442,6 +1484,13 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
     let lock_ok = lock.status == Status::Pass;
     out.push(lock);
     if !lock_ok {
+        return out;
+    }
+    // GB-036: the engine's own gate is a prerequisite of the build, not a post-install courtesy.
+    let gate = check_engine_gate(r, a);
+    let gate_ok = gate.status != Status::Fail;
+    out.push(gate);
+    if !gate_ok {
         return out;
     }
     out.push(check_build(r, a));
@@ -1551,6 +1600,7 @@ fn plan(a: &RelArgs) -> Vec<(&'static str, String)> {
         ("tag-origin", format!("git -C {} ls-remote --tags origin refs/tags/{} refs/tags/{}^{{}} (compares the commit the tag peels to)", a.repo.display(), a.tag, a.tag)),
         ("ci", "gh run list --commit <tag sha> --json workflowName,status,conclusion".to_string()),
         ("lockfile", format!("cargo metadata --locked --offline --no-deps --format-version 1 (in {})", a.repo.display())),
+        ("engine-gate", "~/.cargo/bin/stenio --gate --path <repo> (the engine tree must be green before the build)".to_string()),
         ("build", format!("cargo build --release --locked (in {})", a.repo.display())),
         ("binary-version", format!("{}/target/release/stenio --version == {version}", a.repo.display())),
         ("plan-parity", format!("{}/target/release/stenio release-engine --tag {} --dry-run (step names vs this engine)", a.repo.display(), a.tag)),
@@ -1870,6 +1920,10 @@ fn scripted(
         ok(&format!(
             "{TAG_OBJECT}\trefs/tags/{tag}\n{SHA_A}\trefs/tags/{tag}^{{}}"
         )),
+    );
+    m.insert(
+        key(&[&bin, "--gate", "--path", &repo].map(String::from)),
+        ok("PASS: 0 blocking violations"),
     );
     m.insert(
         key(&["cargo", "build", "--release", "--locked"].map(String::from)),
@@ -2400,6 +2454,41 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         tag: "v1;rm".into(),
         ..a.clone()
     });
+    // GB-036: the release must refuse a tree whose gate is red, before the build. The tree really
+    // holds a duplicated 9-line block (the DRY engine sees it), and the gate step answers red.
+    let (a14, tree14) = fixture_tree("4.17.0", "4.18.0");
+    let planted = "fn planted() {\n    let uno = 1;\n    let dos = 2;\n    let tres = uno + dos;\n    let cuatro = tres * 2;\n    let cinco = cuatro - 1;\n    let seis = cinco + 3;\n    let siete = seis * seis;\n    println!(\"{uno} {dos} {tres} {cuatro} {cinco} {seis} {siete}\");\n}\n";
+    let _ = std::fs::write(
+        a14.repo.join("src-planted.rs"),
+        format!("{planted}\n{planted}"),
+    );
+    let (planted_found, _, _) =
+        crate::dry::scan_dry_directory(&a14.repo, 6, &crate::baseline::Whitelist::default());
+    let planted_is_duplicate = planted_found
+        .iter()
+        .any(|v| v.rule_id == "ARCH-DRY-DUPLICATION");
+    let repo14 = a14.repo.display().to_string();
+    let bin14 = a14
+        .install_dir
+        .as_ref()
+        .map(|d| d.join("stenio").display().to_string())
+        .unwrap_or_default();
+    let mut red_gate = scripted(&a14, "4.18.0");
+    red_gate.insert(
+        key(&[&bin14, "--gate", "--path", &repo14].map(String::from)),
+        (
+            1,
+            format!(
+                "AI agent is NOT allowed to complete the task. Found {} blocking violation(s):\n   1. [ARCH-DRY-DUPLICATION] src-planted.rs:1",
+                planted_found.len()
+            ),
+        ),
+    );
+    let gate_run = run_steps(&Fake(red_gate), &a14);
+    let gate_stopped = gate_run.iter().any(|l| {
+        l.name == "engine-gate" && l.status == Status::Fail && l.detail.contains("blocking")
+    }) && !gate_run.iter().any(|l| l.name == "build");
+    let _ = std::fs::remove_dir_all(&tree14);
     // GB-079: the two vault scopes close the release, in this order. CI
     // (`.github/workflows/ci.yml`) runs fmt/clippy/build/--self-test/--guardian and no `--scope`, so
     // a PR can break the vault's governance and nothing notices until a release; this plan test is
@@ -2437,6 +2526,14 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         (
             "release-engine plan covers every step".to_string(),
             plan_is_complete(&planned),
+        ),
+        (
+            "release-engine sees the planted duplication its gate blocks on".to_string(),
+            planted_is_duplicate,
+        ),
+        (
+            "release-engine fails the engine gate before the build".to_string(),
+            gate_stopped,
         ),
         (
             "release-engine refuses an unsafe tag".to_string(),
@@ -2655,7 +2752,12 @@ fn plan_is_complete(planned: &[&str]) -> bool {
         (Some(k), Some(r), Some(s)) => k < r && r < s,
         _ => false,
     };
-    unique && rollback_ok
+    // GB-036: the engine's own gate is a prerequisite of the build, not a tail step.
+    let gate_before_build = match (pos("lockfile"), pos("engine-gate"), pos("build")) {
+        (Some(l), Some(g), Some(b)) => l < g && g < b,
+        _ => false,
+    };
+    unique && rollback_ok && gate_before_build
 }
 
 /// GB-275 at the release step: a scripted runner answers for a temp vault that holds the script.
