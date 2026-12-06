@@ -118,10 +118,19 @@ rule: the gate blocks only what cannot be undone; everything else proceeds and i
 
 One path only:
 
-    stenio hub claim --worker <id> repo:<owner/name>
+    stenio hub claim --worker <id> merge:<owner/name>#<n>
     stenio hub merge --worker <id> --repo <owner/name> --pr <n> [--row <ID>]
     stenio hub merge ... [--require-review] [--request-grant] [--grant-for 24h]
     stenio hub release --worker <id> --fence <n>
+
+The `merge:` claim protects one pull request, so two workers may merge two different pull requests
+of the same repository at the same time. A repository-wide `repo:<owner/name>` claim is only for a
+tag cut, a release, a deploy or a force-push: it excludes every merge claim of that repository and
+a merge claim excludes it. A lease taken as `repo:` before this rule keeps working until it
+expires; release it and take `merge:<owner/name>#<n>`. `hub status` labels each claim
+`pull_request` or `repository`. A claim protects a unit that conflicts, not a repository. Until
+`patches/merge-claim-per-pull-request.patch` is applied by the owner, `hub merge` still asks for the
+repository-wide claim.
 
 (MCP: `hub_claim`, `hub_merge`.) The engine merges only when it has itself read that the pull request
 is open, not a draft, not from a fork, mergeable and clean; that every check, status and workflow run

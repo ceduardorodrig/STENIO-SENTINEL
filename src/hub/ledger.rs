@@ -862,6 +862,15 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                     return Err(held(tx, &other.resource).with("requested", name.clone()));
                 }
             }
+            // A repository-wide claim excludes every pull-request merge claim of that repository,
+            // and a merge claim excludes the repository-wide one. Two different pull requests do
+            // not exclude each other.
+            let clash = claims(tx, "WHERE released IS NULL", [])?
+                .into_iter()
+                .find(|c| c.live(now) && resource::exclusive(&name, &c.resource));
+            if let Some(other) = clash {
+                return Err(held(tx, &other.resource).with("requested", name.clone()));
+            }
             let previous = latest_claim(tx, &name)?;
             let inserted = tx.execute(
                 "INSERT INTO claims(resource, holder, fence, run, acquired, ttl_ms, expires) \
