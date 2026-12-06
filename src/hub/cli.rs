@@ -182,6 +182,24 @@ pub struct ReceiptArgs {
     verdict: Option<String>,
     #[arg(long, help = "Spec file to pin to (default: the row's requires_spec)")]
     spec: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Commit the receipt is anchored to (default: HEAD when its paths are clean)"
+    )]
+    commit: Option<String>,
+    #[arg(long = "ci-run", help = "CI run id that produced the proof")]
+    ci_run: Option<String>,
+    #[arg(
+        long = "paths",
+        value_name = "DIR|GLOB",
+        help = "Limit the fingerprint to these paths (repeatable)"
+    )]
+    paths: Vec<String>,
+    #[arg(
+        long,
+        help = "Directory the command runs in (default: --tree), e.g. the repo root"
+    )]
+    cwd: Option<PathBuf>,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -235,7 +253,7 @@ enum Cmd {
         who: Who,
         #[arg(
             required = true,
-            help = "row:<ID> tree:<path> repo:<owner/name> branch: host: release: deploy: backlog:<P>:write fleet:slot"
+            help = "row:<ID> tree:<path> repo:<owner/name> merge:<owner/name>#<pr> branch: host: release: deploy: backlog:<P>:write fleet:slot"
         )]
         resources: Vec<String>,
         #[arg(long)]
@@ -656,11 +674,19 @@ fn record_receipt(
                 book,
                 worker,
                 row,
-                tree,
-                &a.command,
-                stage_arg,
-                a.verdict.as_deref(),
-                a.spec.as_deref(),
+                &receipt::Proof {
+                    dir: tree,
+                    command: &a.command,
+                    stage: stage_arg,
+                    verdict: a.verdict.as_deref(),
+                    spec: a.spec.as_deref(),
+                    anchor: &receipt::Anchor {
+                        commit: a.commit.clone(),
+                        ci_run: a.ci_run.clone(),
+                        paths: a.paths.clone(),
+                        cwd: a.cwd.clone(),
+                    },
+                },
             )
         }
     }
