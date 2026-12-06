@@ -27,7 +27,8 @@ use super::resource::{self, Resource};
 use super::signers::Trust;
 use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
 use super::{
-    HubError, HubResult, audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt, spec, view,
+    HubError, HubResult, audit, gate_audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt,
+    spec, view,
 };
 
 /// How long the queue write claim of one engine write lasts if its end never arrives.
@@ -663,6 +664,11 @@ pub fn dispatch(
                 args.insert("client".to_string(), json!(client.name));
             }
             return grant::operate(&mut store, op, &args);
+        }
+        "gate_audit_forward" => return gate_audit::forward_op(&mut store, client, &args),
+        "gate_audit_stream" => {
+            let since = args.get("since_ms").and_then(Value::as_i64).unwrap_or(0);
+            return gate_audit::stream_op(&mut store, since);
         }
         "audit" => {
             let final_only = args.get("require_final") == Some(&json!(true));
