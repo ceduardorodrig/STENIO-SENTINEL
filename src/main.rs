@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 mod acl;
 mod backlog;
 mod baseline;
+mod build_paths;
 mod ci;
 mod clean;
 mod cli_help;
@@ -1872,18 +1873,26 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
     Ok(())
 }
 
-/// Formats a blocking violation for the gate report: `[RULE] file:line: msg (💡 hint)`.
-
-fn run_quality_gate(request: &pipeline::Request, prepared: pipeline::Prepared) -> Result<()> {
-    baseline::print_banner(concat!(
-        "StenioSentinel Quality Gate (v",
-        env!("CARGO_PKG_VERSION"),
-        ") — Rigorous Pre-Delivery Inspection"
-    ));
-    println!(
-        "{}",
-        "🛡️  Executing holistic zero-tolerance audit for task release...\n".white()
-    );
+/// The gate's prose report and its JSON document are the same finding set: text and JSON are
+/// rendered from it here — a flag that changes nothing about the output is refused, not ignored.
+fn run_quality_gate(
+    args: &Args,
+    request: &pipeline::Request,
+    prepared: pipeline::Prepared,
+) -> Result<()> {
+    // GB-703: `--json` is answered, never ignored. The banner and the numbered prose belong to the
+    // text report; the JSON run prints one document and nothing else.
+    if !args.json {
+        baseline::print_banner(concat!(
+            "StenioSentinel Quality Gate (v",
+            env!("CARGO_PKG_VERSION"),
+            ") — Rigorous Pre-Delivery Inspection"
+        ));
+        println!(
+            "{}",
+            "🛡️  Executing holistic zero-tolerance audit for task release...\n".white()
+        );
+    }
 
     let report = match pipeline::run_prepared(request, prepared) {
         Ok(outcome) => outcome.report,
@@ -1896,6 +1905,15 @@ fn run_quality_gate(request: &pipeline::Request, prepared: pipeline::Prepared) -
         .iter()
         .filter(|v| v.rule_id == "ARCH-DRY-DUPLICATION" && v.severity == Severity::Warning)
         .count();
+
+    if args.json {
+        let document = gate_json(&report, dry_warnings);
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        if !blocker_errors.is_empty() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     if blocker_errors.is_empty() {
         baseline::print_banner_green(
@@ -1959,6 +1977,32 @@ fn run_quality_gate(request: &pipeline::Request, prepared: pipeline::Prepared) -
     std::process::exit(1);
 }
 
+/// The gate's finding set as one JSON document: the blocking violations the text report numbers,
+/// one for one, plus totals per rule and per class, so two runs are compared without reading prose
+/// (GB-703).
+fn gate_json(report: &engine::ScanReport, dry_warnings: usize) -> serde_json::Value {
+    let blocking: Vec<&Violation> = report
+        .violations
+        .iter()
+        .filter(|v| v.severity == Severity::Error)
+        .collect();
+    let mut per_rule: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut per_class: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for v in &blocking {
+        *per_rule.entry(v.rule_id.as_str()).or_insert(0) += 1;
+        *per_class.entry(rule::class_of(&v.rule_id)).or_insert(0) += 1;
+    }
+    serde_json::json!({
+        "gate": if blocking.is_empty() { "passed" } else { "rejected" },
+        "files_scanned": report.total_files_scanned,
+        "blocking": blocking.len(),
+        "dry_warnings": dry_warnings,
+        "violations": blocking,
+        "totals_per_rule": per_rule,
+        "totals_per_class": per_class,
+    })
+}
+
 /// `--scope frappe`: prints the findings of the Frappe rules and returns the exit code.
 fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline::Prepared) -> i32 {
     let fc = prepared.config.frappe.clone().unwrap_or_default();
@@ -1977,14 +2021,24 @@ fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline
         }
         return 0;
     }
-    baseline::print_banner("StenioSentinel - scope frappe");
+    // GB-703: the banner belongs to the text report; a JSON run prints the document and nothing else.
+    if !args.json {
+        baseline::print_banner("StenioSentinel - scope frappe");
+    }
     if args.fix {
         match frappe::desk::fix::apply(&args.path, &fc) {
             Ok(changes) => {
+                let mut said = String::new();
                 for line in &changes {
-                    println!("{} {line}", "FIXED".green().bold());
+                    said.push_str(&format!("{} {line}\n", "FIXED".green().bold()));
                 }
-                println!("frappe fix: {} change(s)", changes.len());
+                said.push_str(&format!("frappe fix: {} change(s)", changes.len()));
+                // GB-703: a JSON run owns stdout, so the fix narrative goes to stderr.
+                if args.json {
+                    eprintln!("{said}");
+                } else {
+                    println!("{said}");
+                }
             }
             Err(e) => {
                 eprintln!("{} {}", "ERROR".red().bold(), e);
@@ -2000,10 +2054,13 @@ fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline
         }
     };
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&violations).unwrap_or_default()
-        );
+        match serde_json::to_string_pretty(&violations) {
+            Ok(document) => println!("{document}"),
+            Err(e) => {
+                eprintln!("{} {e}", "ERROR".red().bold());
+                return 2;
+            }
+        }
     } else {
         for v in &violations {
             let sev = if v.severity == Severity::Error {
@@ -2029,11 +2086,17 @@ fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline
         .iter()
         .filter(|v| v.severity == Severity::Error)
         .count();
-    println!(
+    let summary = format!(
         "{} error(s), {} warning(s)",
         errors,
         violations.len() - errors
     );
+    // GB-703: in the JSON run the document is the only thing on stdout; the counts go to stderr.
+    if args.json {
+        eprintln!("{summary}");
+    } else {
+        println!("{summary}");
+    }
     i32::from(errors > 0 && !args.advisory)
 }
 
@@ -2046,6 +2109,43 @@ fn should_audit_queues(vault: bool, homelab: bool, tag: Option<&str>) -> bool {
 fn refuse(reason: &str) -> ! {
     eprintln!("stenio: {reason}");
     std::process::exit(2);
+}
+
+/// The modes that print a human report and hold no JSON document, so `--json` on one of them is
+/// refused rather than ignored (GB-703). The order is the order of `main`'s dispatch: the first
+/// flag that decides the output wins.
+fn prose_only_mode(args: &Args) -> Option<&'static str> {
+    let modes: &[(bool, &str)] = &[
+        (args.deploy.is_some(), "--deploy"),
+        (args.explain.is_some(), "--explain"),
+        (args.learn.is_some(), "--learn"),
+        (args.health, "--health"),
+        (args.gaming, "--gaming"),
+        (args.mesh, "--mesh"),
+        (args.ports, "--ports"),
+        (args.tools, "--tools"),
+        (args.typegen, "--typegen"),
+        (args.context, "--context"),
+        (args.clean.is_some(), "--clean"),
+        (args.pre_commit.is_some(), "--pre-commit"),
+        (args.guardian, "--guardian"),
+        (args.backlog_new.is_some(), "--backlog-new"),
+        (args.next_id.is_some(), "--next-id"),
+        (args.backlog || args.search.is_some(), "--backlog"),
+        (
+            args.graph || args.graph_orphans || args.graph_dot,
+            "--graph",
+        ),
+        (args.semantic.is_some(), "--semantic"),
+        (args.docker, "--docker"),
+        (args.dry, "--dry"),
+        (args.watch, "--watch"),
+        (args.mcp, "--mcp"),
+        (args.mcp_sse, "--mcp-sse"),
+        (args.list, "--list"),
+        (args.self_test, "--self-test"),
+    ];
+    modes.iter().find(|(set, _)| *set).map(|(_, name)| *name)
 }
 
 /// `stenio config show [--path DIR] [--config FILE]`.
@@ -2301,6 +2401,18 @@ fn main() -> Result<()> {
         std::process::exit(run_config_cli(&argv[2..]));
     }
     let args = Args::parse_from(&argv);
+
+    // GB-703: a flag that is accepted and ignored is worse than one that errors — the caller
+    // cannot tell whether the output it reads is a JSON document. Every mode that prints prose
+    // refuses `--json` here; `--gate`, `--reconcile`, `--scope frappe` and the main scan answer it.
+    if args.json
+        && let Some(mode) = prose_only_mode(&args)
+    {
+        refuse(&format!(
+            "--json is not supported with {mode}: that mode prints a human report and emits no JSON document, so the flag is refused instead of silently ignored (GB-703)."
+        ));
+    }
+
     // GB-165/GB-196: `--path release.sh` alone judges the order of that one script.
     if argv.len() <= 3
         && let Some(code) = release_file_gate::run_path(&args.path)
@@ -2609,7 +2721,7 @@ fn main() -> Result<()> {
 
     // ── Pre-Delivery Quality Gate Mode (--gate) ─────────────────────────────
     if args.gate {
-        run_quality_gate(&request, prepared)?;
+        run_quality_gate(&args, &request, prepared)?;
         return Ok(());
     }
 

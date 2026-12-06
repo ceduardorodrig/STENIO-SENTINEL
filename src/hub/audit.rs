@@ -319,10 +319,15 @@ fn compare_meta(conn: &Connection, events: &[Event], replay: &Replay) -> HubResu
 
 /// Verifies the ledger. `ok` is false on any integrity problem and, with `require_final`, while
 /// a row of the run has no final state.
+///
+/// Three answers, never two: `PASS` over `examined` items, `FAIL` over the same total, and
+/// `UNKNOWN` when the ledger holds nothing at all — an empty file cannot be called healthy,
+/// because "nothing is wrong" and "there was nothing to look at" are not the same claim.
 pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubResult<Value> {
     let trust = store.trust.clone();
     store.read(|conn| {
         let events = store::events(conn)?;
+        let size = store::size(conn)?;
         let head = store::meta(conn, "head_seq")?.zip(store::meta(conn, "head_hash")?);
         let broken = chain_break(&events, head);
         let mut problems = Vec::new();
@@ -354,10 +359,18 @@ pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubRe
             .filter(|r| !view::is_final(r["state"].as_str().unwrap_or("")))
             .count();
         let complete = run.is_some() && open == 0 && !rows.is_empty();
-        let ok = broken.is_none() && problems.is_empty() && (!require_final || complete);
+        let intact = broken.is_none() && problems.is_empty() && (!require_final || complete);
+        // What the verifier looked at. Zero means it looked at nothing, which is not a pass.
+        let examined = size.total();
+        let verdict = match (examined, intact) {
+            (0, _) => "UNKNOWN",
+            (_, true) => "PASS",
+            (_, false) => "FAIL",
+        };
         let total = problems.len();
         problems.truncate(SHOWN);
-        let mut out = json!({"ok": ok, "events": events.len(), "chain": broken.is_none(),
+        let mut out = json!({"ok": verdict == "PASS", "verdict": verdict, "examined": examined,
+            "ledger": size.to_json(), "events": events.len(), "chain": broken.is_none(),
             "first_bad_seq": broken.as_ref().map(|b| b.0),
             "chain_problem": broken.map(|b| b.1),
             "problems": problems, "problem_count": total});
@@ -367,8 +380,16 @@ pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubRe
             out["rows_without_final_state"] = json!(open);
             out["complete"] = json!(complete);
         }
-        if !ok {
-            out["code"] = json!("audit_failed");
+        match verdict {
+            "UNKNOWN" => {
+                out["reason"] = json!(
+                    "nothing to verify: the ledger holds no events, claims, results, \
+                     questions, runs or metadata"
+                );
+                out["code"] = json!("nothing_to_verify");
+            }
+            "FAIL" => out["code"] = json!("audit_failed"),
+            _ => {}
         }
         Ok(out)
     })
