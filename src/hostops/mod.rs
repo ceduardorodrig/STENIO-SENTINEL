@@ -22,6 +22,7 @@ mod build_age; // GB-238
 mod domains; // GB-259
 mod false_alive; // GB-231
 mod fundamental_probe; // GB-232
+mod hermes_release_tag; // GB-707
 mod kuma; // GB-014 GB-015
 pub mod log_drift; // GB-550
 mod lua_load_api; // GB-234
@@ -69,6 +70,7 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
     domains::EXPLAIN,            // GB-259
     false_alive::EXPLAIN,        // GB-231
     fundamental_probe::EXPLAIN,  // GB-232
+    hermes_release_tag::EXPLAIN, // GB-707
     kuma::EXPLAIN_LOOPBACK,      // GB-014
     kuma::EXPLAIN_NOTIFY,        // GB-015
     log_drift::EXPLAIN,          // GB-550
@@ -104,6 +106,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         "build-age" => build_age::run_cli(rest),           // GB-238
         "domains" => domains::run_cli(rest),               // GB-259
         "false-alive" => false_alive::run_cli(rest),       // GB-231
+        "hermes-release-tag" => hermes_release_tag::run_cli(rest), // GB-707
         "kuma" => kuma::run_cli(rest),                     // GB-014 GB-015
         "log-drift" => log_drift::run_cli(rest),           // GB-550
         "mtu" => mtu_budget::run_cli(rest),                // GB-254
@@ -127,6 +130,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     all.extend(domains::self_test_cases()); // GB-259
     all.extend(false_alive::self_test_cases()); // GB-231
     all.extend(fundamental_probe::self_test_cases()); // GB-232
+    all.extend(hermes_release_tag::self_test_cases()); // GB-707
     all.extend(kuma::self_test_cases()); // GB-014 GB-015
     all.extend(log_drift::self_test_cases()); // GB-550
     all.extend(lua_load_api::self_test_cases()); // GB-234
