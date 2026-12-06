@@ -223,10 +223,9 @@ fn ghost_footer_counts_the_queue_not_the_filter() -> Fallible {
         "the footer counts the 5 open rows, not the 1 shown: {footer}"
     );
     assert!(
-        footer.starts_with("5 open row(s)"),
-        "the footer opens with the queue: {footer}"
+        footer.starts_with("1 of 5 open row(s) shown"),
+        "the footer states the queue and the printed subset: {footer}"
     );
-    assert!(stdout.contains("1 of 5 shown"), "{stdout}");
     assert_eq!(
         stdout
             .lines()
@@ -249,7 +248,10 @@ fn ghost_footer_counts_the_queue_not_the_filter() -> Fallible {
         "2026-01-12",
     ])?;
     assert_eq!(code, 0);
-    assert!(all.contains("5 of 5 shown"), "{all}");
+    assert!(
+        all.contains("5 of 5 open row(s) shown"),
+        "unfiltered, the subset is the queue: {all}"
+    );
     assert_eq!(
         all.lines().filter(|line| line.starts_with("GB-")).count(),
         5,
