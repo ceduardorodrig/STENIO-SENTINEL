@@ -572,6 +572,7 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 | `AUTOPILOT-LAST-PUBLISH` | `hostops autopilot-last --dir RUNS` (0 fresh, 2 stale or error, 1 unreadable) |
 | `PUNKTFUNK-VDISPLAY-EMPTY-WORKSPACE` | `hostops vdisplay` |
 | `MTU-BUDGET-PRECHECK` | `hostops mtu --need N --iface IF` |
+| `OPS-COLLECTOR-COST-BUDGET` | `hostops collector-budget --host H [--budgets FILE] [--units-file F] [--stats-file F]` — ceiling read from `mnemocine/network/collector-budgets.txt`, compared with each collector unit's `CPUQuota`/`MemoryMax` and with `docker stats` |
 | `BLOCKLIST-DOMAIN-VERIFY` | `hostops domains --file LIST` |
 | `OPS-STATIC-PARITY-BUILD-AGE` | infrastructure audit and `hostops build-age --dir FE` |
 | `HERMES-RELEASE-TAG-DRIFT` | `hostops hermes-release-tag [--bin PATH]` |
