@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use colored::Colorize;
+use sha2::{Digest, Sha256};
 
 use crate::rule::Severity;
 
@@ -15,6 +16,12 @@ pub fn usage_exit(e: &clap::Error) -> i32 {
         clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => 0,
         _ => 2,
     }
+}
+
+/// Parses a subcommand's argv: the arguments, or the exit code clap asked for. Every `run_cli`
+/// starts with it, so the `--help`/`--version` rule lives in one place.
+pub fn parse_cli<T: clap::Parser>(argv: &[String]) -> Result<T, i32> {
+    T::try_parse_from(argv).map_err(|e| usage_exit(&e))
 }
 
 /// Plain severity label (`ERROR` / `WARN`).
@@ -44,4 +51,31 @@ pub fn lower_ext(path: &Path) -> String {
 /// Splits a CSV line into trimmed fields.
 pub fn csv_fields(line: &str) -> Vec<&str> {
     line.split(',').map(|s| s.trim()).collect()
+}
+
+/// Runs `git` in `dir` as a fixture repository: an explicit identity so no user config is needed,
+/// signing off, and the extra `-c key=value` pairs in `extra`. `None` when git did not run.
+pub fn git_fixture(dir: &Path, extra: &[&str], args: &[&str]) -> Option<bool> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args([
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
+    ]);
+    cmd.args(extra).args(args);
+    cmd.output().ok().map(|o| o.status.success())
+}
+
+/// The lowercase hex SHA-256 of the bytes of `path`, or `None` when it cannot be read.
+pub fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }

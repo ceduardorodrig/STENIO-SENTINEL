@@ -73,6 +73,8 @@ pub fn tree_of(dir: &Path) -> Result<Snapshot, String> {
             .to_string(),
         commit: text("commit")?,
         tree: text("tree")?,
+        // The sandbox reports the fingerprint; what it left out stays a host-side report.
+        excluded: crate::hub::receipt::Excluded::default(),
     })
 }
 

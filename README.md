@@ -214,12 +214,25 @@ Options:
   -h, --help / -V, --version
 ```
 
-Subcommands: `opportunity add`, `hub`, `run`, `sentinel`, `sweep`, `compare-engines`, `backlog`, `backlog close`, and `preflight`.
+<<<<<<< HEAD
+Subcommands: `opportunity add`, `hub`, `run`, `sentinel`, `sweep`, `compare-engines`, `backlog`, `backlog close`, `backlog ghost`, `backlog repair-text`, and `preflight`.
+=======
+Subcommands: `opportunity add`, `hub`, `run`, `sentinel`, `sweep`, `compare-engines`, `backlog`, `backlog close`, `backlog set-state`, `backlog ghost`, and `preflight`.
+>>>>>>> origin/main
 
 - `--scope` selects the rule set; `--path` fixes the tree; `--only`, `--tag`, and `--list` narrow or enumerate rules. Unknown values exit `2`.
 - The nearest `steniocheck.toml` up to the repository root applies, and `--config` is honoured by every audit. A broken or missing configuration exits `2`; an unknown key is `SCAN-CONFIG-UNKNOWN-KEY` (error), an unused declared key is `SCAN-CONFIG-UNUSED-KEY` (warning). `stenio config show [--path D] [--config F]` prints every effective key, value, source, and effect.
 - `.steniocheck-whitelist-registry.json` keys are exact relative paths; an empty key or non-object exits `2`, and an entry naming no file is `SCAN-EXEMPTION-STALE`.
 - `--diff`, `--fast`, and `--history` exit `2` when Git fails or the tree is not a work tree. Staged content is audited from a private temporary checkout of the index when the working copy differs; `--fix` then exits `2`.
+
+### Self-Test Scratch
+
+`stenio --self-test` runs its fixtures in a child process whose `TMPDIR` is one directory created for that run, and the parent removes the whole tree when the child ends — including a child that panics (release builds use `panic = "abort"`), aborts or is signalled, which a destructor inside the child could not survive. Concurrent runs therefore cannot read or delete each other's files, and a `stenio-*` directory left by another agent no longer makes a clean run look dirty (GB-303). `--verbose` prints the path; `STENIO_SELF_TEST_DIR` pins it and accepts only an absent or empty directory. The proof scoped to one run:
+
+```bash
+SELF_TEST_DIR=$(mktemp -d)
+STENIO_SELF_TEST_DIR="$SELF_TEST_DIR" stenio --self-test >/dev/null && ! ls -d "$SELF_TEST_DIR"
+```
 
 ### Frappe Release Flow
 
@@ -236,6 +249,7 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 - `stenio verify-host --host H --config <toml> --repo-root <dir>`: `[[parity.files]]` hashes over SSH, container restart policies, engine-version parity (`stenio_container`), unit restart limits (`unit_restarts_max`), and failed-unit limits (`failed_units_max`).
 - `stenio verify-release --host H --tag T [--project-dir D] [--repo R] [--public-url https://…] [--repo-compose F] [--host-compose F] [--protected-record 'DocType:name:modified'] [--expect-main] [--wait-secs N]`: read-only post-deploy checks over SSH, one PASS/FAIL/WARN line each, exit `1` on any FAIL. Covers backup age (manual and scheduled), host-name parity, compose key parity, compose hash parity, and polling service convergence.
 - `stenio release-engine --tag vX [--repo .] [--host H] [--container C] [--compose-dir D] [--service S] [--image-repo R] [--wait-secs N] [--build-timeout-secs N] [--install-dir D] [--rollout <file>] [--skip-ci] [--dry-run]`: tag-to-hosts release with rollback copies, image retag/pull, rollout parity across `deploy/rollout.toml` targets, rollback retention, self-test, hook fixtures, and vault/homelab scopes.
+- `stenio release-bump --to <X.Y.Z> [--path .] [--dry-run] [--no-pr]`: the version bump as one command. It writes the three files a release must agree on — `Cargo.toml` (`[package] version`), the `stenio-sentinel` entry of `Cargo.lock`, and the `stenio-check` action default (`VERSION="${INPUT_VERSION:-vX.Y.Z}"`) — as one `chore(release): X.Y.Z` commit, and opens the pull request. Before writing it refuses when another tracked file still names the old version (`target/`, `.git/` and `CHANGELOG*` are not read) and when `--to` does not move forward; the same version on all three is a no-op that exits 0; `--dry-run` prints the three diffs; `--no-pr` stops after the commit.
 - `stenio binary-parity --installed <bin> [--built <bin>]`: same bytes and every subcommand answers. `stenio drift --repo <scripts dir> --deployed <dir>`: behaviour differences between versioned and deployed scripts, comments ignored.
 - `stenio sweep [--days 7] [--owner <login>]...`: GitHub network sweep through `gh api` for red runs, failing PR checks, Dependabot alerts without a PR, and conflicting lockfile PRs. A failed `gh` call is `unverified` and fails the sweep.
 - `stenio compare-engines --old <bin> --new <bin> [--owner <login>]... [--repo <owner/name>]... [--tree PATH[=scope,...]]... [--trees <list>]... [--clone-timeout N] [--allow-skip owner/name]`: shallow-clones each repository, reads its CI scope, runs both engines, and fails when the new engine adds an `ERROR`, a passing run starts failing, an exit code is outside `0|1`, or a declared tree is missing. Branches the workflows trigger on are compared too.
@@ -253,7 +267,10 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 ### Backlog Queues & Opportunities
 
 - `stenio --backlog --next-id <HB|SB|MB|GB>` prints the next free id across the queue and its archive. `stenio backlog --fix` adds missing ids to `pending:` frontmatter without touching other keys.
-- `stenio backlog close <ID>... --note "..." [--state resolved|discarded] [--file batch.tsv] [--date YYYY-MM-DD] [--path <vault>] [--dry-run]` moves rows from `backlog.md` to `backlog-archive.md`, removes the ids from every `pending:` list in the same operation, and refuses the whole batch on any unknown, duplicated, or already archived id.
+- `stenio backlog close <ID>... --note "..." [--state resolved|discarded] [--file batch.tsv] [--date YYYY-MM-DD] [--path <vault>] [--dry-run]` moves rows from `backlog.md` to `backlog-archive.md`, removes the ids from every `pending:` list in the same operation, and refuses the whole batch on any unknown, duplicated, or already archived id. `--state` accepts only `resolved` or `discarded`: any other value is a usage error before a row is touched, because an active state belongs to `set-state`. With `--state discarded` it also resolves the mother the note names (the first `row:<ID>`, else the first id of a declared queue) against the active queue **and** the archive, and writes nothing when that row is absent (`mother_missing`), discarded (`mother_discarded`), archived as resolved (`mother_closed`), or declares a class outside `D`/`R`/`J` (`mother_class`); the dry run prints the check, and whether the mother really covers the row stays a human judgement (GB-673).
+- `stenio backlog set-state <ID> --state open|in-progress|blocked --note "<why>" [--path <vault>] [--dry-run]` rewrites **only** the State cell of one open row, keeps the row in `backlog.md`, and records one `backlog_write` event (the queue file's hash keeps `DOC-BACKLOG-OUTSIDE-ENGINE` silent). `--note` is mandatory; `in-progress` is written as the table's `in progress`. A closed state is refused — use `backlog close`.
+- `stenio backlog ghost [--queue GB] [--json] [--only-obsolete] [--close-obsolete] [--dry-run] [--today YYYY-MM-DD] [--facts <file>] [--engine <dir>] [--path <vault>]` audits **existence** for every open row: a rule id against the compiled catalogue and the engine source, a subcommand against the source literal, a path against the queue directory and the vault, ``service: `name` `` against `docker ps -a` and `systemctl list-units`, ``host: `name` `` against the topology document. It prints `id | object | exists? | class | age | verdict | proof` and a `close_command` per row; only `obsolete` (class `X`) and `obsolete-unclassed` (no class, the `QUEUE-TRIAGE-SLA` of GB-662) can be closed, and only after 7 days with a proved-absent object. It proposes: `--close-obsolete` runs `backlog close --state discarded` per row, which still checks receipts, the ledger and the queue lock.
+- `stenio backlog repair-text <ID> --queue <GB|HB|MB|SB> --text "<English text>" [--by <who>] [--date YYYY-MM-DD] [--path <vault>] [--dry-run]` rewrites **only** the Item cell of one row — in `backlog.md`, or in `backlog-archive.md` when the row is already archived — and appends one dated note naming who translated it. ID, Ref, Sev, State, Origin and Recurrence/Closed stay byte-identical and the row keeps its place, so a row written in Portuguese is repaired instead of discarded. It records one `backlog_write` event (both queue files keep `DOC-BACKLOG-OUTSIDE-ENGINE` silent) and runs under the same lock as every writer (`backlog:<prefix>:write`, `--worker`). `--dry-run` prints the cell before and after and writes nothing.
 - `stenio opportunity add --title '<RULE-ID>' --evidence ... --desired ... --acceptance ... [--origin 'agent, harness'] [--priority 🟠] [--ref <doc>] [--duplicate-of <id>] [--queue <P>] [--json] [--path <vault>] [--dry-run]` allocates the next `GB-` id, refuses an open or semantically duplicate title (unless `--duplicate-of`), inserts the formatted row after the last `GB` row, and adds the id to the referenced document's `pending:` list.
 - `stenio --scope homelab` audits the linked homelab queue with the same lifecycle model; `backlog-queues.toml` declares every queue, prefix, and network profile.
 
@@ -422,8 +439,8 @@ It does not stop whoever can become root on the verifying host. Steps: `stenio h
 | Rule ID | Category | Severity | Description |
 |---|:---:|:---:|---|
 | `RUST-NO-UNWRAP` | Rust | **ERROR** | Strictly forbids `.unwrap()` and `.expect()` in production code. |
-| `ARCH-NO-PYTHON` | Arch | **ERROR** | Enforces 100% native Rust backend sovereignty (ADR-036). |
-| `ARCH-DRY-DUPLICATION` | Code | **ERROR/WARN** | Two-layer detection with adaptive severity: substantial logic duplication → ERROR; low-density or short structural matches → WARN. |
+| `ARCH-NO-PYTHON` | Arch | **ERROR** | Enforces 100% native Rust backend sovereignty (ADR-036). A recognised Frappe app (`hooks.py` + a DocType) is exempt as expected Python; a `.py` outside the app package still fails (GB-181). |
+| `ARCH-DRY-DUPLICATION` | Code | **ERROR/WARN** | Two-layer detection with adaptive severity: substantial logic duplication → ERROR; low-density or short structural matches → WARN. Two branches that extract the same helper still owe one owner at rebase time: keep the helper already on `main` and delete the twin (recipe in `governance/stenio-troubleshooting.md` §6.2). |
 | `DOC-VIBE-DISCLAIMER` | Docs | **ERROR** | Enforces the standardized human-AI governance disclaimer across all repositories. |
 | `DOC-BACKLOG-DRIFT` | Docs | **ERROR/WARN** | Backlog traceability: the active queue (`mnemocine/backlog.md`) and each document's `pending:` frontmatter must agree bidirectionally. Adaptive severity — a drift on a 🔴 item blocks; any other drift warns. |
 | `DOC-BACKLOG-QUEUE-PARITY` | Docs | **ERROR** | The `## 2. Queues` table of `governance/backlog-method.md` and the embedded registry (`backlog-queues.toml`) must agree queue by queue: same queues, same prefixes, the label must be the registry `name` and `Location` must resolve to its `dir`. Silent when the document or the table is absent (hub/product repos). Born from GB-066, where the table said "SUMÆNIMÁ Hub" while the TOML said `hub`. |
@@ -557,6 +574,7 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 | `MTU-BUDGET-PRECHECK` | `hostops mtu --need N --iface IF` |
 | `BLOCKLIST-DOMAIN-VERIFY` | `hostops domains --file LIST` |
 | `OPS-STATIC-PARITY-BUILD-AGE` | infrastructure audit and `hostops build-age --dir FE` |
+| `HERMES-RELEASE-TAG-DRIFT` | `hostops hermes-release-tag [--bin PATH]` |
 
 ---
 
@@ -564,6 +582,10 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 
 One file per rule, each carrying its audit, mutation proof (`--self-test`) and reference (`stenio --explain <ID>`).
 They run on any `--path` (a directory or one document) and stay silent where they have nothing to judge.
+A rule writes through `mod::Report` — `Report::new(out, &RULE.explain, ctx)` once, then
+`report.at(path, idx, line, severity, message)` — instead of assembling its own `finding(..)` call. A reader of
+table cells shared by two rules lives beside `cells`/`tables` in `contract_parity` (`without_notes`), not copied
+into each rule that needs it.
 
 | Rule | Severity | Judges |
 |---|---|---|

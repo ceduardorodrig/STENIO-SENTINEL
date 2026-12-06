@@ -529,6 +529,15 @@ impl Engine {
                 continue;
             }
 
+            // GB-181: the Python of a recognised Frappe app is that app's server language, not a
+            // Rust migration leftover. The signature (hooks.py + __init__.py + a DocType) is read
+            // from the tree, so a loose .py in a Rust repository, or one outside the app package,
+            // is still a violation.
+            if rule.id == "ARCH-NO-PYTHON" && crate::rule::frappe_app_package(root, path).is_some()
+            {
+                continue;
+            }
+
             // Fixtures, archives and the engine rule sources: only credentials are judged.
             if restricted && !rule.id.starts_with("SEC-SECRET") {
                 continue;

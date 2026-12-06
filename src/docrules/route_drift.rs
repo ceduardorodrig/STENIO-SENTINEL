@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use regex::Regex;
 
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -89,6 +89,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     ) else {
         return;
     };
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         if !path
             .parent()
@@ -127,18 +128,12 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
             if methods.is_some_and(|m| m.iter().any(|m| m == &c[1] || m == "ANY")) {
                 continue;
             }
-            let why = methods.map_or_else(
+            let reason = methods.map_or_else(
                 || "the router has no such path".to_string(),
                 |m| format!("the router serves it only for {}", m.join(", ")),
             );
-            out.push(finding(
-                &RULE.explain,
-                Severity::Error,
-                ctx.display(&path),
-                idx + 1,
-                line,
-                format!("documented route {} {}: {why}", &c[1], &c[2]),
-            ));
+            let why = format!("documented route {} {}: {reason}", &c[1], &c[2]);
+            report.at(&path, idx, line, Severity::Error, why);
         }
     }
 }

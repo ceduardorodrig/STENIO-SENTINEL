@@ -1,5 +1,4 @@
 use colored::*;
-use ignore::WalkBuilder;
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use regex::Regex;
@@ -33,6 +32,34 @@ pub struct GraphAnalysis {
     pub clusters_count: usize,
 }
 
+/// Adds the edge one link names, or records it as a broken link. Both link parsers (wikilink and
+/// relative markdown) resolve the same way, so the rule lives here once.
+struct LinkSink<'a> {
+    graph: &'a mut DiGraph<String, ()>,
+    files_by_name: &'a HashMap<String, Vec<(String, NodeIndex)>>,
+    edges_added: &'a mut HashSet<(usize, usize)>,
+    broken_links: &'a mut Vec<(String, String)>,
+}
+
+impl LinkSink<'_> {
+    fn connect(&mut self, source_idx: NodeIndex, rel_path: &str, stem: &str, target_raw: &str) {
+        match self.files_by_name.get(stem) {
+            Some(matches) => {
+                if let Some((_, target_idx)) = matches.first() {
+                    let edge_key = (source_idx.index(), target_idx.index());
+                    if !self.edges_added.contains(&edge_key) && source_idx != *target_idx {
+                        self.edges_added.insert(edge_key);
+                        self.graph.add_edge(source_idx, *target_idx, ());
+                    }
+                }
+            }
+            None => self
+                .broken_links
+                .push((rel_path.to_string(), target_raw.to_string())),
+        }
+    }
+}
+
 /// Builds the knowledge graph for all Markdown documents in the vault.
 pub fn build_vault_graph(vault_root: &Path) -> (VaultGraph, GraphAnalysis) {
     let mut graph = DiGraph::<String, ()>::new();
@@ -45,32 +72,7 @@ pub fn build_vault_graph(vault_root: &Path) -> (VaultGraph, GraphAnalysis) {
     let re_mdlink = Regex::new(r"\[[^\]]*\]\(([^)#]+)(?:#[^)]+)?\)").ok();
 
     // 1. First pass: Collect all valid markdown files as nodes
-    let walker = WalkBuilder::new(vault_root)
-        .standard_filters(true)
-        .hidden(false)
-        .build();
-
-    for result in walker {
-        let Ok(entry) = result else { continue };
-        let path = entry.path();
-        let path_str = path.to_string_lossy().to_string();
-
-        if path_str.contains("/.stversions/")
-            || path_str.contains("/.smart-env/")
-            || path_str.contains("/target/")
-            || path_str.contains("/node_modules/")
-            || path_str.contains("/.obsidian/")
-            || path_str.contains("/.git/")
-        {
-            continue;
-        }
-
-        if path.extension().and_then(|s| s.to_str()) != Some("md") {
-            continue;
-        }
-
-        let rel_path = path.strip_prefix(vault_root).unwrap_or(path);
-        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+    for (rel_str, path) in crate::vault::markdown_notes(vault_root) {
         let file_stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -79,7 +81,7 @@ pub fn build_vault_graph(vault_root: &Path) -> (VaultGraph, GraphAnalysis) {
 
         let idx = graph.add_node(rel_str.clone());
         node_indices.insert(rel_str.clone(), idx);
-        file_paths.insert(rel_str.clone(), path.to_path_buf());
+        file_paths.insert(rel_str.clone(), path);
         files_by_name
             .entry(file_stem.to_lowercase())
             .or_insert_with(Vec::new)
@@ -98,6 +100,13 @@ pub fn build_vault_graph(vault_root: &Path) -> (VaultGraph, GraphAnalysis) {
             continue;
         };
 
+        let mut sink = LinkSink {
+            graph: &mut graph,
+            files_by_name: &files_by_name,
+            edges_added: &mut edges_added,
+            broken_links: &mut broken_links,
+        };
+
         // Parse wikilinks
         if let Some(ref re) = re_wikilink {
             for cap in re.captures_iter(&content) {
@@ -114,17 +123,7 @@ pub fn build_vault_graph(vault_root: &Path) -> (VaultGraph, GraphAnalysis) {
                     .unwrap_or(&target_name)
                     .to_lowercase();
 
-                if let Some(matches) = files_by_name.get(&target_stem) {
-                    if let Some((_, target_idx)) = matches.first() {
-                        let edge_key = (source_idx.index(), target_idx.index());
-                        if !edges_added.contains(&edge_key) && source_idx != *target_idx {
-                            edges_added.insert(edge_key);
-                            graph.add_edge(source_idx, *target_idx, ());
-                        }
-                    }
-                } else {
-                    broken_links.push((rel_path.clone(), target_raw.to_string()));
-                }
+                sink.connect(source_idx, rel_path, &target_stem, target_raw);
             }
         }
 
@@ -154,17 +153,7 @@ pub fn build_vault_graph(vault_root: &Path) -> (VaultGraph, GraphAnalysis) {
                     .unwrap_or(clean_target)
                     .to_lowercase();
 
-                if let Some(matches) = files_by_name.get(&target_stem) {
-                    if let Some((_, target_idx)) = matches.first() {
-                        let edge_key = (source_idx.index(), target_idx.index());
-                        if !edges_added.contains(&edge_key) && source_idx != *target_idx {
-                            edges_added.insert(edge_key);
-                            graph.add_edge(source_idx, *target_idx, ());
-                        }
-                    }
-                } else {
-                    broken_links.push((rel_path.clone(), target_raw.to_string()));
-                }
+                sink.connect(source_idx, rel_path, &target_stem, target_raw);
             }
         }
     }

@@ -677,6 +677,29 @@ fn g12_the_audit_verifies_every_signed_act_again() -> Outcome {
         report["problems"].to_string().contains("does not cover"),
         "{report}"
     );
+    // A question whose deadline passed is given its declared default by the ledger itself
+    // (`owner::apply_defaults`): state 'defaulted', answered_via 'deadline', an answer event with
+    // via = "deadline". Nobody decided anything, so no grant can cover it and the audit must not
+    // ask for one.
+    let f = Fixture::new()?;
+    let mut store = f.store()?;
+    f.enroll(true, "")?;
+    assert!(grant::required(&mut store)?);
+    ledger::ask(
+        &mut store,
+        &ledger::Question {
+            worker: f.worker.clone(),
+            row: Some("GB-575".to_string()),
+            text: "close the row?".to_string(),
+            options: Vec::new(),
+            recommendation: None,
+            deadline_secs: Some(60),
+            fallback: Some("stay blocked".to_string()),
+        },
+    )?;
+    store.write(|tx| super::owner::apply_defaults(tx, now_ms() + 2 * MINUTE).map(|_| ()))?;
+    let report = clean(&mut store)?;
+    assert_eq!(report["ok"], true, "{report}");
     Ok(())
 }
 

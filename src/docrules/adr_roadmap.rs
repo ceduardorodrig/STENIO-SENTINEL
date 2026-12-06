@@ -3,7 +3,7 @@
 
 use regex::Regex;
 
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -78,6 +78,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     ) else {
         return;
     };
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let in_adr_dir = path.parent().is_some_and(|d| d.ends_with("adr"));
@@ -134,7 +135,6 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
             .map(|(_, _, l)| *l)
             .collect::<Vec<_>>()
             .join(" ");
-        let file = ctx.display(&path);
         // A negation governs its whole sentence, which may wrap over several lines.
         for paragraph in paragraphs(&body) {
             let text: String = paragraph.iter().map(|(_, l)| format!("{l} ")).collect();
@@ -146,14 +146,9 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                             continue;
                         };
                         let (idx, line) = line_at(&paragraph, offset + found);
-                        out.push(finding(
-                            &RULE.explain,
-                            Severity::Warning,
-                            file.clone(),
-                            idx + 1,
-                            line,
-                            format!("`{what}` is planned here and rejected at line {}", at + 1),
-                        ));
+                        let why =
+                            format!("`{what}` is planned here and rejected at line {}", at + 1);
+                        report.at(&path, idx, line, Severity::Warning, why);
                     }
                 }
                 offset += sentence.len();
@@ -165,14 +160,8 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                 && !decided.is_empty()
                 && !phase.captures_iter(&decided).any(|c| c[1] == n.to_string())
             {
-                out.push(finding(
-                    &RULE.explain,
-                    Severity::Warning,
-                    file.clone(),
-                    idx + 1,
-                    line,
-                    format!("phase {n} has a section, but the Decision never authorizes it"),
-                ));
+                let why = format!("phase {n} has a section, but the Decision never authorizes it");
+                report.at(&path, *idx, line, Severity::Warning, why);
             }
         }
     }

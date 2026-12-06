@@ -15,7 +15,6 @@ mod history;
 use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Mirrors the `is_text_or_config` set of `infra::audit_infrastructure`.
@@ -323,19 +322,7 @@ fn run(args: &GuardArgs) -> Result<GuardReport, String> {
 const FAKE: &str = "Zq81xLm4Qp7vRt8zKd";
 
 fn git(repo: &Path, args: &[&str]) {
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output();
+    let _ = crate::util::git_fixture(repo, &[], args);
 }
 
 fn fixture(tag: &str, files: &[(&str, &str)], ignore_after: Option<&str>) -> PathBuf {
@@ -561,10 +548,6 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
 mod tests {
     #[test]
     fn fixtures_hold() {
-        let bad: Vec<_> = super::self_test_cases()
-            .into_iter()
-            .filter(|(_, ok)| !ok)
-            .collect();
-        assert!(bad.is_empty(), "{bad:?}");
+        crate::testkit::assert_cases(super::self_test_cases());
     }
 }

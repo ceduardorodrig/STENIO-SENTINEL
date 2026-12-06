@@ -194,6 +194,43 @@ fn strings(args: &Map<String, Value>, key: &str) -> Vec<String> {
     }
 }
 
+/// Sweeps the expired leases, then the tree names this request may speak for: `mine` plus the
+/// workers bound to `session`, filtered to the ones this client owns.
+fn tree_names(
+    store: &mut Store,
+    args: &Map<String, Value>,
+    client: &Client,
+) -> HubResult<Vec<String>> {
+    ledger::sweep_now(store)?;
+    let session = text(args, "session");
+    let agent = text(args, "agent").unwrap_or_default();
+    let mut mine = strings(args, "mine");
+    if let Some(session) = &session {
+        mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
+    }
+    Ok(owned(store, client, mine))
+}
+
+/// The attested payload of a receipt: the worker must be this client's, the lease sweep ran, and
+/// the server stamps who attested it.
+fn receipt_payload(
+    store: &mut Store,
+    client: &Client,
+    args: &Map<String, Value>,
+) -> HubResult<(String, Value)> {
+    let worker = required(args, "worker")?;
+    own_worker(store, client, &worker)?;
+    ledger::sweep_now(store)?;
+    let payload = args
+        .get("payload")
+        .filter(|p| p.is_object())
+        .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
+    let mut payload = payload.clone();
+    receipt::check_shape(&payload)?;
+    payload["attested_by"] = json!(client.name);
+    Ok((worker, payload))
+}
+
 /// A foreign live claim on one of the queues, as a refusal.
 fn queue_free(conn: &rusqlite::Connection, prefixes: &[String], mine: &[String]) -> HubResult<()> {
     for prefix in prefixes {
@@ -399,14 +436,7 @@ pub fn dispatch(
             return Ok(json!({"ok": true, "workers": found}));
         }
         "tree_check" => {
-            ledger::sweep_now(&mut store)?;
-            let session = text(&args, "session");
-            let agent = text(&args, "agent").unwrap_or_default();
-            let mut mine = strings(&args, "mine");
-            if let Some(session) = &session {
-                mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
-            }
-            let mine = owned(&mut store, client, mine);
+            let mine = tree_names(&mut store, &args, client)?;
             return store.read(|c| {
                 for path in strings(&args, "paths") {
                     let own = format!("/@{}{path}", client.name);
@@ -418,14 +448,7 @@ pub fn dispatch(
             });
         }
         "publish_lease" => {
-            ledger::sweep_now(&mut store)?;
-            let session = text(&args, "session");
-            let agent = text(&args, "agent").unwrap_or_default();
-            let mut mine = strings(&args, "mine");
-            if let Some(session) = &session {
-                mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
-            }
-            let mine = owned(&mut store, client, mine);
+            let mine = tree_names(&mut store, &args, client)?;
             return store.read(|c| {
                 let names = hooks::publish_claims(c, &mine)?;
                 Ok(json!({"ok": true, "held": !names.is_empty(), "names": names}))
@@ -484,31 +507,13 @@ pub fn dispatch(
             return owner::end_question(&mut store, id, Some(&worker), &required(&args, "reason")?);
         }
         "receipt_put" => {
-            let worker = required(&args, "worker")?;
-            own_worker(&mut store, client, &worker)?;
-            ledger::sweep_now(&mut store)?;
-            let payload = args
-                .get("payload")
-                .filter(|p| p.is_object())
-                .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
-            let mut payload = payload.clone();
-            receipt::check_shape(&payload)?;
-            payload["attested_by"] = json!(client.name);
+            let (worker, payload) = receipt_payload(&mut store, client, &args)?;
             receipt::record(&mut store, &worker, &required(&args, "row")?, &payload)?;
             return Ok(json!({"ok": true}));
         }
         "receipt_latest" => return receipt::latest_of(&mut store, &required(&args, "row")?),
         "pr_receipt_put" => {
-            let worker = required(&args, "worker")?;
-            own_worker(&mut store, client, &worker)?;
-            ledger::sweep_now(&mut store)?;
-            let payload = args
-                .get("payload")
-                .filter(|p| p.is_object())
-                .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
-            let mut payload = payload.clone();
-            receipt::check_shape(&payload)?;
-            payload["attested_by"] = json!(client.name);
+            let (worker, payload) = receipt_payload(&mut store, client, &args)?;
             let pr = args
                 .get("pr")
                 .and_then(Value::as_u64)
