@@ -194,8 +194,8 @@ pub fn cited(body: &str) -> Vec<String> {
 }
 
 /// Whether the ledger proves `id`: an authoritative replay receipt that still matches its tree.
-fn receipt_state(id: &str) -> Result<(), String> {
-    match receipt::refuse_invalid(&[id.to_string()]) {
+fn receipt_state(batch: &receipt::Batch, id: &str) -> Result<(), String> {
+    match receipt::refuse_invalid_in(batch, &[id.to_string()]) {
         Ok(Some(found)) if found.is_empty() => Ok(()),
         Ok(Some(_)) => Err(format!(
             "no authoritative replay receipt in the ledger for {id}: the pull request asks for \
@@ -242,8 +242,10 @@ fn where_open(root: &Path, id: &str) -> Result<PathBuf, String> {
 fn split(cited: &[String], root: &Path) -> (Vec<String>, Vec<Value>) {
     let mut close_now = Vec::new();
     let mut left = Vec::new();
+    // One batch for the run: every cited row is judged against the same tree, read once.
+    let batch = receipt::Batch::new();
     for id in cited {
-        match receipt_state(id).and_then(|()| where_open(root, id).map(|_| ())) {
+        match receipt_state(&batch, id).and_then(|()| where_open(root, id).map(|_| ())) {
             Ok(()) => close_now.push(id.clone()),
             Err(why) => left.push(json!({"id": id, "why": why})),
         }

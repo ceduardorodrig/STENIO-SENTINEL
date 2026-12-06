@@ -12,6 +12,11 @@ use super::{HubError, HubResult, audit, config, view};
 
 const STAMP: &str = "%Y%m%dT%H%M%S%3fZ";
 const PREFIX: &str = "hub-";
+/// A ledger only grows: every event is appended to the chain, never rewritten. A snapshot that
+/// lost more than half of the events of the previous one is therefore not a smaller ledger but a
+/// wrong one, and the owner must see it. 50% leaves room for a legitimate pruning of a queue, which
+/// removes rows and not events, while a ledger that went backwards loses the bulk of its history.
+const SHRINK_WARN_PERCENT: usize = 50;
 
 fn io(what: &str, path: &Path, e: std::io::Error) -> HubError {
     HubError::Store(format!("cannot {what} {}: {e}", path.display()))
@@ -26,6 +31,49 @@ fn receipt_of(db: &Path) -> PathBuf {
 fn private(path: &Path) -> HubResult<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| io("protect", path, e))
+}
+
+/// Non-empty lines of an exported ledger: one event each.
+fn exported_events(exported: &str) -> usize {
+    exported.lines().filter(|l| !l.trim().is_empty()).count()
+}
+
+/// A snapshot with no events is not a backup. An empty ledger passes the audit because there is
+/// nothing to break, so without this guard `hub backup` and `hub backup --check` accept a
+/// 74 KB proof of nothing.
+fn require_events(snapshot: &Path, events: usize) -> HubResult<()> {
+    if events > 0 {
+        return Ok(());
+    }
+    Err(HubError::refused(
+        "backup_invalid",
+        format!(
+            "{} holds no events: an empty ledger passes the audit and proves nothing",
+            snapshot.display()
+        ),
+        "stenio hub backup --out <dir> on the machine that holds a ledger with events",
+    ))
+}
+
+/// Events of the export written beside `snapshot`, when that export is there to read.
+fn sibling_events(snapshot: &Path) -> Option<usize> {
+    std::fs::read_to_string(snapshot.with_extension("events.jsonl"))
+        .ok()
+        .map(|text| exported_events(&text))
+}
+
+/// A drop of more than `SHRINK_WARN_PERCENT` against the previous valid snapshot is reported, never
+/// refused: both numbers are what lets the owner see a ledger that went backwards.
+fn shrink_warning(previous: Option<usize>, current: usize) -> Option<Value> {
+    let previous = previous.filter(|p| *p > 0)?;
+    let lost = previous.saturating_sub(current);
+    if lost * 100 <= previous * SHRINK_WARN_PERCENT {
+        return None;
+    }
+    Some(
+        json!({"previous_events": previous, "current_events": current,
+        "percent_lost": lost * 100 / previous}),
+    )
 }
 
 /// Restores `snapshot` into a private local scratch directory, audits it there and returns the
@@ -47,6 +95,7 @@ fn restore_test(snapshot: &Path) -> HubResult<(Value, String)> {
         let mut store = Store::open(&copy)?;
         let report = audit::audit(&mut store, None, false)?;
         let events = view::export(&mut store, None)?;
+        require_events(snapshot, exported_events(&events))?;
         Ok::<_, HubError>((report, events))
     })();
     std::fs::remove_dir_all(&scratch).map_err(|e| io("remove", &scratch, e))?;
@@ -92,6 +141,8 @@ pub fn backup(out: &Path, keep: usize) -> HubResult<Value> {
     }
     std::fs::create_dir_all(out).map_err(|e| io("create", out, e))?;
     let mut store = Store::open(&db)?;
+    // The previous valid snapshot is the yardstick: its export was written only after it passed.
+    let previous = snapshots(out)?.last().and_then(|(_, p)| sibling_events(p));
     let file = out.join(format!("{PREFIX}{}.db", Utc::now().format(STAMP)));
     store.snapshot(&file)?;
     let proven = private(&file).and_then(|()| {
@@ -99,7 +150,7 @@ pub fn backup(out: &Path, keep: usize) -> HubResult<Value> {
         let jsonl = file.with_extension("events.jsonl");
         std::fs::write(&jsonl, &events).map_err(|e| io("write", &jsonl, e))?;
         private(&jsonl)?;
-        Ok(events.lines().count())
+        Ok(exported_events(&events))
     });
     let events = match proven {
         Ok(count) => count,
@@ -124,7 +175,8 @@ pub fn backup(out: &Path, keep: usize) -> HubResult<Value> {
     }
     Ok(
         json!({"ok": true, "file": file.display().to_string(), "events": events,
-        "restore_test": "audit ok", "pruned": pruned}),
+        "restore_test": "audit ok", "pruned": pruned,
+        "shrink": shrink_warning(previous, events)}),
     )
 }
 
@@ -137,9 +189,12 @@ pub fn check(dir: &Path, max_age_secs: u64) -> HubResult<Value> {
             "stenio hub backup --out <dir>; check the backup timer",
         )
     };
-    let Some((at, file)) = snapshots(dir)?.pop() else {
+    let mut all = snapshots(dir)?;
+    let Some((at, file)) = all.pop() else {
         return Err(stale(format!("no ledger backup in {}", dir.display())));
     };
+    // The snapshot before the newest is the yardstick for a ledger that went backwards.
+    let previous = all.last().and_then(|(_, p)| sibling_events(p));
     let age = (Utc::now().naive_utc() - at).num_seconds();
     if age > i64::try_from(max_age_secs).unwrap_or(i64::MAX) {
         return Err(stale(format!(
@@ -151,9 +206,11 @@ pub fn check(dir: &Path, max_age_secs: u64) -> HubResult<Value> {
     }
     let (_, events) = restore_test(&file)?;
     same_history(&config::db_path()?, &file, &events)?;
+    let count = exported_events(&events);
     Ok(
         json!({"ok": true, "file": file.display().to_string(), "age_secs": age,
-        "restore_test": "audit ok"}),
+        "events": count, "restore_test": "audit ok",
+        "shrink": shrink_warning(previous, count)}),
     )
 }
 
@@ -199,4 +256,75 @@ pub fn overdue(db: &Path, max_age_secs: u64) -> Option<String> {
     let age = Utc::now().timestamp() - receipt["at"].as_i64().unwrap_or_default();
     (age > i64::try_from(max_age_secs).unwrap_or(i64::MAX))
         .then(|| format!("the last backup is {} h old: {file}", age / 3600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The export as `hub backup` writes it: the private JSONL beside the snapshot.
+    fn export(count: usize) -> String {
+        (0..count)
+            .map(|n| format!("{{\"seq\":{n},\"kind\":\"join\"}}\n"))
+            .collect()
+    }
+
+    /// (a) A ledger with no events passes the audit because there is nothing to break. A snapshot
+    /// of it proves nothing, so the restore test refuses it instead of calling it a backup.
+    #[test]
+    fn a_snapshot_without_events_is_refused() {
+        assert_eq!(exported_events(""), 0);
+        assert_eq!(exported_events("\n  \n"), 0);
+        let snapshot = Path::new("/backups/hub-20261204T000000000Z.db");
+        let refused = require_events(snapshot, exported_events(""))
+            .expect_err("an empty ledger cannot be proven");
+        let out = refused.to_json();
+        assert_eq!(out["code"], "backup_invalid");
+        assert_eq!(out["ok"], false);
+        assert!(
+            out["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("holds no events") && m.contains("20261204T000000000Z")),
+            "{out}"
+        );
+        assert!(require_events(snapshot, 1).is_ok());
+    }
+
+    /// (b) The ledger grows monotonically, so losing 60% of the events is a wrong snapshot, not a
+    /// smaller one: it is reported with both numbers and the owner decides. Never a refusal.
+    #[test]
+    fn a_ledger_that_lost_60_percent_is_reported_with_both_numbers() {
+        let warning = shrink_warning(Some(100), 40).expect("a 60% drop must be reported");
+        assert_eq!(warning["previous_events"], 100);
+        assert_eq!(warning["current_events"], 40);
+        assert_eq!(warning["percent_lost"], 60);
+        // Half is the edge the const names: only *more* than half is a warning.
+        assert!(shrink_warning(Some(100), 50).is_none());
+        assert!(shrink_warning(Some(10), 5).is_none());
+        assert!(shrink_warning(Some(10), 4).is_some());
+    }
+
+    /// (c) Normal growth, and a first backup with no snapshot to compare against, pass silently.
+    #[test]
+    fn a_ledger_that_grew_passes_without_a_warning() {
+        assert!(shrink_warning(Some(100), 130).is_none());
+        assert!(shrink_warning(Some(100), 100).is_none());
+        assert!(shrink_warning(None, 130).is_none());
+        assert!(shrink_warning(Some(0), 5).is_none());
+    }
+
+    /// The yardstick is the export written beside the previous snapshot, which only exists once
+    /// that snapshot passed: a missing export means no comparison instead of a false alarm.
+    #[test]
+    fn the_previous_count_comes_from_the_export_beside_the_snapshot() {
+        let dir = std::env::temp_dir().join(format!("stenio-backup-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let snapshot = dir.join("hub-20261204T000000000Z.db");
+        std::fs::write(&snapshot, b"snapshot").expect("snapshot");
+        assert_eq!(sibling_events(&snapshot), None);
+        std::fs::write(snapshot.with_extension("events.jsonl"), export(12)).expect("export");
+        assert_eq!(sibling_events(&snapshot), Some(12));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
