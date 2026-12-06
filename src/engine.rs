@@ -12,7 +12,7 @@ use crate::frontend::audit_frontend_file;
 use crate::rule::{Rule, Severity};
 use crate::testscope::TestLines;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Violation {
     pub rule_id: String,
     pub rule_name: String,
@@ -22,6 +22,29 @@ pub struct Violation {
     pub snippet: String,
     pub message: String,
     pub suggestion: Option<String>,
+}
+
+/// A finding is written with its rule class first (GB-704): `class` is derived from `rule_id`, so
+/// no rule module and no caller has to carry it, and no JSON consumer reads `class: null` again.
+/// `Deserialize` stays derived: a document written with `class` reads back unchanged.
+impl Serialize for Violation {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("Violation", 9)?;
+        out.serialize_field("class", crate::rule::class_of(&self.rule_id))?;
+        out.serialize_field("rule_id", &self.rule_id)?;
+        out.serialize_field("rule_name", &self.rule_name)?;
+        out.serialize_field("severity", &self.severity)?;
+        out.serialize_field("file_path", &self.file_path)?;
+        out.serialize_field("line_number", &self.line_number)?;
+        out.serialize_field("snippet", &self.snippet)?;
+        out.serialize_field("message", &self.message)?;
+        out.serialize_field("suggestion", &self.suggestion)?;
+        out.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

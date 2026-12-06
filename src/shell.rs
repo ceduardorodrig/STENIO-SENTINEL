@@ -11,6 +11,11 @@
 //!   RUNNING/DESIRED or `UpdateStatus` afterwards.
 //! * `DEPLOY-SUCCESS-AFTER-WARN` (GB-222, GB-212): a deploy script that can reach a success marker
 //!   after a failure it only printed.
+//! * `INFRA-NET-NO-TIMEOUT` (GB-317): `curl`, `xh`, `wget`, `ssh` and `tailscale ssh` with no time
+//!   bound. The ntfy publisher, the `xh` poll and the Kuma dump each hung — one for 36 s behind
+//!   `|| true` (guide `notification-load-reduction.md` §F9). Bounded by `timeout N` in front, by
+//!   `--max-time`/`--timeout`/`-T` (or `-o ConnectTimeout=N` for ssh) after it, or by a
+//!   `# net-timeout-exempt: <reason>` comment on the call's line or on the line above it.
 //!
 //! All are static line heuristics over `*.sh`, `*.bash` and extensionless files with a shell
 //! shebang. Comments and heredoc bodies are skipped, backslash continuations are joined.
@@ -30,7 +35,8 @@ pub const PIPE_ID: &str = "INFRA-BASH-PIPEFAIL-QUIET-MATCH";
 pub const CHAIN_ID: &str = "SH-SERIAL-CHAIN-NO-STOP";
 pub const CONVERGE_ID: &str = "SH-DEPLOY-CONVERGENCE";
 pub const BANNER_ID: &str = "DEPLOY-SUCCESS-AFTER-WARN";
-pub const IDS: [&str; 5] = [STDIN_ID, PIPE_ID, CHAIN_ID, CONVERGE_ID, BANNER_ID];
+pub const NET_ID: &str = "INFRA-NET-NO-TIMEOUT";
+pub const IDS: [&str; 6] = [STDIN_ID, PIPE_ID, CHAIN_ID, CONVERGE_ID, BANNER_ID, NET_ID];
 
 /// Files under `root` (or `root` itself), without VCS, build and vendored trees.
 pub fn walk(root: &Path) -> impl Iterator<Item = PathBuf> {
@@ -474,6 +480,227 @@ fn banner_findings(file: &str, lines: &[Line]) -> Vec<Violation> {
     out
 }
 
+/// The clients that talk to a peer and can wait on it forever. `scp` is deliberately out: it has
+/// no whole-transfer flag the fleet uses and `-o ConnectTimeout` alone is not a bound either.
+fn net_client(code: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    // No look-around: the `regex` crate has none. The delimiter is consumed as group 2 and its
+    // start is the end of the client token.
+    let r = re!(r"(?:^|[^\w.\-/])(?:[\w.\-/]*/)?(curl|xh|wget|tailscale\s+ssh|ssh)([\s;|&)]|$)")?;
+    let c = r.captures_at(code, from)?;
+    let name = c.get(1)?;
+    let end = c.get(2)?.start();
+    let kind = match name.as_str() {
+        "curl" => "curl",
+        "xh" => "xh",
+        "wget" => "wget",
+        _ => "ssh",
+    };
+    Some((name.start(), end, kind))
+}
+
+/// Flags after the client that bound the wait: the transfer for HTTP clients, the handshake for
+/// ssh. `--connect-timeout` alone is not a bound — a peer that accepts and then stalls still hangs.
+fn net_bound(kind: &str, args: &str) -> bool {
+    match kind {
+        "curl" => hit(re!(r"(?:^|\s)--max-time(?:=|\s)"), args) || hit(re!(r"\s-m\s*\d"), args),
+        "xh" => hit(re!(r"(?:^|\s)--timeout(?:=|\s)"), args) || hit(re!(r"\s-t\s*\d"), args),
+        "wget" => {
+            hit(re!(r"(?:^|\s)--timeout(?:=|\s)"), args)
+                || hit(re!(r"\s-T\s*\d"), args)
+                || hit(re!(r"(?:^|\s)--read-timeout(?:=|\s)"), args)
+        }
+        _ => hit(re!(r"-o\s*ConnectTimeout[=\s]"), args),
+    }
+}
+
+/// Option bags such as `CURL=(-s -m 25 ...)` or `XH_OPTS="--timeout 20"`: a call that passes one
+/// of them is bounded, and flagging it would teach the reader to ignore the rule.
+fn option_bags(content: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let flag = re!(r"--max-time|--timeout|--read-timeout|ConnectTimeout|\s-[mTt]\s*\d");
+    for raw in content.lines() {
+        let t = raw.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        let Some(eq) = t.find('=') else { continue };
+        let name = t[..eq].trim();
+        if name.is_empty()
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        {
+            continue;
+        }
+        if flag.is_some_and(|r| r.is_match(&t[eq + 1..])) {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
+/// Line numbers silenced by a declared exemption: `# net-timeout-exempt: <reason>` silences its own
+/// line and, when it stands alone, the next one. The same declared-exception shape the engine uses
+/// elsewhere (`homelab.restart-exempt`, `[[ci.parity_exclude]]`): no reason, no silence.
+fn net_exempt_lines(content: &str) -> std::collections::BTreeSet<usize> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(r) = re!(r"^(.*?)#\s*net-timeout-exempt\s*:\s*(.*)$") else {
+        return out;
+    };
+    for (i, raw) in content.lines().enumerate() {
+        let Some(c) = r.captures(raw) else { continue };
+        if c[2].trim().len() < 3 {
+            continue;
+        }
+        out.insert(i + 1);
+        if c[1].trim().is_empty() {
+            out.insert(i + 2);
+        }
+    }
+    out
+}
+
+/// True when the token at byte `at` sits inside a quoted *message*: `warn "$H: keys unreadable
+/// over ssh"` is prose. A quoted command substitution (`out="$(tailscale ssh …)"`) is code.
+fn in_prose(code: &str, at: usize) -> bool {
+    let mut quote: Option<(usize, u8)> = None;
+    for (i, b) in code.bytes().enumerate() {
+        match quote {
+            None => {
+                if i == at {
+                    return false;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some((i, b));
+                }
+            }
+            Some((start, q)) => {
+                if i == at {
+                    let inner = &code[start + 1..at];
+                    return !(inner.contains("$(") || inner.contains('`'));
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn net_line(
+    file: &str,
+    l: &Line,
+    bags: &std::collections::BTreeSet<String>,
+    exempt: &std::collections::BTreeSet<usize>,
+) -> Option<Violation> {
+    if is_message(&l.text) || exempt.contains(&l.no) {
+        return None;
+    }
+    let code = l.text.as_str();
+    // Skip a command named inside a message, and keep looking: `warn "ssh refused"; ssh host`.
+    let (at, end, kind) = {
+        let mut from = 0;
+        loop {
+            let (a, e, k) = net_client(code, from)?;
+            if !in_prose(code, a) {
+                break (a, e, k);
+            }
+            from = e;
+        }
+    };
+    let before = &code[..at];
+    let tail = &code[end..];
+    // Asking where a client lives is not calling it.
+    let segment = before
+        .rsplit([';', '&', '|', '(', '{'])
+        .next()
+        .unwrap_or("");
+    if hit(re!(r"\b(?:which|type|hash|command\s+-v)\s+$"), segment) {
+        return None;
+    }
+    let wrapped = hit(re!(r"\btimeout\s+(?:-\S+\s+)*\d"), segment);
+    let from_bag = re!(r"\$\{?([A-Za-z_]\w*)")
+        .is_some_and(|r| r.captures_iter(tail).any(|c| bags.contains(&c[1])));
+    if wrapped || from_bag || net_bound(kind, tail) {
+        return None;
+    }
+    let (fix, why) = match kind {
+        "curl" => (
+            "Add --max-time N (or -m N) to the curl call: --connect-timeout alone does not bound a transfer that stalls after the handshake.",
+            "a stalled peer holds the call open until something else kills it",
+        ),
+        "xh" => (
+            "Add --timeout N to the xh call.",
+            "a stalled peer holds the call open until something else kills it",
+        ),
+        "wget" => (
+            "Add --timeout N (or -T N) to the wget call.",
+            "a stalled peer holds the call open until something else kills it",
+        ),
+        _ => (
+            "Pass -o ConnectTimeout=N to ssh/tailscale ssh, or prefix the call with timeout N.",
+            "a reachable host that never answers holds the call open until something else kills it",
+        ),
+    };
+    Some(violation(
+        NET_ID,
+        "Network Call Without A Time Bound",
+        Severity::Warning,
+        file,
+        l,
+        why,
+        fix,
+    ))
+}
+
+fn net_findings(file: &str, content: &str, lines: &[Line]) -> Vec<Violation> {
+    let bags = option_bags(content);
+    let exempt = net_exempt_lines(content);
+    lines
+        .iter()
+        .filter_map(|l| net_line(file, l, &bags, &exempt))
+        .collect()
+}
+
+/// The same check over a systemd unit: `ExecStart=` is a command line the manager runs with no
+/// per-step timeout (`TimeoutStartSec` defaults to infinity when unset). Continuations are joined
+/// so a bound on the second physical line counts.
+pub fn unit_check(file: &str, content: &str) -> Vec<Violation> {
+    let bags = option_bags(content);
+    let exempt = net_exempt_lines(content);
+    let mut out = Vec::new();
+    let mut open: Option<(usize, String)> = None;
+    for (i, raw) in content.lines().enumerate() {
+        let t = raw.trim();
+        match &mut open {
+            None => {
+                if !t.starts_with("ExecStart=") {
+                    continue;
+                }
+                open = Some((i + 1, t.trim_end_matches('\\').trim_end().to_string()));
+            }
+            Some((_, text)) => {
+                text.push(' ');
+                text.push_str(t.trim_end_matches('\\').trim_end());
+            }
+        }
+        if t.ends_with('\\') {
+            continue;
+        }
+        if let Some((no, text)) = open.take() {
+            let line = Line {
+                no,
+                indent: 0,
+                text,
+            };
+            if let Some(v) = net_line(file, &line, &bags, &exempt) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 /// All shell rules over one script.
 pub fn check(file: &str, content: &str) -> Vec<Violation> {
     let lines = logical_lines(content);
@@ -482,6 +709,7 @@ pub fn check(file: &str, content: &str) -> Vec<Violation> {
     out.extend(chain_findings(file, content, &lines));
     out.extend(converge_findings(file, &lines));
     out.extend(banner_findings(file, &lines));
+    out.extend(net_findings(file, content, &lines));
     out
 }
 
@@ -706,6 +934,98 @@ const CASES: &[(&str, &str, &str, &str, bool)] = &[
         BANNER_ID,
         false,
     ),
+    // GB-317 — the three calls that hung in the homelab, as they were written before the fix.
+    (
+        "ntfy publish without max-time",
+        "scripts/audit-access-fleet.sh",
+        "set -euo pipefail\ncurl -sf -H \"Title: deviation\" -d \"$(cat report)\" \"$NTFY_URL$NTFY_TOPIC\" || true\n",
+        NET_ID,
+        true,
+    ),
+    (
+        "xh poll without timeout",
+        "scripts/hl-ntfy-metrics.sh",
+        "if body=$(xh --print b get \"$BASE/$TOPIC/json?poll=1&since=1m\" 2>err); then\n  polled=1\nfi\n",
+        NET_ID,
+        true,
+    ),
+    (
+        "kuma dump without timeout",
+        "scripts/kuma-backup.sh",
+        "out=\"$(tailscale ssh \"root@$REMOTE\" \"sqlite3 '$DB' 'VACUUM INTO x'\" 2>&1)\"\n",
+        NET_ID,
+        true,
+    ),
+    (
+        "the same three bounded",
+        "scripts/fleet.sh",
+        "curl -sf --max-time 10 -d body \"$NTFY_URL$NTFY_TOPIC\"\nbody=$(xh --timeout 240 --print b get \"$BASE/x\")\nout=\"$(timeout 300 tailscale ssh \"root@$REMOTE\" \"true\")\"\n",
+        NET_ID,
+        false,
+    ),
+    (
+        "ssh without ConnectTimeout",
+        "scripts/push-host.sh",
+        "ssh -o BatchMode=yes \"$host\" 'true'\n",
+        NET_ID,
+        true,
+    ),
+    (
+        "ssh with ConnectTimeout",
+        "scripts/push-host.sh",
+        "ssh -o ConnectTimeout=10 -o BatchMode=yes \"$host\" 'true'\n",
+        NET_ID,
+        false,
+    ),
+    (
+        "connect timeout is no bound",
+        "scripts/pull.sh",
+        "wget --connect-timeout=5 -q \"$URL\"\n",
+        NET_ID,
+        true,
+    ),
+    (
+        "declared exemption with a reason",
+        "scripts/probe.sh",
+        "# net-timeout-exempt: loopback answers in microseconds, the unit has a 5 s bound\ncurl -s http://127.0.0.1:9091/x\n",
+        NET_ID,
+        false,
+    ),
+    (
+        "exemption without a reason",
+        "scripts/probe.sh",
+        "# net-timeout-exempt:\ncurl -s http://127.0.0.1:9091/x\n",
+        NET_ID,
+        true,
+    ),
+    (
+        "option bag carries the bound",
+        "scripts/smoke.sh",
+        "CURL=(-s -m 25 -o out.json)\nCODE=$(curl \"${CURL[@]}\" \"$URL\")\n",
+        NET_ID,
+        false,
+    ),
+    (
+        "echo is not a call",
+        "scripts/note.sh",
+        "echo \"run curl without flags\"\nwhich curl\n",
+        NET_ID,
+        false,
+    ),
+    (
+        "prose mentioning ssh",
+        "scripts/audit-access-fleet.sh",
+        "warn \"$H: user keys unreadable over ssh ($(why)) — check SKIPPED for this host\"\n",
+        NET_ID,
+        false,
+    ),
+    (
+        "message then a real call",
+        "scripts/audit-access-fleet.sh",
+        "warn \"ssh refused\"; ssh -o BatchMode=yes host 'true'\n",
+        NET_ID,
+        true,
+    ),
 ];
 
 pub fn self_test_cases() -> Vec<(String, bool)> {
@@ -729,5 +1049,32 @@ mod tests {
             .map(|(n, _)| n)
             .collect();
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// GB-317: an `ExecStart=` is a command line with no per-step timeout, and a bound written on
+    /// the continuation line is still a bound.
+    #[test]
+    fn unit_execstart_is_judged() {
+        let fires = |body: &str| super::unit_check("/u/hl-x.service", body);
+        assert_eq!(
+            fires("[Service]\nExecStart=/usr/bin/curl -s http://127.0.0.1:9091/x\n").len(),
+            1
+        );
+        assert_eq!(
+            fires("[Service]\nExecStart=/usr/bin/curl --max-time 5 -s http://127.0.0.1:9091/x\n")
+                .len(),
+            0
+        );
+        assert_eq!(
+            fires(
+                "[Service]\nExecStart=/usr/bin/xh get http://127.0.0.1:9091/x \\\n  --timeout 20\n"
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            fires("[Service]\nExecStart=/usr/local/bin/stenio dispatch once\n").len(),
+            0
+        );
     }
 }

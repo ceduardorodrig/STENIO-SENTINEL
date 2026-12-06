@@ -198,6 +198,19 @@ pub struct ParityFile {
     pub repo: String,
 }
 
+/// One `[[parity.unit_timeouts]]` entry: the start/stop bounds systemd really applies to a
+/// unit, read from the main file and every drop-in in the order systemd merges them.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct UnitTimeout {
+    /// Host the entry applies to; absent means every host of the configuration.
+    pub host: Option<String>,
+    pub unit: String,
+    /// Minimum effective `TimeoutStopSec` in seconds (a docker host documents 30 s).
+    pub min_stop_secs: Option<u64>,
+    /// Minimum effective `TimeoutStartSec` in seconds.
+    pub min_start_secs: Option<u64>,
+}
+
 /// `[parity]` table: managed-file parity and engine version parity checked by `stenio verify-host`.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct ParityConfig {
@@ -209,6 +222,9 @@ pub struct ParityConfig {
     pub failed_units_max: Option<usize>,
     /// Restarts a service may count before it is reported as a restart loop.
     pub unit_restarts_max: Option<u64>,
+    /// Units whose effective start/stop timeouts must stay above a declared minimum.
+    #[serde(default)]
+    pub unit_timeouts: Vec<UnitTimeout>,
 }
 
 /// One `[[language.allow]]` entry: a gitignore glob where Portuguese is allowed, and why.
