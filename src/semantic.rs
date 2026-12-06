@@ -1,5 +1,4 @@
 use colored::*;
-use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -33,41 +32,13 @@ pub struct SemanticIndex {
 impl SemanticIndex {
     /// Builds an in-memory TF-IDF semantic search index over all markdown documents in the vault.
     pub fn build(vault_root: &Path) -> Self {
-        let walker = WalkBuilder::new(vault_root)
-            .standard_filters(true)
-            .hidden(false)
-            .build();
-
         let mut raw_docs = Vec::new();
         let mut doc_frequencies: HashMap<String, usize> = HashMap::new();
 
-        for result in walker {
-            let Ok(entry) = result else { continue };
-            let path = entry.path();
-            let path_str = path.to_string_lossy().to_string();
-
-            if path_str.contains("/.stversions/")
-                || path_str.contains("/.smart-env/")
-                || path_str.contains("/target/")
-                || path_str.contains("/node_modules/")
-                || path_str.contains("/.obsidian/")
-                || path_str.contains("/.git/")
-            {
-                continue;
-            }
-
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
-            }
-
-            let Ok(content) = fs::read_to_string(path) else {
+        for (rel_path, path) in crate::vault::markdown_notes(vault_root) {
+            let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            let rel_path = path
-                .strip_prefix(vault_root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
 
             let title = content
                 .lines()

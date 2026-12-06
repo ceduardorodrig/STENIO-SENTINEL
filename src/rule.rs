@@ -1,6 +1,8 @@
 use crate::config::SteniocheckConfig;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Self-identifying credential shapes shared by the hub rule `SEC-SECRETS` and the
 /// vault/homelab scanner in `guardian.rs` (one definition, no drift).
@@ -42,6 +44,18 @@ pub fn effective_extension(path: &Path) -> String {
 pub enum Severity {
     Error,
     Warning,
+}
+
+/// The class a rule id declares: the segment before the first `-` (`LANG`, `ARCH`, `SEC`, …).
+///
+/// Every rule id in `registry::IDS` carries one, so a consumer groups findings without parsing
+/// names, and the JSON of a finding states its class instead of `null` (GB-704). An id without a
+/// dash is its own class: never an empty string, which would read as "no class".
+pub fn class_of(rule_id: &str) -> &str {
+    match rule_id.split_once('-') {
+        Some((class, _)) if !class.is_empty() => class,
+        _ => rule_id,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -831,4 +845,207 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
     }
 
     rules
+}
+
+/// Build, dependency and cache folders where no Frappe app keeps source.
+const APP_SKIP_DIRS: [&str; 6] = [
+    "target",
+    "node_modules",
+    ".git",
+    ".venv",
+    "__pycache__",
+    "dist",
+];
+
+/// The Frappe app package that owns `path`, when the tree proves the path is app Python.
+///
+/// A Frappe app is a Python package — the folder that carries `hooks.py` beside `__init__.py` —
+/// and it ships DocTypes (`<module>/doctype/<name>/<name>.json` whose top-level `doctype` is
+/// `DocType`). Python is that app's server language, so `ARCH-NO-PYTHON` (ADR-036, a rule about a
+/// repository that migrated to Rust) has nothing to say about it: GB-181 measured 32.791 findings
+/// on one legitimate app. The walk goes up from the file and never above `root`, and the DocType
+/// is required, so a Rust repository with a loose `.py`, or a `.py` placed outside the app package
+/// (`app/server/main.py` next to `demoapp/hooks.py`), is still a violation.
+pub fn frappe_app_package(root: &Path, path: &Path) -> Option<PathBuf> {
+    if !path.starts_with(root) {
+        return None;
+    }
+    let mut dir = path.parent()?;
+    loop {
+        if dir.join("hooks.py").is_file() && dir.join("__init__.py").is_file() && ships_doctype(dir)
+        {
+            return Some(dir.to_path_buf());
+        }
+        if dir == root {
+            return None;
+        }
+        dir = dir.parent()?;
+    }
+}
+
+/// Whether `pkg` holds at least one `doctype/<name>/<name>.json` that declares a DocType.
+fn ships_doctype(pkg: &Path) -> bool {
+    let mut pending = vec![(pkg.to_path_buf(), 0u8)];
+    while let Some((dir, depth)) = pending.pop() {
+        if depth > 4 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if APP_SKIP_DIRS.iter().any(|skip| name == *skip) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            if name == "doctype" {
+                if declares_doctype(&entry.path()) {
+                    return true;
+                }
+                continue;
+            }
+            pending.push((entry.path(), depth + 1));
+        }
+    }
+    false
+}
+
+/// Whether one folder below `doctype/` holds a JSON that names itself a DocType.
+fn declares_doctype(folder: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if file.path().extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let declared = fs::read_to_string(file.path())
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|v| v.get("doctype").and_then(Value::as_str).map(str::to_owned));
+            if declared.as_deref() == Some("DocType") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod app_signature_tests {
+    use super::*;
+
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("stenio-gb181-{}-{label}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::create_dir_all(&root);
+            Self(root)
+        }
+
+        fn put(&self, name: &str, body: &str) {
+            let file = self.0.join(name);
+            if let Some(dir) = file.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = fs::write(file, body);
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn app(label: &str) -> Tree {
+        let tree = Tree::new(label);
+        tree.put("demoapp/hooks.py", "app_name = \"demoapp\"\n");
+        tree.put("demoapp/__init__.py", "");
+        tree.put(
+            "demoapp/demoapp/doctype/thing/thing.json",
+            r#"{"doctype": "DocType", "name": "Thing"}"#,
+        );
+        tree.put("demoapp/demoapp/thing.py", "VALUE = 1\n");
+        tree
+    }
+
+    #[test]
+    fn an_app_package_owns_the_python_it_carries() {
+        let tree = app("owns");
+        let path = tree.0.join("demoapp/demoapp/thing.py");
+        assert_eq!(
+            frappe_app_package(&tree.0, &path),
+            Some(tree.0.join("demoapp"))
+        );
+    }
+
+    #[test]
+    fn hooks_py_without_a_doctype_signs_nothing() {
+        let tree = Tree::new("unsigned");
+        tree.put("demoapp/hooks.py", "app_name = \"demoapp\"\n");
+        tree.put("demoapp/__init__.py", "");
+        tree.put("demoapp/thing.py", "VALUE = 1\n");
+        assert_eq!(
+            frappe_app_package(&tree.0, &tree.0.join("demoapp/thing.py")),
+            None
+        );
+    }
+
+    #[test]
+    fn python_outside_the_package_is_not_app_python() {
+        let tree = app("outside");
+        tree.put("app/server/main.py", "print('x')\n");
+        assert_eq!(
+            frappe_app_package(&tree.0, &tree.0.join("app/server/main.py")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_rust_tree_with_a_loose_python_file_owns_nothing() {
+        let tree = Tree::new("rust");
+        tree.put("src/lib.rs", "pub fn f() {}\n");
+        tree.put("tools/gen.py", "print('x')\n");
+        assert_eq!(
+            frappe_app_package(&tree.0, &tree.0.join("tools/gen.py")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_walk_does_not_climb_above_the_scanned_root() {
+        let tree = app("root");
+        let root = tree.0.join("demoapp");
+        assert_eq!(
+            frappe_app_package(&root, &root.join("demoapp/thing.py")),
+            Some(root.clone())
+        );
+        assert_eq!(
+            frappe_app_package(
+                &tree.0.join("demoapp/demoapp"),
+                &root.join("demoapp/thing.py")
+            ),
+            None
+        );
+    }
 }

@@ -1,4 +1,5 @@
-//! `stenio hub ...`. Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable.
+//! `stenio hub ...`. Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable;
+//! `hub doctor` uses 4 when the server rejects the credential.
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -9,8 +10,8 @@ use super::config::{self, Config, WORKER_ENV};
 use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, owner, quota, receipt,
-    remote, route, server, skill, spec, view,
+    HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner, quota,
+    receipt, remote, route, server, skill, spec, view,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -39,7 +40,7 @@ fn delivered(mut joined: Value, harness: &str) -> Value {
 #[command(
     name = "stenio hub",
     about = "Shared work ledger: claims with fenced leases, hand-backs, owner questions and quota",
-    after_help = "Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable.\nLedger: $STENIO_HUB_DB, else $XDG_STATE_HOME/stenio/hub.db. Worker: --worker or $STENIO_HUB_WORKER.\nStart with `stenio hub guide`."
+    after_help = "Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable (hub doctor: 3 not ready, 4 credential rejected).\nLedger: $STENIO_HUB_DB, else $XDG_STATE_HOME/stenio/hub.db. Worker: --worker or $STENIO_HUB_WORKER.\nStart with `stenio hub guide`."
 )]
 struct HubArgs {
     #[arg(long, global = true, help = "Print one JSON document")]
@@ -143,6 +144,67 @@ enum QuotaCmd {
     },
 }
 
+/// A receipt as both executors hand it to [`record_receipt`]: only the ledger differs.
+#[derive(Args, Debug)]
+pub struct ReceiptArgs {
+    #[command(flatten)]
+    who: Who,
+    #[arg(
+        long,
+        default_value = "tree",
+        help = "tree: replay proof; pr-diff: blind review of a pull request diff; or Goldfish spec stage"
+    )]
+    stage: String,
+    #[arg(long, help = "tree: the row the proof belongs to")]
+    row: Option<String>,
+    #[arg(
+        long,
+        help = "Tree the command runs in: a Git checkout or a plain directory"
+    )]
+    tree: Option<PathBuf>,
+    #[arg(long, help = "pr-diff: owner/name")]
+    repo: Option<String>,
+    #[arg(long, help = "pr-diff: pull request number")]
+    pr: Option<u64>,
+    #[arg(
+        long,
+        help = "pr-diff: expected head commit (default: read from the forge)"
+    )]
+    head: Option<String>,
+    #[arg(
+        long,
+        help = "pr-diff: diff file, or `-` for the input (default: read from the forge)"
+    )]
+    diff: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Verdict of the review stage (default: pass on exit 0, else fail)"
+    )]
+    verdict: Option<String>,
+    #[arg(long, help = "Spec file to pin to (default: the row's requires_spec)")]
+    spec: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Commit the receipt is anchored to (default: HEAD when its paths are clean)"
+    )]
+    commit: Option<String>,
+    #[arg(long = "ci-run", help = "CI run id that produced the proof")]
+    ci_run: Option<String>,
+    #[arg(
+        long = "paths",
+        value_name = "DIR|GLOB",
+        help = "Limit the fingerprint to these paths (repeatable)"
+    )]
+    paths: Vec<String>,
+    #[arg(
+        long,
+        help = "Directory the command runs in (default: --tree), e.g. the repo root"
+    )]
+    cwd: Option<PathBuf>,
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Register a worker and receive its id
@@ -192,7 +254,7 @@ enum Cmd {
         who: Who,
         #[arg(
             required = true,
-            help = "row:<ID> tree:<path> repo:<owner/name> branch: host: release: deploy: backlog:<P>:write fleet:slot"
+            help = "row:<ID> tree:<path> repo:<owner/name> merge:<owner/name>#<pr> branch: host: release: deploy: backlog:<P>:write fleet:slot"
         )]
         resources: Vec<String>,
         #[arg(long)]
@@ -344,46 +406,7 @@ enum Cmd {
         via: String,
     },
     /// Record a replay proof of a tree, or a blind diff review of a pull request
-    Receipt {
-        #[command(flatten)]
-        who: Who,
-        #[arg(
-            long,
-            default_value = "tree",
-            help = "tree: replay proof; pr-diff: blind review of a pull request diff; or Goldfish spec stage"
-        )]
-        stage: String,
-        #[arg(long, help = "tree: the row the proof belongs to")]
-        row: Option<String>,
-        #[arg(
-            long,
-            help = "Tree the command runs in: a Git checkout or a plain directory"
-        )]
-        tree: Option<std::path::PathBuf>,
-        #[arg(long, help = "pr-diff: owner/name")]
-        repo: Option<String>,
-        #[arg(long, help = "pr-diff: pull request number")]
-        pr: Option<u64>,
-        #[arg(
-            long,
-            help = "pr-diff: expected head commit (default: read from the forge)"
-        )]
-        head: Option<String>,
-        #[arg(
-            long,
-            help = "pr-diff: diff file, or `-` for the input (default: read from the forge)"
-        )]
-        diff: Option<std::path::PathBuf>,
-        #[arg(
-            long,
-            help = "Verdict of the review stage (default: pass on exit 0, else fail)"
-        )]
-        verdict: Option<String>,
-        #[arg(long, help = "Spec file to pin to (default: the row's requires_spec)")]
-        spec: Option<std::path::PathBuf>,
-        #[arg(last = true, required = true)]
-        command: Vec<String>,
-    },
+    Receipt(ReceiptArgs),
     /// Spec approval gate: only rows explicitly marked `requires_spec` are judged
     Spec {
         #[command(subcommand)]
@@ -495,6 +518,14 @@ enum Cmd {
     },
     /// The worker instructions
     Guide,
+    /// Explain the client declaration: keys, token file mode and one authenticated call
+    Doctor {
+        #[arg(
+            long,
+            help = "Declaration to inspect (default: ~/.config/stenio/hub-remote.toml)"
+        )]
+        file: Option<PathBuf>,
+    },
     /// Shared memory: decisions, owner instructions and lessons for every harness
     Memory {
         #[command(subcommand)]
@@ -504,42 +535,48 @@ enum Cmd {
     Route(route::Request),
 }
 
+/// The row a spec command names, and the queue root that holds it.
+#[derive(Args, Debug)]
+pub struct RowTarget {
+    #[arg(long)]
+    row: String,
+    #[arg(
+        long,
+        help = "Queue root (default: the nearest one above this directory)"
+    )]
+    path: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SpecCmd {
     /// Record the SHA-256 of a row's current spec
     Draft {
         #[command(flatten)]
         who: Who,
-        #[arg(long)]
-        row: String,
-        #[arg(
-            long,
-            help = "Queue root (default: the nearest one above this directory)"
-        )]
-        path: Option<PathBuf>,
+        #[command(flatten)]
+        target: RowTarget,
     },
     /// Approve the spec as it is now; a later edit invalidates this approval
     Approve {
         #[command(flatten)]
         who: Who,
-        #[arg(long)]
-        row: String,
-        #[arg(
-            long,
-            help = "Queue root (default: the nearest one above this directory)"
-        )]
-        path: Option<PathBuf>,
+        #[command(flatten)]
+        target: RowTarget,
     },
     /// Show the current hash, the newest draft and approval, and the review stages
     Status {
-        #[arg(long)]
-        row: String,
-        #[arg(
-            long,
-            help = "Queue root (default: the nearest one above this directory)"
-        )]
-        path: Option<PathBuf>,
+        #[command(flatten)]
+        target: RowTarget,
     },
+}
+
+/// Everything on stdin: the statusline a quota `--from -` reads, or the diff of a receipt.
+fn read_stdin() -> HubResult<String> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| HubError::Usage(format!("cannot read stdin: {e}")))?;
+    Ok(input)
 }
 
 /// Seconds from `90`, `90s`, `20m` or `2h`.
@@ -574,6 +611,12 @@ fn open() -> HubResult<Store> {
     Store::open(&config::db_path()?)
 }
 
+/// A ledger that must already exist: the verbs that only report on it never create it. A missing
+/// path is `HubError::MissingStore` (exit 3) naming the file that was not found.
+fn open_existing() -> HubResult<Store> {
+    Store::open_existing(&config::db_path()?)
+}
+
 fn put_quota(
     account: &str,
     window: Option<String>,
@@ -582,10 +625,7 @@ fn put_quota(
     from: Option<String>,
 ) -> HubResult<Value> {
     if let Some(source) = from {
-        let mut input = String::new();
-        std::io::stdin()
-            .read_to_string(&mut input)
-            .map_err(|e| HubError::Usage(format!("cannot read stdin: {e}")))?;
+        let input = read_stdin()?;
         return match quota::parse_statusline(&input) {
             Ok(windows) => quota::put(&mut open()?, account, &source, &windows),
             Err(reason) => {
@@ -615,38 +655,73 @@ fn put_quota(
 fn record_receipt(
     book: &mut receipt::Ledger<'_>,
     worker: &str,
-    stage: &str,
-    row: Option<&str>,
-    tree: Option<&std::path::Path>,
-    repo: Option<&str>,
-    pr: Option<u64>,
-    head: Option<&str>,
-    diff: Option<&std::path::Path>,
-    verdict: Option<&str>,
-    spec_file: Option<&std::path::Path>,
-    command: &[String],
+    a: &ReceiptArgs,
 ) -> HubResult<Value> {
-    match stage {
+    match a.stage.as_str() {
         "pr-diff" => {
-            let repo = repo
+            let repo = a
+                .repo
+                .as_deref()
                 .ok_or_else(|| HubError::Usage("--repo is required for --stage pr-diff".into()))?;
             let pr =
-                pr.ok_or_else(|| HubError::Usage("--pr is required for --stage pr-diff".into()))?;
-            receipt::run_pr_diff(book, worker, repo, pr, tree, head, diff, verdict, command)
+                a.pr.ok_or_else(|| HubError::Usage("--pr is required for --stage pr-diff".into()))?;
+            receipt::run_pr_diff(
+                book,
+                worker,
+                repo,
+                pr,
+                a.tree.as_deref(),
+                a.head.as_deref(),
+                a.diff.as_deref(),
+                a.verdict.as_deref(),
+                &a.command,
+            )
         }
         other => {
-            let row = row.ok_or_else(|| {
+            let row = a.row.as_deref().ok_or_else(|| {
                 HubError::Usage("--row is required for tree/spec receipts".into())
             })?;
-            let tree = tree.ok_or_else(|| {
+            let tree = a.tree.as_deref().ok_or_else(|| {
                 HubError::Usage("--tree is required for tree/spec receipts".into())
             })?;
             let stage_arg = if other == "tree" { None } else { Some(other) };
             receipt::run(
-                book, worker, row, tree, command, stage_arg, verdict, spec_file,
+                book,
+                worker,
+                row,
+                &receipt::Proof {
+                    dir: tree,
+                    command: &a.command,
+                    stage: stage_arg,
+                    verdict: a.verdict.as_deref(),
+                    spec: a.spec.as_deref(),
+                    anchor: &receipt::Anchor {
+                        commit: a.commit.clone(),
+                        ci_run: a.ci_run.clone(),
+                        paths: a.paths.clone(),
+                        cwd: a.cwd.clone(),
+                    },
+                },
             )
         }
     }
+}
+
+/// Commands the dispatcher decides before it opens a ledger; neither executor may answer them.
+/// The debug assertion keeps a new variant from falling in here by accident.
+fn before_ledger(cmd: &Cmd) -> HubResult<Value> {
+    debug_assert!(matches!(
+        cmd,
+        Cmd::Merge { .. }
+            | Cmd::Merges { .. }
+            | Cmd::Metrics { .. }
+            | Cmd::Skill { .. }
+            | Cmd::Memory { .. }
+            | Cmd::Route(_)
+    ));
+    Err(HubError::Usage(
+        "handled before the ledger is chosen".to_string(),
+    ))
 }
 
 /// The declared server decides where a command runs; serving and its tokens are always here.
@@ -694,7 +769,7 @@ fn execute(command: Cmd) -> HubResult<Value> {
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
-                None => view::export(&mut open()?, None)?,
+                None => view::export(&mut open_existing()?, None)?,
             };
             super::metrics::report(
                 &events,
@@ -708,6 +783,9 @@ fn execute(command: Cmd) -> HubResult<Value> {
             Ok(json!({"ok": found.is_empty(), "drift": found}))
         }
         Cmd::Guide => Ok(Value::String(guide())),
+        Cmd::Doctor { .. } => Err(HubError::Usage(
+            "hub doctor does not use the ledger".to_string(),
+        )),
         Cmd::Memory { command } => memory::run(command),
         Cmd::Route(request) => route::run(&request),
         other => {
@@ -882,32 +960,7 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
                 owner::typed_yes,
             )
         }
-        Cmd::Receipt {
-            who,
-            stage,
-            row,
-            tree,
-            repo,
-            pr,
-            head,
-            diff,
-            verdict,
-            spec: spec_file,
-            command,
-        } => record_receipt(
-            &mut receipt::Ledger::Served(server),
-            &who.id()?,
-            &stage,
-            row.as_deref(),
-            tree.as_deref(),
-            repo.as_deref(),
-            pr,
-            head.as_deref(),
-            diff.as_deref(),
-            verdict.as_deref(),
-            spec_file.as_deref(),
-            &command,
-        ),
+        Cmd::Receipt(a) => record_receipt(&mut receipt::Ledger::Served(server), &a.who.id()?, &a),
         Cmd::Spec { command } => spec_remote(send, command),
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Served(server), &row),
         Cmd::Quota { command } => match command {
@@ -920,10 +973,7 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
                 from,
             } => {
                 if let Some(source) = from {
-                    let mut input = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut input)
-                        .map_err(|e| HubError::Usage(format!("cannot read stdin: {e}")))?;
+                    let input = read_stdin()?;
                     return match quota::parse_statusline(&input) {
                         Ok(windows) => {
                             for w in &windows {
@@ -981,17 +1031,11 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Backup { .. } => Err(HubError::Usage(
             "the ledger is served by a server: back it up and check it there".to_string(),
         )),
-        Cmd::Merge { .. }
-        | Cmd::Merges { .. }
-        | Cmd::Metrics { .. }
-        | Cmd::Skill { .. }
-        | Cmd::Memory { .. }
-        | Cmd::Route(_) => Err(HubError::Usage(
-            "handled before the ledger is chosen".to_string(),
-        )),
         Cmd::Guard | Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide => Err(HubError::Usage(
             "this command runs only on this machine".to_string(),
         )),
+        // The rest was decided before a ledger was chosen.
+        other => before_ledger(&other),
     }
 }
 
@@ -1002,25 +1046,25 @@ where
     F: Fn(&str, Value) -> HubResult<Value>,
 {
     match command {
-        SpecCmd::Draft { who, row, path } => {
-            let (_, payload) = spec::payload(&row, path.as_deref())?;
+        SpecCmd::Draft { who, target } => {
+            let (_, payload) = spec::payload(&target.row, target.path.as_deref())?;
             send(
                 "spec_put",
                 json!({"worker": who.id()?, "kind": spec::DRAFTED, "payload": payload}),
             )?;
             Ok(json!({"ok": true, "event": spec::DRAFTED, "payload": payload}))
         }
-        SpecCmd::Approve { who, row, path } => {
-            let (_, payload) = spec::payload(&row, path.as_deref())?;
+        SpecCmd::Approve { who, target } => {
+            let (_, payload) = spec::payload(&target.row, target.path.as_deref())?;
             send(
                 "spec_put",
                 json!({"worker": who.id()?, "kind": spec::APPROVED, "payload": payload}),
             )?;
             Ok(json!({"ok": true, "event": spec::APPROVED, "payload": payload}))
         }
-        SpecCmd::Status { row, path } => {
-            let mut out = send("spec_state", json!({"row": row}))?;
-            match spec::discover(&row, path.as_deref())? {
+        SpecCmd::Status { target } => {
+            let mut out = send("spec_state", json!({"row": target.row}))?;
+            match spec::discover(&target.row, target.path.as_deref())? {
                 Some(found) => {
                     out["required"] = json!(true);
                     out["spec"] = json!(found.recorded);
@@ -1065,14 +1109,6 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             },
         ),
         Cmd::Guard => Err(HubError::Usage("guard runs as a hook".to_string())),
-        Cmd::Merge { .. }
-        | Cmd::Merges { .. }
-        | Cmd::Metrics { .. }
-        | Cmd::Skill { .. }
-        | Cmd::Memory { .. }
-        | Cmd::Route(_) => Err(HubError::Usage(
-            "handled before the ledger is chosen".to_string(),
-        )),
         Cmd::Backup {
             out,
             keep,
@@ -1227,44 +1263,23 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 owner::typed_yes,
             )
         }
-        Cmd::Receipt {
-            who,
-            stage,
-            row,
-            tree,
-            repo,
-            pr,
-            head,
-            diff,
-            verdict,
-            spec: spec_file,
-            command,
-        } => record_receipt(
-            &mut receipt::Ledger::Local(&mut open()?),
-            &who.id()?,
-            &stage,
-            row.as_deref(),
-            tree.as_deref(),
-            repo.as_deref(),
-            pr,
-            head.as_deref(),
-            diff.as_deref(),
-            verdict.as_deref(),
-            spec_file.as_deref(),
-            &command,
-        ),
+        Cmd::Receipt(a) => {
+            record_receipt(&mut receipt::Ledger::Local(&mut open()?), &a.who.id()?, &a)
+        }
         Cmd::Spec { command } => match command {
-            SpecCmd::Draft { who, row, path } => {
-                let (_, payload) = spec::payload(&row, path.as_deref())?;
+            SpecCmd::Draft { who, target } => {
+                let (_, payload) = spec::payload(&target.row, target.path.as_deref())?;
                 spec::record(&mut open()?, &who.id()?, spec::DRAFTED, &payload)?;
                 Ok(json!({"ok": true, "event": spec::DRAFTED, "payload": payload}))
             }
-            SpecCmd::Approve { who, row, path } => {
-                let (_, payload) = spec::payload(&row, path.as_deref())?;
+            SpecCmd::Approve { who, target } => {
+                let (_, payload) = spec::payload(&target.row, target.path.as_deref())?;
                 spec::record(&mut open()?, &who.id()?, spec::APPROVED, &payload)?;
                 Ok(json!({"ok": true, "event": spec::APPROVED, "payload": payload}))
             }
-            SpecCmd::Status { row, path } => spec::state(&mut open()?, &row, path.as_deref()),
+            SpecCmd::Status { target } => {
+                spec::state(&mut open()?, &target.row, target.path.as_deref())
+            }
         },
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Local(&mut open()?), &row),
         Cmd::ResetAttempts { row, reason } => {
@@ -1321,7 +1336,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             QuotaCmd::Show { cursor } => view::quota_view(&mut open()?, &cfg, cursor),
         },
         Cmd::Audit { run, require_final } => {
-            audit::audit(&mut open()?, run.as_deref(), require_final)
+            audit::audit(&mut open_existing()?, run.as_deref(), require_final)
         }
         Cmd::Export { run, out } => {
             let text = view::export(&mut open()?, run.as_deref())?;
@@ -1342,13 +1357,26 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 None => Ok(Value::String(text)),
             }
         }
-        Cmd::Guide | Cmd::Serve { .. } | Cmd::Token { .. } => Err(HubError::Usage(
-            "this command does not use the ledger".to_string(),
-        )),
+        Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide | Cmd::Doctor { .. } => Err(
+            HubError::Usage("this command does not use the ledger".to_string()),
+        ),
+        // The rest was decided before a ledger was chosen.
+        other => before_ledger(&other),
     }
 }
 
-/// `key: value` lines, and one compact line per list item.
+/// The exit code of a completed answer: 0 for a pass, 1 for a negative answer, and 3 when the
+/// answer itself is `UNKNOWN` — a verdict of "nothing to verify" must never read as success.
+fn exit_code_of(value: &Value) -> i32 {
+    match value["verdict"].as_str() {
+        Some("UNKNOWN") => 3,
+        _ if value["ok"] == json!(false) => 1,
+        _ => 0,
+    }
+}
+
+/// `key: value` lines, and one compact line per list item. A report that carries a `verdict`
+/// leads with it: `PASS 12 items`, `FAIL 12 items` or `UNKNOWN (nothing to verify)`.
 fn plain(value: &Value) -> String {
     let scalar = |v: &Value| match v {
         Value::String(s) => s.clone(),
@@ -1357,8 +1385,15 @@ fn plain(value: &Value) -> String {
     let Value::Object(map) = value else {
         return scalar(value);
     };
-    let mut out = String::new();
-    for (key, v) in map.iter().filter(|(k, v)| *k != "ok" && !v.is_null()) {
+    let verdict = map.get("verdict").and_then(Value::as_str);
+    let mut out = match verdict {
+        Some(verdict) => format!("{}\n", headline(verdict, map.get("examined"))),
+        None => String::new(),
+    };
+    for (key, v) in map.iter().filter(|(k, v)| {
+        let in_headline = verdict.is_some() && (*k == "verdict" || *k == "examined");
+        *k != "ok" && !v.is_null() && !in_headline
+    }) {
         match v {
             Value::Array(items) => {
                 for item in items {
@@ -1379,6 +1414,17 @@ fn plain(value: &Value) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// The one line a report leads with, so a reader never has to guess what the counts mean.
+fn headline(verdict: &str, examined: Option<&Value>) -> String {
+    match verdict {
+        "UNKNOWN" => "UNKNOWN (nothing to verify)".to_string(),
+        other => format!(
+            "{other} {} items",
+            examined.and_then(Value::as_u64).unwrap_or_default()
+        ),
+    }
 }
 
 /// Writes the answer. A reader that closes the pipe early (`| head`) ends the output quietly
@@ -1421,7 +1467,21 @@ pub fn run_cli(args: &[String]) -> i32 {
             from_hook: true,
         } => return hooks::beat_hook(who.worker.as_deref(), *fence),
         Cmd::Guard => return hooks::guard_hook(),
+        Cmd::Doctor { .. } => {}
         _ => {}
+    }
+    // The doctor reads the declaration itself: the ledger is exactly what may be unreachable.
+    if let Cmd::Doctor { file } = &parsed.command {
+        if let Some(note) = doctor::environment_override() {
+            eprintln!("note: {note}");
+        }
+        let report = doctor::inspect(file.as_deref());
+        if parsed.json {
+            emit(&format!("{}\n", report.document()));
+        } else {
+            emit(&report.text());
+        }
+        return report.exit;
     }
     match execute(parsed.command) {
         Ok(Value::String(text)) => {
@@ -1439,8 +1499,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             } else {
                 emit(&format!("{}\n", plain(&value)));
             }
-            // An audit that found a problem is a completed command with a negative answer.
-            i32::from(value["ok"] == json!(false))
+            // An audit that found a problem is a completed command with a negative answer; one
+            // that had nothing to look at is not an answer at all (exit 3).
+            exit_code_of(&value)
         }
         Err(e) => {
             if parsed.json {

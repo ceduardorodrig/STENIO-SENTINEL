@@ -126,16 +126,11 @@ fn sudo(t: &Target) -> &'static str {
 
 fn swap_argv(t: &Target, release: &Release, old: &str) -> Vec<String> {
     let (s, path, file) = (sudo(t), &t.path, staged(release));
-    let backup = t
-        .backup_unit
-        .as_ref()
-        .map(|u| format!("sudo -n systemctl start {u} && "))
-        .unwrap_or_default();
     // An existing rollback copy of that version is the older one: it is kept.
     ssh(
         t,
         format!(
-            "{backup}{{ test -e {path}.prev-{old} || {s}cp -p {path} {path}.prev-{old}; }} && \
+            "{{ test -e {path}.prev-{old} || {s}cp -p {path} {path}.prev-{old}; }} && \
              {s}install -m 755 {file} {path}.new && {s}mv -f {path}.new {path} && rm -f {file}"
         ),
     )
@@ -202,7 +197,20 @@ fn run(r: &dyn Runner, argv: &[String], secs: u64) -> Result<Out, String> {
     }
 }
 
+/// The snapshot of the data the target's service owns, run before its binary is replaced.
+fn backup_argv(t: &Target) -> Option<Vec<String>> {
+    t.backup_unit
+        .as_ref()
+        .map(|u| ssh(t, format!("sudo -n systemctl start {u}")))
+}
+
 fn update(r: &dyn Runner, t: &Target, release: &Release) -> Result<String, String> {
+    // The snapshot is its own step: a red backup used to ride inside the swap command, where it
+    // reported "swap failed" and then tried to restore a rollback copy that was never made.
+    if let Some(unit) = &t.backup_unit {
+        run(r, &backup_argv(t).unwrap_or_default(), 600)
+            .map_err(|e| format!("backup {unit} failed ({e}); nothing replaced"))?;
+    }
     let probe = run(r, &probe_argv(t), 60).map_err(|e| format!("cannot probe ({e})"))?;
     let (old, sha) = read_state(&probe.stdout);
     if old == release.version && sha == release.sha256 {
@@ -295,15 +303,20 @@ pub fn parity(r: &dyn Runner, targets: &[Target], release: &Release) -> Result<S
 /// The commands of a successful update of one target, with their answers, for the offline cases.
 pub fn scripted(t: &Target, release: &Release, old: &str) -> Vec<(Vec<String>, String)> {
     let (new, sha) = (release.version, release.sha256);
-    vec![
-        (probe_argv(t), format!("stenio {old}\nffff  {}\n", t.path)),
+    let mut steps: Vec<(Vec<String>, String)> = backup_argv(t)
+        .map(|argv| (argv, String::new()))
+        .into_iter()
+        .collect();
+    steps.push((probe_argv(t), format!("stenio {old}\nffff  {}\n", t.path)));
+    steps.extend([
         (copy_argv(t, release), String::new()),
         (check_argv(t, release), format!("stenio {new}\n")),
         (swap_argv(t, release, old), String::new()),
         (activate_argv(t, release), String::new()),
         (restore_argv(t, old), String::new()),
         (parity_argv(t), format!("{sha}  {}\nstenio {new}\n", t.path)),
-    ]
+    ]);
+    steps
 }
 
 #[cfg(test)]

@@ -4,15 +4,42 @@
 //! not a Git checkout (GB-519, the Obsidian vault) is fingerprinted by the content hash of its
 //! delivered files, so a changed file turns the receipt stale just as a moved HEAD does.
 //!
+//! The engine's own bookkeeping is not delivered work: the queue files (`backlog.md`,
+//! `backlog-archive.md`) and the `pending:` index line of every document are written by
+//! `backlog close` and `opportunity add`, so hashing them made the act of closing a row stale the
+//! proof of every earlier close in that tree. They are left out here and their bytes are bound
+//! instead by the `backlog_write` events in the ledger, which `stenio backlog verify` and the next
+//! close compare (`DOC-BACKLOG-OUTSIDE-ENGINE`). A hand edit of the queue is caught there; a
+//! change to a document body is still caught by this fingerprint.
+//!
 //! `--stage pr-diff` (GB-522) records a blind diff review instead: the reviewer reads only the
 //! pull request diff on its input, and the receipt binds the repository, pull request, exact head
 //! and diff hash. `hub merge` judges that receipt, so a passing review of the verified head is the
 //! gate an ordinary pull request crosses without a human step.
+//!
+//! A tree that moves is not a tree that changed: a merge on `main` rewrote the fingerprint of
+//! every open row, and rows closed per merged pull request fell from 4.1 to 0.28 while a row sat
+//! open a median of 28 days (GB-663). So a receipt is **anchored to a commit** and **scoped to
+//! the paths the row touches**. `--commit <sha>` records the fingerprint of that commit instead
+//! of the working tree, and the judgement is a diff: the receipt stays valid while no covered
+//! path differs between that commit and the working tree, and the refusal names the paths that
+//! do. `--paths <dir/glob>` limits both the fingerprint and that diff, so an unrelated vault
+//! edit or a rebuilt `target/` cannot void a proof of the rows that were touched.
+//!
+//! The invariant survives every shortcut here: **a receipt never proves content its author did
+//! not see**. Something is covered only if it was in the commit when the receipt was recorded,
+//! and the recording refuses when the working tree of a covered path differs from that commit.
+//! A permissive receipt is worse than a slow one, so nothing is ever exempted from the diff by
+//! age, size or a guess.
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -28,8 +55,71 @@ pub const PR_DIFF: &str = "pr-diff";
 pub const VCS_GIT: &str = "git";
 /// A plain directory: the content hash of its delivered files.
 pub const VCS_CONTENT: &str = "content";
-/// Files above this total are not hashed: the receipt is refused instead.
+/// Files above this total are not hashed: the receipt is refused instead. Build output and VCS
+/// state never count: they are left out of the fingerprint and reported.
 const UNTRACKED_LIMIT: u64 = 64 * 1024 * 1024;
+/// Directories whose content is produced, not delivered: a build tree, a dependency cache or
+/// VCS state is not the work the receipt proves. They are skipped at any depth and the volume
+/// left out is reported with the receipt, so a vault with a 32 GiB `target/` still closes.
+const ARTIFACT_DIRS: [&str; 7] = [
+    "target",
+    "node_modules",
+    ".git",
+    "dist",
+    ".venv",
+    ".cache",
+    "__pycache__",
+];
+/// The engine's own bookkeeping files, by name at any depth: the active queue and its archive.
+/// `backlog close` and `opportunity add` rewrite them as the act of bookkeeping, so hashing them
+/// would stale every receipt in the tree on the next close. Their bytes are pinned by the
+/// `backlog_write` events instead (`DOC-BACKLOG-OUTSIDE-ENGINE`).
+const QUEUE_FILES: [&str; 2] = ["backlog.md", "backlog-archive.md"];
+/// The frontmatter key the engine maintains in every linked document: closing a row removes its
+/// id from the list, and adding one inserts it. It is an index, not delivered content.
+const PENDING_KEY: &[u8] = b"pending:";
+
+/// What a fingerprint left out, so the reader sees the tree it did not prove.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Excluded {
+    /// The artifact directory names that were skipped, sorted and deduplicated.
+    pub dirs: Vec<String>,
+    /// The top-level entries of those directories. An excluded directory is named and counted
+    /// with one `read_dir`; it is never walked. The walk that summed its bytes read every file
+    /// under `target/`, `.git/` and `node_modules/` to print a total no caller read (GB-663).
+    pub files: u64,
+    /// Queue files left out of the fingerprint (the ledger verifies their bytes).
+    pub queue: u64,
+    /// Documents whose engine-maintained `pending:` line was left out of its digest.
+    pub pending: u64,
+}
+
+impl Excluded {
+    /// Names an artifact directory, once, without reading it.
+    fn name(&mut self, name: &'static str) {
+        if !self.dirs.iter().any(|known| known == name) {
+            self.dirs.push(name.to_string());
+            self.dirs.sort();
+        }
+    }
+
+    /// Names an artifact directory and counts its top-level entries: one read, no recursion.
+    fn record(&mut self, name: &'static str, entries: u64) {
+        self.name(name);
+        self.files += entries;
+    }
+
+    /// Whether no build output was left out. Queue and `pending:` bookkeeping live in their own
+    /// counters: their absence is not a volume a reader has to be warned about.
+    pub fn is_empty(&self) -> bool {
+        self.files == 0
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"dirs": self.dirs, "files": self.files,
+            "queue": self.queue, "pending": self.pending})
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -37,6 +127,24 @@ pub struct Snapshot {
     pub vcs: String,
     pub commit: String,
     pub tree: String,
+    /// Build output and VCS state the fingerprint did not read.
+    pub excluded: Excluded,
+}
+
+/// The name of an artifact directory, in a file path or a single directory name.
+fn artifact(name: &[u8]) -> Option<&'static str> {
+    name.split(|b| *b == b'/').find_map(|part| {
+        ARTIFACT_DIRS
+            .iter()
+            .copied()
+            .find(|known| known.as_bytes() == part)
+    })
+}
+
+/// Whether a path names one of the engine's queue files, by its last component.
+fn queue_file(name: &[u8]) -> bool {
+    let last = name.rsplit(|b| *b == b'/').next().unwrap_or(name);
+    QUEUE_FILES.iter().any(|known| known.as_bytes() == last)
 }
 
 fn git(dir: &Path, args: &[&str]) -> HubResult<Vec<u8>> {
@@ -59,10 +167,16 @@ fn git(dir: &Path, args: &[&str]) -> HubResult<Vec<u8>> {
 /// The fingerprint of a tree: a Git checkout by HEAD and its differences, a plain directory
 /// (the Obsidian vault) by the content hash of its delivered files.
 pub fn snapshot(dir: &Path) -> HubResult<Snapshot> {
+    snapshot_of(dir, &[])
+}
+
+/// The same fingerprint, limited to the paths `scope` names: Git pathspecs in a checkout,
+/// patterns ([`in_scope`]) in a plain directory. An empty scope is the whole tree.
+pub fn snapshot_of(dir: &Path, scope: &[String]) -> HubResult<Snapshot> {
     if is_git_tree(dir)? {
-        git_snapshot(dir)
+        git_snapshot(dir, scope)
     } else {
-        content_snapshot(dir)
+        content_snapshot(dir, scope)
     }
 }
 
@@ -76,68 +190,174 @@ fn is_git_tree(dir: &Path) -> HubResult<bool> {
     Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
-/// HEAD plus a hash of every difference from it: status, staged and unstaged changes and the
-/// content of untracked files. Ignored files (build output) are left out.
-fn git_snapshot(dir: &Path) -> HubResult<Snapshot> {
+/// HEAD plus the bytes of every file Git delivers: the paths in the index and the untracked files
+/// Git does not ignore. The fingerprint is never taken from `git status` or `git diff`: those
+/// answer from the index's stat cache, so a file whose mtime moved is only a hint to Git and a
+/// tree rewritten by a sync tool (Syncthing preserves bytes and rewrites mtime) must not lose a
+/// proof whose bytes are identical. A tracked path that vanished from the worktree is hashed as a
+/// deletion. Ignored files (build output) are left out, and so is any file inside an artifact
+/// directory: it is counted in `excluded`, never hashed. `scope` is a list of Git pathspecs.
+fn git_snapshot(dir: &Path, scope: &[String]) -> HubResult<Snapshot> {
     refuse_hidden(dir)?;
     let commit = String::from_utf8_lossy(&git(dir, &["rev-parse", "HEAD"])?)
         .trim()
         .to_string();
-    let mut hash = Sha256::new();
-    for args in [
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"][..],
-        &["diff", "HEAD", "--binary", "--no-ext-diff", "--no-color"][..],
+    let top = toplevel(dir)?;
+    let mut listed: Vec<(Vec<u8>, bool)> = Vec::new();
+    for (args, untracked) in [
+        (&["ls-files", "--cached", "-z"][..], false),
+        (
+            &["ls-files", "--others", "--exclude-standard", "-z"][..],
+            true,
+        ),
     ] {
-        let part = git(dir, args)?;
-        hash.update(part.len().to_le_bytes());
-        hash.update(part);
+        let found = git(&top, &pathspec(args, scope))?;
+        for name in found.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            listed.push((name.to_vec(), untracked));
+        }
     }
-    let top = String::from_utf8_lossy(&git(dir, &["rev-parse", "--show-toplevel"])?)
-        .trim_end()
-        .to_string();
-    let top = Path::new(&top);
-    let listed = git(top, &["ls-files", "-o", "--exclude-standard", "-z"])?;
+    let mut excluded = Excluded::default();
+    let mut kept: Vec<Vec<u8>> = Vec::new();
     let mut total = 0u64;
-    for name in listed.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let path = top.join(String::from_utf8_lossy(name).as_ref());
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        if !meta.is_file() {
+    for (name, untracked) in listed {
+        let path = top.join(OsStr::from_bytes(&name));
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => Some(meta),
+            // A tracked path deleted from the worktree is a change, not a failure to read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(HubError::Usage(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        if let Some(known) = artifact(&name) {
+            if untracked
+                && let Some(meta) = meta.as_ref()
+                && meta.is_file()
+            {
+                excluded.record(known, 1);
+            }
             continue;
         }
-        total += meta.len();
-        if total > UNTRACKED_LIMIT {
-            return Err(HubError::refused(
-                "tree_too_large",
-                "untracked files exceed 64 MiB, so the tree cannot be fingerprinted",
-                "commit them or add them to .gitignore",
-            ));
+        if queue_file(&name) {
+            // Bookkeeping, not delivered work: the ledger records its bytes on every engine write.
+            excluded.queue += 1;
+            continue;
         }
-        let body = std::fs::read(&path)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        hash.update(name);
-        hash.update(Sha256::digest(&body));
+        if untracked
+            && let Some(meta) = meta.as_ref()
+            && meta.is_file()
+        {
+            total += meta.len();
+            if total > UNTRACKED_LIMIT {
+                return Err(HubError::refused(
+                    "tree_too_large",
+                    "untracked files exceed 64 MiB, so the tree cannot be fingerprinted",
+                    "commit them or add them to .gitignore",
+                )
+                .with("excluded", excluded.to_json()));
+            }
+        }
+        kept.push(name);
+    }
+    kept.sort();
+    kept.dedup();
+    let mut hash = Sha256::new();
+    for name in kept {
+        let path = top.join(OsStr::from_bytes(&name));
+        // A submodule is a directory in the index: its working HEAD is the content it delivers.
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            hash.update(name.len().to_le_bytes());
+            hash.update(&name);
+            hash.update(b"gitlink");
+            hash.update(git(&path, &["rev-parse", "HEAD"]).unwrap_or_default());
+            continue;
+        }
+        hash_path(
+            &mut hash,
+            &name,
+            &path,
+            true,
+            Vanished::Deleted,
+            &mut excluded,
+        )?;
     }
     Ok(Snapshot {
         vcs: VCS_GIT.to_string(),
         commit,
         tree: hex(&hash.finalize()),
+        excluded,
+    })
+}
+
+/// `args` followed by `--` and the scope, so Git itself resolves the patterns of `--paths`.
+fn pathspec<'a>(args: &'a [&'a str], scope: &'a [String]) -> Vec<&'a str> {
+    let mut argv = args.to_vec();
+    if !scope.is_empty() {
+        argv.push("--");
+        argv.extend(scope.iter().map(String::as_str));
+    }
+    argv
+}
+
+/// The fingerprint of one commit: the paths it delivers and the objects Git already stores for
+/// them. Nothing in the working tree is read, so the proof survives every later commit that
+/// leaves those paths alone, whichever machine judges it.
+fn commit_snapshot(dir: &Path, commit: &str, scope: &[String]) -> HubResult<Snapshot> {
+    let top = toplevel(dir)?;
+    let listed = git(
+        &top,
+        &pathspec(&["ls-tree", "-r", "-z", "--full-tree", commit], scope),
+    )?;
+    let mut excluded = Excluded::default();
+    let mut entries: Vec<&[u8]> = listed
+        .split(|b| *b == 0)
+        .filter(|record| !record.is_empty())
+        .collect();
+    entries.sort();
+    let mut hash = Sha256::new();
+    for record in entries {
+        // `<mode> SP <type> SP <object> TAB <path>`
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let (meta, name) = (&record[..tab], &record[tab + 1..]);
+        if let Some(known) = artifact(name) {
+            excluded.name(known);
+            continue;
+        }
+        if queue_file(name) {
+            excluded.queue += 1;
+            continue;
+        }
+        hash.update(name.len().to_le_bytes());
+        hash.update(name);
+        hash.update(meta);
+    }
+    Ok(Snapshot {
+        vcs: VCS_GIT.to_string(),
+        commit: commit.to_string(),
+        tree: hex(&hash.finalize()),
+        excluded,
     })
 }
 
 /// A tree without Git: every delivered file by its relative path and content hash, in a stable
 /// order. Hidden entries (`.git`, `.obsidian` and other editor state) are not delivered content
 /// and are left out; symlinks are hashed by their target, never followed outside the tree.
-fn content_snapshot(dir: &Path) -> HubResult<Snapshot> {
-    content_snapshot_limited(dir, UNTRACKED_LIMIT)
+fn content_snapshot(dir: &Path, scope: &[String]) -> HubResult<Snapshot> {
+    content_snapshot_limited(dir, UNTRACKED_LIMIT, scope)
 }
 
 /// The same fingerprint, refusing a tree above `limit` bytes of delivered files. The tree is
 /// measured before a byte is read, so a refusal names the limit, the volume seen and the three
 /// largest files: the reader learns what to leave out instead of guessing. The bound is a
-/// parameter so a test proves the refusal without writing 64 MiB.
-fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
-    let mut files = collect_files(dir)?;
+/// parameter so a test proves the refusal without writing 64 MiB. Artifact directories are not
+/// delivered files: they are left out of both the measurement and the hash, and reported.
+fn content_snapshot_limited(dir: &Path, limit: u64, scope: &[String]) -> HubResult<Snapshot> {
+    let (mut files, mut excluded) = collect_files(dir, scope)?;
     files.sort();
     let mut sizes: Vec<(u64, &Path)> = Vec::new();
     let mut total = 0u64;
@@ -162,11 +382,19 @@ fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
             .map(|(size, path)| format!("{} ({})", relative(dir, path), size_label(*size)))
             .collect::<Vec<_>>()
             .join(", ");
+        let after = if excluded.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (build output was already left out: {} files)",
+                excluded.files
+            )
+        };
         return Err(HubError::refused(
             "tree_too_large",
             format!(
                 "the delivered files total {} over {} files, above the {} limit, so the tree \
-                 cannot be fingerprinted; largest: {named}",
+                 cannot be fingerprinted{after}; largest: {named}",
                 size_label(total),
                 sizes.len(),
                 size_label(limit)
@@ -176,7 +404,8 @@ fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
         )
         .with("limit_bytes", json!(limit))
         .with("total_bytes", json!(total))
-        .with("largest", json!(largest)));
+        .with("largest", json!(largest))
+        .with("excluded", excluded.to_json()));
     }
     let mut hash = Sha256::new();
     for path in files {
@@ -185,31 +414,20 @@ fn content_snapshot_limited(dir: &Path, limit: u64) -> HubResult<Snapshot> {
             .unwrap_or(&path)
             .as_os_str()
             .as_encoded_bytes();
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        hash.update(name.len().to_le_bytes());
-        hash.update(name);
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&path)
-                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-            let target = target.as_os_str().as_encoded_bytes();
-            hash.update(b"link");
-            hash.update(target.len().to_le_bytes());
-            hash.update(target);
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        let body = std::fs::read(&path)
-            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
-        hash.update(b"file");
-        hash.update(Sha256::digest(&body));
+        hash_path(
+            &mut hash,
+            name,
+            &path,
+            false,
+            Vanished::Error,
+            &mut excluded,
+        )?;
     }
     Ok(Snapshot {
         vcs: VCS_CONTENT.to_string(),
         commit: String::new(),
         tree: hex(&hash.finalize()),
+        excluded,
     })
 }
 
@@ -234,9 +452,136 @@ fn size_label(bytes: u64) -> String {
     }
 }
 
-/// Every regular file and symlink below `dir`, in a tree without hidden (editor or VCS) state.
-fn collect_files(dir: &Path) -> HubResult<Vec<PathBuf>> {
+/// How a fingerprint treats a path that is no longer in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Vanished {
+    /// A plain directory is walked and hashed at once: a path that disappeared is a race to report.
+    Error,
+    /// A checkout lists its index: a tracked path missing from the worktree is a deletion.
+    Deleted,
+}
+
+/// Feeds one path into `hash`: its name, then its content. A symlink is hashed by its target, a
+/// file by its bytes, a path the checkout still tracks but the worktree no longer has as a
+/// deletion. `git` adds the executable bit, which Git tracks, and marks a submodule; a plain
+/// directory keeps the exact byte stream it had before, so its receipts survive this change. In a
+/// Markdown file the engine-maintained `pending:` line is left out (see [`PENDING_KEY`]).
+fn hash_path(
+    hash: &mut Sha256,
+    name: &[u8],
+    path: &Path,
+    git: bool,
+    vanished: Vanished,
+    excluded: &mut Excluded,
+) -> HubResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    hash.update(name.len().to_le_bytes());
+    hash.update(name);
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && vanished == Vanished::Deleted => {
+            hash.update(b"deleted");
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(HubError::Usage(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+        let target = target.as_os_str().as_encoded_bytes();
+        hash.update(b"link");
+        hash.update(target.len().to_le_bytes());
+        hash.update(target);
+    } else if meta.is_file() {
+        hash.update(b"file");
+        if git {
+            let exec = meta.permissions().mode() & 0o111 != 0;
+            hash.update(if exec { b"x" } else { b"-" });
+        }
+        let (digest, normalised) = file_digest(name, path)?;
+        if normalised {
+            excluded.pending += 1;
+        }
+        hash.update(digest);
+    } else if git {
+        // A directory Git tracks is a gitlink; git_snapshot hashes its HEAD before reaching here.
+        hash.update(b"other");
+    }
+    Ok(())
+}
+
+/// The SHA-256 of a file's bytes, read in fixed chunks so a large delivered file never lands in
+/// memory whole. A Markdown file is fed line by line with its frontmatter `pending:` line left
+/// out: the engine rewrites that index on every close, and it is not delivered content. The flag
+/// says whether a line was left out, so the receipt reports the documents it did not prove whole.
+fn file_digest(name: &[u8], path: &Path) -> HubResult<([u8; 32], bool)> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+    let mut digest = Sha256::new();
+    let mut normalised = false;
+    if name.ends_with(b".md") {
+        let mut reader = BufReader::new(file);
+        normalised = digest_lines(&mut digest, &mut reader)
+            .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+    } else {
+        let mut reader = BufReader::new(file);
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+        }
+    }
+    let out = digest.finalize();
+    let mut sha = [0u8; 32];
+    sha.copy_from_slice(&out);
+    Ok((sha, normalised))
+}
+
+/// Feeds a Markdown document into `hash` line by line, without the frontmatter `pending:` lines
+/// the engine rewrites, and reports whether it left one out. One reader for the fingerprint of a
+/// file and for the comparison of a document against its committed version ([`pending_only`]).
+fn digest_lines(hash: &mut Sha256, reader: &mut impl BufRead) -> std::io::Result<bool> {
+    let mut line = Vec::new();
+    let mut front = false;
+    let mut first = true;
+    let mut normalised = false;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let body = line.trim_ascii_end();
+        if first {
+            first = false;
+            front = body == b"---".as_slice();
+        } else if front && (body == b"---".as_slice() || body == b"...".as_slice()) {
+            front = false;
+        } else if front && body.starts_with(PENDING_KEY) {
+            normalised = true;
+            continue;
+        }
+        hash.update(&line);
+    }
+    Ok(normalised)
+}
+
+/// Every regular file and symlink below `dir` that `scope` names, in a tree without hidden
+/// (editor or VCS) state. Artifact directories are skipped whole and named: a 32 GiB `target/`
+/// is not delivered work and must not spend the receipt's budget. Counting its entries is one
+/// `read_dir`, never a walk — the walk existed only to total bytes nobody read (GB-663).
+fn collect_files(dir: &Path, scope: &[String]) -> HubResult<(Vec<PathBuf>, Excluded)> {
     let mut files = Vec::new();
+    let mut excluded = Excluded::default();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(current) = pending.pop() {
         let entries = std::fs::read_dir(&current)
@@ -244,21 +589,291 @@ fn collect_files(dir: &Path) -> HubResult<Vec<PathBuf>> {
         for entry in entries {
             let entry = entry
                 .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", current.display())))?;
-            if entry.file_name().as_encoded_bytes().starts_with(b".") {
-                continue;
-            }
+            let name = entry.file_name();
             let path = entry.path();
             let kind = entry
                 .file_type()
                 .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", path.display())))?;
             if kind.is_dir() {
+                if let Some(known) = artifact(name.as_encoded_bytes()) {
+                    let entries = std::fs::read_dir(&path).map_or(0, |found| found.count()) as u64;
+                    excluded.record(known, entries);
+                    continue;
+                }
+                if name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
                 pending.push(path);
-            } else {
+            } else if !name.as_encoded_bytes().starts_with(b".")
+                && in_scope(&relative(dir, &path), scope)
+            {
+                if queue_file(name.as_encoded_bytes()) {
+                    excluded.queue += 1;
+                    continue;
+                }
                 files.push(path);
             }
         }
     }
-    Ok(files)
+    Ok((files, excluded))
+}
+
+/// Whether a relative path is inside the patterns a receipt names. A pattern without a wildcard
+/// names a file or a whole directory; `*` and `?` stay inside one segment and `**` crosses them,
+/// the reading Git gives a pathspec, so a checkout and a plain directory scope alike.
+fn in_scope(path: &str, scope: &[String]) -> bool {
+    scope.is_empty()
+        || scope.iter().any(|pattern| {
+            let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
+            path == pattern
+                || path
+                    .strip_prefix(pattern)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || glob(pattern.as_bytes(), path.as_bytes())
+        })
+}
+
+/// A minimal glob: `*` and `?` inside a segment, `**` across segments.
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.first() {
+        None => text.is_empty(),
+        Some(b'*') if pattern.get(1) == Some(&b'*') => {
+            let rest = pattern.get(2..).unwrap_or_default();
+            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+            (0..=text.len())
+                .filter(|at| *at == 0 || text[at - 1] == b'/')
+                .any(|at| glob(rest, &text[at..]))
+        }
+        Some(b'*') => (0..=text.len())
+            .take_while(|at| *at == 0 || text[at - 1] != b'/')
+            .any(|at| glob(&pattern[1..], &text[at..])),
+        Some(b'?') => !text.is_empty() && text[0] != b'/' && glob(&pattern[1..], &text[1..]),
+        Some(c) => text.first() == Some(c) && glob(&pattern[1..], &text[1..]),
+    }
+}
+
+/// The root of the checkout that holds `dir`, so a fingerprint of a subdirectory and a diff
+/// against a commit name the same repository-relative paths.
+fn toplevel(dir: &Path) -> HubResult<PathBuf> {
+    let raw = git(dir, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(
+        String::from_utf8_lossy(&raw).trim_end().to_string(),
+    ))
+}
+
+/// Whether the checkout still holds `commit`. A rewritten history is not a moved tree, but a
+/// receipt anchored to a commit that is gone cannot be judged at all, and says so.
+fn holds_commit(dir: &Path, commit: &str) -> bool {
+    let spec = format!("{commit}^{{commit}}");
+    git(dir, &["rev-parse", "--verify", "--quiet", &spec]).is_ok()
+}
+
+/// The paths a receipt covers, as it recorded them. A receipt from before scopes covers its
+/// whole tree.
+fn scope_of(receipt: &Value) -> Vec<String> {
+    receipt["scope"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The paths a person reads in one line of a refusal.
+fn listing(paths: &[String]) -> String {
+    const SHOWN: usize = 8;
+    let mut said = paths
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN {
+        said.push_str(&format!(" and {} more", paths.len() - SHOWN));
+    }
+    said
+}
+
+/// The covered paths that differ between `commit` and the working tree, sorted: every tracked
+/// change (staged or not, a deletion included) and every untracked file Git does not ignore.
+/// Artifact directories and the engine's queue files are not delivered work, and a Markdown
+/// document whose only difference is its `pending:` index line is not a change.
+fn changed_paths(dir: &Path, commit: &str, scope: &[String]) -> HubResult<Vec<String>> {
+    refuse_hidden(dir)?;
+    let top = toplevel(dir)?;
+    let mut raw: Vec<String> = Vec::new();
+    for args in [
+        &["diff", "--name-only", "-z", commit][..],
+        &["ls-files", "--others", "--exclude-standard", "-z"][..],
+    ] {
+        let found = git(&top, &pathspec(args, scope))?;
+        raw.extend(
+            found
+                .split(|b| *b == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| String::from_utf8_lossy(name).to_string()),
+        );
+    }
+    let mut changed = Vec::new();
+    for name in raw {
+        if artifact(name.as_bytes()).is_some() || queue_file(name.as_bytes()) {
+            continue;
+        }
+        if pending_only(&top, commit, &name)? {
+            continue;
+        }
+        changed.push(name);
+    }
+    changed.sort();
+    changed.dedup();
+    Ok(changed)
+}
+
+/// Whether a document differs from its committed version only in the `pending:` index line the
+/// engine rewrites. Closing a row inside a covered path must not stale the proof of the row.
+fn pending_only(top: &Path, commit: &str, path: &str) -> HubResult<bool> {
+    if !path.ends_with(".md") {
+        return Ok(false);
+    }
+    let spec = format!("{commit}:{path}");
+    let Ok(at) = git(top, &["show", &spec]) else {
+        // Absent at the commit, or unreadable there: a change, not an exemption.
+        return Ok(false);
+    };
+    let Ok(now) = std::fs::read(top.join(path)) else {
+        return Ok(false);
+    };
+    Ok(markdown_digest(&at)? == markdown_digest(&now)?)
+}
+
+/// The digest of a Markdown document without its `pending:` index lines.
+fn markdown_digest(bytes: &[u8]) -> HubResult<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut reader = std::io::Cursor::new(bytes);
+    digest_lines(&mut hash, &mut reader)
+        .map_err(|e| HubError::Usage(format!("cannot read a Markdown blob: {e}")))?;
+    let out = hash.finalize();
+    let mut sha = [0u8; 32];
+    sha.copy_from_slice(&out);
+    Ok(sha)
+}
+
+/// The `--paths` patterns as a receipt records them: relative, without a trailing slash.
+fn cleaned_scope(paths: &[String]) -> HubResult<Vec<String>> {
+    let mut scope = Vec::new();
+    for pattern in paths {
+        let path = pattern.trim().trim_end_matches('/');
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.split('/').any(|part| part == ".." || part == ".")
+        {
+            return Err(HubError::Usage(format!(
+                "--paths {pattern}: give a path or glob relative to the tree"
+            )));
+        }
+        scope.push(path.to_string());
+    }
+    scope.sort();
+    scope.dedup();
+    Ok(scope)
+}
+
+/// `--commit` as the full commit it names.
+fn resolve_commit(dir: &Path, sha: &str) -> HubResult<String> {
+    let sha = checked_head(sha)?;
+    let spec = format!("{sha}^{{commit}}");
+    let found = git(dir, &["rev-parse", "--verify", &spec])?;
+    let full = String::from_utf8_lossy(&found).trim().to_string();
+    if full.is_empty() {
+        return Err(HubError::Usage(format!(
+            "--commit {sha}: this checkout does not hold that commit"
+        )));
+    }
+    Ok(full)
+}
+
+/// The commit a tree receipt is anchored to, or `None` when it stays a proof of the working tree.
+///
+/// `--commit` names it, and the covered paths must match it: otherwise the receipt would prove
+/// content its author never ran the command on. Without `--commit`, a covered tree that is
+/// already clean anchors to HEAD — the bytes proved are the bytes of the commit, so a later merge
+/// that leaves them alone cannot void the proof, which is the collapse this repairs. A dirty
+/// covered tree stays a working-tree proof: it is refused the moment anything moves, never
+/// accepted for content that was not there when the command ran.
+fn anchored_commit(
+    dir: &Path,
+    scope: &[String],
+    asked: Option<&str>,
+    head: &str,
+) -> HubResult<Option<String>> {
+    if !is_git_tree(dir)? {
+        return match asked {
+            Some(_) => Err(HubError::Usage(
+                "--commit needs a Git checkout: a plain directory has no commit to anchor to"
+                    .to_string(),
+            )),
+            None => Ok(None),
+        };
+    }
+    let commit = match asked {
+        Some(sha) => resolve_commit(dir, sha)?,
+        None => head.to_string(),
+    };
+    let changed = changed_paths(dir, &commit, scope)?;
+    if changed.is_empty() {
+        return Ok(Some(commit));
+    }
+    if asked.is_none() {
+        return Ok(None);
+    }
+    Err(HubError::refused(
+        "dirty_scope",
+        format!(
+            "the working tree differs from {commit} at {} covered path(s): {}",
+            changed.len(),
+            listing(&changed)
+        ),
+        "commit or stash them and record the receipt again, or keep them out of --paths",
+    )
+    .with("changed", json!(changed)))
+}
+
+/// The tree fingerprints of one command invocation. `backlog close`, `close-from-pr` and
+/// `hub closable` judge many rows against the same tree, and each row used to read it again:
+/// twenty rows over a vault hashed the same bytes twenty times. One read per tree per run, and
+/// the memo dies with the run — a longer-lived one would judge a later row against bytes that
+/// had already moved.
+#[derive(Debug, Default)]
+pub struct Batch {
+    memo: RefCell<HashMap<String, Snapshot>>,
+    reads: Cell<u64>,
+}
+
+impl Batch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The fingerprint of `dir` over `scope`, read once per run.
+    pub fn snapshot(&self, dir: &Path, scope: &[String]) -> HubResult<Snapshot> {
+        let key = format!("{}\u{1}{}", dir.display(), scope.join("\u{1}"));
+        if let Some(found) = self.memo.borrow().get(&key) {
+            return Ok(found.clone());
+        }
+        let found = snapshot_of(dir, scope)?;
+        self.reads.set(self.reads.get() + 1);
+        self.memo.borrow_mut().insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// How many trees this run actually read: the counter a test asserts instead of a clock.
+    #[cfg(test)]
+    pub fn reads(&self) -> u64 {
+        self.reads.get()
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -441,37 +1056,67 @@ pub fn latest_pr(store: &mut Store, repo: &str, pr: u64) -> HubResult<Value> {
     Ok(json!({"ok": true, "receipt": receipt}))
 }
 
+/// What a tree receipt records beyond the command: the paths it covers, the commit it is anchored
+/// to, the CI run that produced it and where the command runs (GB-663, GB-682).
+#[derive(Debug, Clone, Default)]
+pub struct Anchor {
+    /// The commit the receipt is anchored to. Without it, a covered tree that is already clean
+    /// anchors to HEAD, and a dirty one stays a proof of the working tree.
+    pub commit: Option<String>,
+    /// The CI run that produced the proof, recorded as provenance.
+    pub ci_run: Option<String>,
+    /// The paths the receipt covers: Git pathspecs in a checkout, patterns in a plain directory.
+    pub paths: Vec<String>,
+    /// Where the command runs (GB-682): a repository root whose script the tree does not hold.
+    pub cwd: Option<PathBuf>,
+}
+
+/// One tree receipt: the tree it proves, the command, the Goldfish stage and the anchor.
+pub struct Proof<'a> {
+    pub dir: &'a Path,
+    pub command: &'a [String],
+    pub stage: Option<&'a str>,
+    pub verdict: Option<&'a str>,
+    pub spec: Option<&'a Path>,
+    pub anchor: &'a Anchor,
+}
+
 /// Runs `command` in `dir` and records the receipt of that run for the row. `stage` and
 /// `verdict` name a Goldfish review stage; `spec` pins the receipt to one spec file (otherwise
 /// the spec named by the row's `requires_spec` metadata is used when it is visible here).
-pub fn run(
-    book: &mut Ledger<'_>,
-    worker: &str,
-    row: &str,
-    dir: &Path,
-    command: &[String],
-    stage: Option<&str>,
-    verdict: Option<&str>,
-    spec: Option<&Path>,
-) -> HubResult<Value> {
+pub fn run(book: &mut Ledger<'_>, worker: &str, row: &str, proof: &Proof<'_>) -> HubResult<Value> {
     let name = row_name(row)?;
     book.check_holder(worker, &name)?;
-    let dir = dir
+    let dir = proof
+        .dir
         .canonicalize()
-        .map_err(|e| HubError::Usage(format!("--tree {}: {e}", dir.display())))?;
-    if command.is_empty() {
+        .map_err(|e| HubError::Usage(format!("--tree {}: {e}", proof.dir.display())))?;
+    if proof.command.is_empty() {
         return Err(HubError::Usage("give a command after `--`".to_string()));
     }
+    let cwd = match &proof.anchor.cwd {
+        Some(cwd) => cwd
+            .canonicalize()
+            .map_err(|e| HubError::Usage(format!("--cwd {}: {e}", cwd.display())))?,
+        None => dir.clone(),
+    };
+    if !cwd.is_dir() {
+        return Err(HubError::Usage(format!(
+            "--cwd {}: not a directory",
+            cwd.display()
+        )));
+    }
     // A command that must not be stored is refused before it runs.
-    super::hygiene::check(&json!({"command": command}))?;
-    let mut payload = measure(&dir, command)?;
-    if let Some(stage) = stage {
+    super::hygiene::check(&json!({"command": proof.command}))?;
+    let scope = cleaned_scope(&proof.anchor.paths)?;
+    let mut payload = measure_with(&dir, &cwd, proof.command, &scope)?;
+    if let Some(stage) = proof.stage {
         let stage = stage.trim();
         if stage.is_empty() {
             return Err(HubError::Usage("--stage must not be empty".to_string()));
         }
         payload["stage"] = json!(stage);
-        let verdict = match verdict {
+        let verdict = match proof.verdict {
             Some(verdict) => verdict.trim().to_string(),
             None if payload["exit"] == json!(0) => "pass".to_string(),
             None => "fail".to_string(),
@@ -480,10 +1125,33 @@ pub fn run(
             return Err(HubError::Usage("--verdict must not be empty".to_string()));
         }
         payload["verdict"] = json!(verdict);
-    } else if let Some(verdict) = verdict {
+    } else if let Some(verdict) = proof.verdict {
         payload["verdict"] = json!(verdict.trim());
     }
-    let spec_path = match spec {
+    // A command that changed its own tree proves nothing about it, so it claims no anchor: the
+    // receipt keeps the reason it will be refused for.
+    if payload["authoritative"] == json!(true) {
+        let head = payload["commit"].as_str().unwrap_or_default().to_string();
+        if let Some(commit) = anchored_commit(&dir, &scope, proof.anchor.commit.as_deref(), &head)?
+        {
+            payload["tree_hash"] = json!(commit_snapshot(&dir, &commit, &scope)?.tree);
+            payload["commit"] = json!(commit);
+            payload["anchored"] = json!(true);
+        }
+    }
+    if !scope.is_empty() {
+        payload["scope"] = json!(scope);
+    }
+    if let Some(ci_run) = proof
+        .anchor
+        .ci_run
+        .as_deref()
+        .map(str::trim)
+        .filter(|run| !run.is_empty())
+    {
+        payload["ci_run"] = json!(ci_run);
+    }
+    let spec_path = match proof.spec {
         Some(path) => Some(path.to_path_buf()),
         None => super::spec::discover(row, None)
             .ok()
@@ -717,27 +1385,39 @@ fn measure_review(
 
 /// Runs `command` in `dir` between two fingerprints of the tree.
 pub fn measure(dir: &Path, command: &[String]) -> HubResult<Value> {
+    measure_with(dir, dir, command, &[])
+}
+
+/// The same measurement with the command run in `cwd` (GB-682): `--tree docs --cwd <repo>` runs
+/// a repository-root script while fingerprinting the docs tree, and every refusal names the
+/// directory the command ran in. `scope` limits both fingerprints the same way the receipt does.
+fn measure_with(dir: &Path, cwd: &Path, command: &[String], scope: &[String]) -> HubResult<Value> {
     let Some((program, args)) = command.split_first() else {
         return Err(HubError::Usage("give a command after `--`".to_string()));
     };
-    let before = snapshot(dir)?;
+    let before = snapshot_of(dir, scope)?;
     let out = Command::new(program)
         .args(args)
-        .current_dir(dir)
+        .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| HubError::Usage(format!("cannot run {program}: {e}")))?;
-    let after = snapshot(dir)?;
+        .map_err(|e| HubError::Usage(format!("cannot run {program} in {}: {e}", cwd.display())))?;
+    let after = snapshot_of(dir, scope)?;
     let mut output = Sha256::new();
     output.update(out.stdout.len().to_le_bytes());
     output.update(&out.stdout);
     output.update(&out.stderr);
     let exit = out.status.code().unwrap_or(-1);
-    let authoritative = before == after;
+    // Only the fingerprint decides: a command may fill or clean a build directory, and the
+    // exclusion report moves with it, but the delivered tree it proved is unchanged.
+    let authoritative =
+        before.vcs == after.vcs && before.commit == after.commit && before.tree == after.tree;
     Ok(json!({
-        "clone": dir.display().to_string(), "vcs": after.vcs, "commit": after.commit,
+        "clone": dir.display().to_string(), "cwd": cwd.display().to_string(),
+        "vcs": after.vcs, "commit": after.commit,
         "tree_hash": after.tree, "hash_before": before.tree, "command": command, "exit": exit,
         "output_sha256": hex(&output.finalize()), "authoritative": authoritative,
+        "excluded": after.excluded.to_json(),
     }))
 }
 
@@ -753,6 +1433,17 @@ fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
     found
         .map(|p| serde_json::from_str(&p).map_err(|e| HubError::Store(e.to_string())))
         .transpose()
+}
+
+/// Whether a receipt of `name` was ever recorded, valid or not. A row handed back as `done`
+/// without one can be claimed once more to record it; once it exists the row is final again.
+pub(super) fn recorded(conn: &Connection, name: &str) -> HubResult<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE type = ?1 AND resource = ?2",
+        [KIND, name],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 /// The fields a receipt needs and does not carry, by their JSON names. An empty list means the
@@ -903,6 +1594,11 @@ fn refuse_hidden(dir: &Path) -> HubResult<()> {
 
 /// Whether the newest receipt still proves its tree.
 fn judge(receipt: &Value) -> HubResult<()> {
+    judge_in(&Batch::new(), receipt)
+}
+
+/// The same judgement, reading each tree once for the whole run ([`Batch`]).
+fn judge_in(batch: &Batch, receipt: &Value) -> HubResult<()> {
     check_shape(receipt)?;
     let text = |key: &str| receipt[key].as_str().unwrap_or_default().to_string();
     let again = "run `stenio hub receipt` again on the final tree";
@@ -921,12 +1617,18 @@ fn judge(receipt: &Value) -> HubResult<()> {
         ));
     }
     let clone = text("clone");
+    let dir = Path::new(&clone);
     let vcs = receipt["vcs"].as_str().unwrap_or(VCS_GIT);
-    let now = if receipt["sandboxed"] == json!(true) {
-        // Git is not run on the host in a task directory: its configuration is the agent's.
-        crate::isolate::tree_of(Path::new(&clone)).map_err(HubError::Usage)?
+    let scope = scope_of(receipt);
+    // Git is not run on the host in a task directory: its configuration is the agent's.
+    let sandboxed = receipt["sandboxed"] == json!(true);
+    if !sandboxed && vcs == VCS_GIT && receipt["anchored"] == json!(true) {
+        return judge_anchored(dir, receipt, &scope, again);
+    }
+    let now = if sandboxed {
+        crate::isolate::tree_of(dir).map_err(HubError::Usage)?
     } else {
-        snapshot(Path::new(&clone))?
+        batch.snapshot(dir, &scope)?
     };
     if now.vcs != vcs {
         return Err(HubError::refused(
@@ -938,26 +1640,70 @@ fn judge(receipt: &Value) -> HubResult<()> {
             again,
         ));
     }
-    if now.commit != text("commit") || now.tree != text("tree_hash") {
-        if vcs == VCS_CONTENT {
-            return Err(HubError::refused(
-                "stale_receipt",
-                "the delivered files changed since the receipt",
-                again,
-            ));
-        }
-        let what = if now.commit == text("commit") {
-            "the working tree changed"
-        } else {
-            "HEAD moved"
-        };
+    if now.commit == text("commit") && now.tree == text("tree_hash") {
+        return Ok(());
+    }
+    if vcs == VCS_CONTENT {
         return Err(HubError::refused(
             "stale_receipt",
-            format!("{what} since the receipt (commit {})", text("commit")),
+            "the delivered files changed since the receipt",
             again,
         ));
     }
-    Ok(())
+    // A whole-tree proof says only that something moved; the paths that moved are named (GB-663).
+    let moved = changed_paths(dir, &text("commit"), &scope).unwrap_or_default();
+    let what = if now.commit == text("commit") {
+        "the working tree changed"
+    } else {
+        "HEAD moved"
+    };
+    let said = if moved.is_empty() {
+        format!("{what} since the receipt (commit {})", text("commit"))
+    } else {
+        format!(
+            "{what} since the receipt (commit {}): {}",
+            text("commit"),
+            listing(&moved)
+        )
+    };
+    Err(HubError::refused("stale_receipt", said, again).with("changed", json!(moved)))
+}
+
+/// A receipt anchored to a commit proves every covered path as that commit left it: valid while
+/// none of them differs from it, refused with their names when one does. No whole-tree hash is
+/// read, so a merge elsewhere on `main` costs nothing and voids nothing.
+fn judge_anchored(dir: &Path, receipt: &Value, scope: &[String], again: &str) -> HubResult<()> {
+    let commit = receipt["commit"].as_str().unwrap_or_default().to_string();
+    if !is_git_tree(dir).unwrap_or(false) {
+        return Err(HubError::refused(
+            "stale_receipt",
+            format!("the tree is no longer a Git checkout that could hold commit {commit}"),
+            again,
+        ));
+    }
+    if !holds_commit(dir, &commit) {
+        return Err(HubError::refused(
+            "stale_receipt",
+            format!("commit {commit} is no longer in this checkout, so its proof cannot be read"),
+            again,
+        )
+        .with("commit", json!(commit)));
+    }
+    let changed = changed_paths(dir, &commit, scope)?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(HubError::refused(
+        "stale_receipt",
+        format!(
+            "{} covered path(s) changed since commit {commit}: {}",
+            changed.len(),
+            listing(&changed)
+        ),
+        again,
+    )
+    .with("changed", json!(changed))
+    .with("commit", json!(commit)))
 }
 
 /// `stenio hub closable --row R`: the newest receipt of the row, still valid.
@@ -980,6 +1726,11 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
 /// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
 /// Returns the ids that have no receipt, or `None` on a machine without a ledger.
 pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Vec<String>>> {
+    refuse_invalid_in(&Batch::new(), ids)
+}
+
+/// The same gate, reading each tree once for every row of one close ([`Batch`]).
+pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<String>>> {
     let server = remote::declared()?;
     let mut store = None;
     let mut book = match &server {
@@ -996,7 +1747,7 @@ pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Vec<String>>> {
     for id in ids {
         let name = row_name(id)?;
         match book.latest(&name)? {
-            Some(receipt) => judge(&receipt).map_err(|e| e.with("row", name.clone()))?,
+            Some(receipt) => judge_in(batch, &receipt).map_err(|e| e.with("row", name.clone()))?,
             None => unverified.push(id.clone()),
         }
     }
@@ -1006,6 +1757,7 @@ pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     const HEAD: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
 
@@ -1101,6 +1853,170 @@ mod tests {
     }
 
     #[test]
+    fn the_engines_bookkeeping_does_not_move_a_content_fingerprint() {
+        let dir = scratch("bookkeeping");
+        std::fs::create_dir_all(dir.join("mnemocine/servers")).expect("queue");
+        std::fs::write(
+            dir.join("mnemocine/backlog.md"),
+            "| ID | Item |\n|---|---|\n| HB-1 | one |\n",
+        )
+        .expect("queue");
+        let archive = dir.join("mnemocine/backlog-archive.md");
+        std::fs::write(&archive, "| ID | Item |\n|---|---|\n").expect("archive");
+        let area = dir.join("mnemocine/servers/ybytu.md");
+        std::fs::write(
+            &area,
+            "---\ntags: [server]\npending: [HB-1, HB-2]\n---\n# ybytu\nbody\n",
+        )
+        .expect("area");
+        let first = snapshot(&dir).expect("first");
+        assert_eq!(first.excluded.queue, 2, "{first:?}");
+        assert_eq!(first.excluded.pending, 1, "{first:?}");
+
+        // Closing a row: the archive gains a row, the queue loses one, the index loses the id.
+        std::fs::write(
+            dir.join("mnemocine/backlog.md"),
+            "| ID | Item |\n|---|---|\n",
+        )
+        .expect("closed");
+        std::fs::write(&archive, "| ID | Item |\n|---|---|\n| HB-1 | one |\n").expect("archive");
+        std::fs::write(
+            &area,
+            "---\ntags: [server]\npending: [HB-2]\n---\n# ybytu\nbody\n",
+        )
+        .expect("pending");
+        assert_eq!(snapshot(&dir).expect("closed").tree, first.tree);
+
+        // A change to the document body is delivered work and still moves the fingerprint.
+        std::fs::write(
+            &area,
+            "---\ntags: [server]\npending: [HB-2]\n---\n# ybytu\nanother body\n",
+        )
+        .expect("body");
+        assert_ne!(snapshot(&dir).expect("edited").tree, first.tree);
+
+        // A change outside the frontmatter that looks like the index is delivered content.
+        std::fs::write(&area, "---\ntags: [server]\n---\nbody\npending: [HB-3]\n").expect("body");
+        assert_ne!(snapshot(&dir).expect("body").tree, first.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_checkout_leaves_out_the_same_bookkeeping() {
+        let dir = scratch("bookkeeping-git");
+        checkout(&dir);
+        std::fs::write(dir.join("backlog.md"), "| ID | Item |\n|---|---|\n").expect("queue");
+        std::fs::write(dir.join("backlog-archive.md"), "| ID | Item |\n|---|---|\n")
+            .expect("archive");
+        std::fs::write(
+            dir.join("area.md"),
+            "---\npending: [GB-1]\n---\n# area\nbody\n",
+        )
+        .expect("area");
+        git_ok(&dir, &["add", "-A"]);
+        git_ok(&dir, &["commit", "-qm", "queue"]);
+        let first = snapshot(&dir).expect("first");
+        assert_eq!(first.excluded.queue, 2, "{first:?}");
+
+        // The queue moves as it does after a close; the fingerprint does not.
+        std::fs::write(
+            dir.join("backlog.md"),
+            "| ID | Item |\n|---|---|\n| GB-1 | x |\n",
+        )
+        .expect("queue");
+        std::fs::write(dir.join("area.md"), "---\npending: []\n---\n# area\nbody\n")
+            .expect("pending");
+        assert_eq!(snapshot(&dir).expect("closed").tree, first.tree);
+
+        std::fs::write(
+            dir.join("area.md"),
+            "---\npending: []\n---\n# area\nedited\n",
+        )
+        .expect("body");
+        assert_ne!(snapshot(&dir).expect("edited").tree, first.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Moves a path's mtime, the way Syncthing does when it rewrites a file it received.
+    fn touch(path: &Path) {
+        let out = Command::new("touch")
+            .args(["-d", "2001-02-03 04:05:06"])
+            .arg(path)
+            .output()
+            .expect("touch");
+        assert!(out.status.success(), "touch failed");
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn checkout(dir: &Path) {
+        git_ok(dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").expect("a");
+        git_ok(dir, &["add", "-A"]);
+        git_ok(dir, &["commit", "-qm", "init"]);
+    }
+
+    #[test]
+    fn a_touched_tree_keeps_its_fingerprint_and_an_edit_still_moves_it() {
+        let dir = scratch("mtime-content");
+        std::fs::create_dir_all(dir.join("notes")).expect("notes");
+        std::fs::write(dir.join("notes/note.md"), "one\n").expect("note");
+        let first = snapshot(&dir).expect("first");
+
+        // Syncthing preserves bytes and rewrites mtime: the proof must survive it.
+        touch(&dir.join("notes/note.md"));
+        touch(&dir.join("notes"));
+        assert_eq!(snapshot(&dir).expect("touched").tree, first.tree);
+
+        // One byte is a content change, whatever the timestamps say.
+        std::fs::write(dir.join("notes/note.md"), "two\n").expect("note");
+        assert_ne!(snapshot(&dir).expect("edited").tree, first.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_checkout_is_fingerprinted_by_bytes_not_by_gits_stat_cache() {
+        let dir = scratch("mtime-git");
+        checkout(&dir);
+        let first = snapshot(&dir).expect("first");
+        assert_eq!(first.vcs, VCS_GIT);
+
+        // A mtime-only change: git status says clean and so must the fingerprint, but for the
+        // content reason, not because an index entry matched.
+        touch(&dir.join("a.txt"));
+        assert_eq!(snapshot(&dir).expect("touched").tree, first.tree);
+
+        // A same-size edit is detected from the bytes even when Git's stat cache is told to
+        // trust what it has. This is the class the fingerprint no longer delegates to Git.
+        git_ok(&dir, &["config", "core.ignoreStat", "true"]);
+        std::fs::write(dir.join("a.txt"), "two\n").expect("edit");
+        assert_ne!(snapshot(&dir).expect("edited").tree, first.tree);
+        git_ok(&dir, &["config", "core.ignoreStat", "false"]);
+
+        // A new file is delivered content; a deleted tracked file is a deletion marker.
+        let before_new = snapshot(&dir).expect("before new");
+        std::fs::write(dir.join("new.txt"), "n\n").expect("new");
+        let with_new = snapshot(&dir).expect("new");
+        assert_ne!(with_new.tree, before_new.tree);
+        std::fs::remove_file(dir.join("a.txt")).expect("remove");
+        assert_ne!(snapshot(&dir).expect("deleted").tree, with_new.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_content_receipt_is_complete_without_a_commit() {
         let content = json!({
             "clone": "/vault", "vcs": VCS_CONTENT, "commit": "", "tree_hash": "aa",
@@ -1155,7 +2071,7 @@ mod tests {
         std::fs::write(dir.join("heavy.bin"), vec![0u8; 4096]).expect("heavy");
         std::fs::write(dir.join("medium.bin"), vec![0u8; 2048]).expect("medium");
 
-        let refused = content_snapshot_limited(&dir, 1024).err();
+        let refused = content_snapshot_limited(&dir, 1024, &[]).err();
         assert_eq!(refused.as_ref().map(HubError::code), Some("tree_too_large"));
         let said = refused.as_ref().map(|e| e.to_string()).unwrap_or_default();
         assert!(said.contains("above the 1.0 KiB limit"), "{said}");
@@ -1163,8 +2079,76 @@ mod tests {
         assert!(said.contains("medium.bin"), "{said}");
 
         // The same tree under a limit it fits still gets its fingerprint.
-        let fitted = content_snapshot_limited(&dir, 64 * 1024);
+        let fitted = content_snapshot_limited(&dir, 64 * 1024, &[]);
         assert!(fitted.is_ok(), "a tree below the limit was refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sparse file: the size is real to the walk, and no page is written for it.
+    fn sparse(path: &Path, bytes: u64) {
+        std::fs::File::create(path)
+            .and_then(|file| file.set_len(bytes))
+            .expect("sparse file");
+    }
+
+    #[test]
+    fn build_output_is_left_out_of_the_fingerprint_and_reported() {
+        let dir = scratch("artifact");
+        std::fs::create_dir_all(dir.join("notes")).expect("notes");
+        std::fs::create_dir_all(dir.join("target/debug")).expect("target");
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).expect("node_modules");
+        std::fs::write(dir.join("notes/note.md"), "one\n").expect("note");
+        sparse(&dir.join("target/debug/blob"), 100 * 1024 * 1024);
+        std::fs::write(dir.join("node_modules/pkg/index.js"), "x\n").expect("dependency");
+
+        // 100 MiB of build output no longer refuses the tree: it is reported, not hashed.
+        let first = snapshot(&dir).expect("a tree with a 100 MiB target still fingerprints");
+        assert_eq!(first.vcs, VCS_CONTENT);
+        assert_eq!(first.excluded.dirs, ["node_modules", "target"]);
+        // The count is the top-level entries of each excluded directory: one read, no walk.
+        assert_eq!(first.excluded.files, 2, "{first:?}");
+
+        // An excluded directory is named, never entered: with its only entry unreadable a walk
+        // would fail here, and the fingerprint must not.
+        let blocked = dir.join("target/debug");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod the build entry");
+        let seen = snapshot(&dir).expect("an unreadable build entry does not refuse the tree");
+        assert_eq!(seen.tree, first.tree);
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the build entry");
+
+        // A build that rewrites its output does not move the fingerprint of the delivered tree.
+        std::fs::write(dir.join("target/debug/blob"), "small").expect("rebuild");
+        let rebuilt = snapshot(&dir).expect("after the build");
+        assert_eq!(rebuilt.tree, first.tree);
+        assert_eq!(rebuilt.excluded.files, first.excluded.files);
+
+        // The command that filled the build output is still authoritative for the tree.
+        let command = [
+            "sh".to_string(),
+            "-c".to_string(),
+            "mkdir -p target/release && echo hi > target/release/out".to_string(),
+        ];
+        let measured = measure(&dir, &command).expect("measure");
+        assert_eq!(measured["authoritative"], json!(true), "{measured}");
+        assert_eq!(measured["excluded"]["files"], json!(3), "{measured}");
+
+        // A delivered note that changes still moves the fingerprint.
+        std::fs::write(dir.join("notes/note.md"), "two\n").expect("note");
+        assert_ne!(snapshot(&dir).expect("changed").tree, first.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delivered_file_above_the_limit_is_still_refused() {
+        let dir = scratch("delivered-large");
+        std::fs::write(dir.join("notes.md"), "one\n").expect("note");
+        sparse(&dir.join("media.bin"), 65 * 1024 * 1024);
+
+        // The bound did not move: only artifact directories are left out, not delivered files.
+        let refused = snapshot(&dir).err();
+        assert_eq!(refused.as_ref().map(HubError::code), Some("tree_too_large"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1219,5 +2203,231 @@ mod tests {
             check_shape(&sound),
         );
         assert_eq!(other.as_ref().err().map(HubError::code), Some("lease_lost"));
+    }
+
+    /// HEAD as the checkout has it now.
+    fn head_of(dir: &Path) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit_all(dir: &Path) {
+        git_ok(dir, &["add", "-A"]);
+        git_ok(dir, &["commit", "-qm", "next"]);
+    }
+
+    /// An anchored tree receipt over `scope`, as `run` records one.
+    fn anchored(dir: &Path, scope: &[String], commit: &str) -> Value {
+        let snapshot = commit_snapshot(dir, commit, scope).expect("commit fingerprint");
+        json!({"clone": dir.display().to_string(), "vcs": VCS_GIT, "commit": commit,
+            "anchored": true, "scope": scope, "tree_hash": snapshot.tree,
+            "output_sha256": "b".repeat(64), "command": ["true"], "exit": 0,
+            "authoritative": true})
+    }
+
+    #[test]
+    fn an_anchored_receipt_survives_an_unrelated_merge_and_names_the_covered_path() {
+        let dir = scratch("anchor");
+        checkout(&dir);
+        let one = head_of(&dir);
+        let scope = vec!["a.txt".to_string()];
+        let receipt = anchored(&dir, &scope, &one);
+        assert!(judge(&receipt).is_ok(), "a fresh anchor must hold");
+
+        // A second pull request lands on main and touches a path the receipt never covered.
+        std::fs::write(dir.join("b.txt"), "unrelated\n").expect("b");
+        commit_all(&dir);
+        assert_ne!(head_of(&dir), one);
+        assert!(
+            judge(&receipt).is_ok(),
+            "an unrelated merge on main voided the proof"
+        );
+
+        // The covered path moves: the refusal names it, and only it.
+        std::fs::write(dir.join("a.txt"), "changed\n").expect("a");
+        let refused = judge(&receipt).expect_err("a changed covered path");
+        assert_eq!(refused.code(), "stale_receipt");
+        let said = refused.to_string();
+        assert!(said.contains("a.txt"), "{said}");
+        assert!(!said.contains("b.txt"), "{said}");
+        assert_eq!(
+            refused.to_json()["changed"],
+            json!(["a.txt"]),
+            "the refusal does not carry the path it names"
+        );
+
+        // An unpublished edit is a change too: the anchor is the commit, not the worktree.
+        git_ok(&dir, &["checkout", "-q", "a.txt"]);
+        assert!(
+            judge(&receipt).is_ok(),
+            "restoring the bytes did not restore the proof"
+        );
+        std::fs::write(dir.join("a.txt"), "dirty\n").expect("dirty");
+        let said = judge(&receipt)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(said.contains("a.txt"), "{said}");
+    }
+
+    #[test]
+    fn the_pending_index_alone_does_not_void_an_anchored_receipt() {
+        let dir = scratch("anchor-pending");
+        checkout(&dir);
+        std::fs::write(
+            dir.join("area.md"),
+            "---\ntags: [gov]\npending: [GB-1, GB-2]\n---\n# Area\nbody\n",
+        )
+        .expect("area");
+        commit_all(&dir);
+        let commit = head_of(&dir);
+        let scope = vec!["area.md".to_string()];
+        let receipt = anchored(&dir, &scope, &commit);
+        assert!(judge(&receipt).is_ok());
+
+        // Closing a row rewrites the index line: the receipt still proves the document.
+        std::fs::write(
+            dir.join("area.md"),
+            "---\ntags: [gov]\npending: [GB-2]\n---\n# Area\nbody\n",
+        )
+        .expect("closed");
+        assert!(judge(&receipt).is_ok(), "a close voided the proof");
+
+        // A change to the body is delivered work and is named.
+        std::fs::write(
+            dir.join("area.md"),
+            "---\ntags: [gov]\npending: [GB-2]\n---\n# Area\nanother body\n",
+        )
+        .expect("body");
+        let said = judge(&receipt)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(said.contains("area.md"), "{said}");
+    }
+
+    #[test]
+    fn an_explicit_commit_is_refused_when_a_covered_path_is_dirty() {
+        let dir = scratch("anchor-dirty");
+        checkout(&dir);
+        let one = head_of(&dir);
+        std::fs::write(dir.join("a.txt"), "uncommitted\n").expect("a");
+
+        // A dirty covered path cannot be anchored: the commit does not hold what the command saw.
+        let scope = vec!["a.txt".to_string()];
+        let refused =
+            anchored_commit(&dir, &scope, Some(&one), &one).expect_err("a dirty covered path");
+        assert_eq!(refused.code(), "dirty_scope");
+        assert!(refused.to_string().contains("a.txt"), "{refused}");
+
+        // Without `--commit` the same tree stays a proof of the working tree, never of a commit.
+        assert_eq!(
+            anchored_commit(&dir, &scope, None, &one).expect("no anchor asked"),
+            None
+        );
+
+        // Committed, it anchors, and a path outside the scope is not its business.
+        commit_all(&dir);
+        std::fs::write(dir.join("other.txt"), "x\n").expect("other");
+        let two = head_of(&dir);
+        assert_eq!(
+            anchored_commit(&dir, &scope, None, &two).expect("a clean scope anchors"),
+            Some(two)
+        );
+    }
+
+    #[test]
+    fn a_scope_limits_a_content_fingerprint_to_the_paths_a_row_touches() {
+        let dir = scratch("scope");
+        std::fs::create_dir_all(dir.join("notes")).expect("notes");
+        std::fs::create_dir_all(dir.join("other")).expect("other");
+        std::fs::write(dir.join("notes/note.md"), "one\n").expect("note");
+        std::fs::write(dir.join("other/elsewhere.md"), "one\n").expect("elsewhere");
+        let scope = vec!["notes".to_string()];
+        let first = snapshot_of(&dir, &scope).expect("scoped");
+
+        // An unrelated edit is not covered, so it cannot void the proof.
+        std::fs::write(dir.join("other/elsewhere.md"), "two\n").expect("elsewhere");
+        assert_eq!(snapshot_of(&dir, &scope).expect("scoped").tree, first.tree);
+        // The whole tree still sees it: scoping is the caller's claim, not a blind spot.
+        assert_ne!(snapshot(&dir).expect("whole").tree, first.tree);
+
+        // A covered edit is.
+        std::fs::write(dir.join("notes/note.md"), "two\n").expect("note");
+        assert_ne!(snapshot_of(&dir, &scope).expect("scoped").tree, first.tree);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_glob_scope_matches_inside_and_across_directories() {
+        let globs = |patterns: &[&str]| {
+            patterns
+                .iter()
+                .map(|pattern| (*pattern).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(in_scope("src/hub/receipt.rs", &globs(&["src/**/*.rs"])));
+        assert!(!in_scope("src/hub/receipt.txt", &globs(&["src/**/*.rs"])));
+        assert!(in_scope("docs/a/b.md", &globs(&["docs"])));
+        assert!(!in_scope("docsy/b.md", &globs(&["docs"])));
+        assert!(in_scope("note.md", &globs(&["*.md"])));
+        assert!(!in_scope("docs/note.md", &globs(&["*.md"])));
+        assert!(in_scope("anything/at/all", &[]));
+    }
+
+    #[test]
+    fn a_batch_reads_each_tree_once_for_every_row() {
+        let dir = scratch("batch");
+        std::fs::create_dir_all(dir.join("notes")).expect("notes");
+        std::fs::write(dir.join("notes/note.md"), "one\n").expect("note");
+        let batch = Batch::new();
+        let first = batch.snapshot(&dir, &[]).expect("first");
+        for _ in 0..19 {
+            assert_eq!(batch.snapshot(&dir, &[]).expect("again").tree, first.tree);
+        }
+        // Twenty rows, one read: the count is a counter, not a clock.
+        assert_eq!(batch.reads(), 1);
+
+        // A second scope is a second question about the same tree, and a second tree is a read.
+        batch
+            .snapshot(&dir, &["notes".to_string()])
+            .expect("scoped");
+        assert_eq!(batch.reads(), 2);
+        let other = scratch("batch-other");
+        batch.snapshot(&other, &[]).expect("other tree");
+        assert_eq!(batch.reads(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_command_runs_in_cwd_while_the_tree_stays_the_proof() {
+        let root = scratch("cwd");
+        std::fs::create_dir_all(root.join("docs")).expect("docs");
+        std::fs::write(root.join("docs/page.md"), "one\n").expect("page");
+        std::fs::write(root.join("run.sh"), "exit 0\n").expect("script");
+        let tree = root.join("docs");
+        let command = ["sh".to_string(), "run.sh".to_string()];
+
+        // The script is at the repository root, the tree proved is docs (GB-682).
+        let measured = measure_with(&tree, &root, &command, &[]).expect("measure");
+        assert_eq!(measured["exit"], json!(0), "{measured}");
+        assert_eq!(measured["cwd"], json!(root.display().to_string()));
+        assert_eq!(measured["clone"], json!(tree.display().to_string()));
+        assert_eq!(measured["authoritative"], json!(true), "{measured}");
+
+        // A command that cannot run names the directory it ran in.
+        let missing = ["stenio-no-such-program".to_string()];
+        let refused = measure_with(&tree, &root, &missing, &[])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(refused.contains(&root.display().to_string()), "{refused}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

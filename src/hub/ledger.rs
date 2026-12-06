@@ -18,6 +18,8 @@ pub const EVENT_KINDS: [&str; 3] = ["checkpoint", "progress", "note"];
 pub const EXPIRED: &str = "expired";
 const RELEASED: &str = "released";
 const HANDBACK: &str = "handback";
+/// A claim ended only to be taken again under a newer fence of its own holder.
+const RENEWED: &str = "renewed";
 
 #[derive(Debug, Clone)]
 pub struct Claim {
@@ -834,6 +836,7 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         let now = now_ms();
         let expires = now + ttl_ms;
         let mut taken = Vec::new();
+        let mut renewed = Vec::new();
         let mut takeovers = Vec::new();
         for wanted in &wanted {
             let name = match wanted.kind {
@@ -844,7 +847,7 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                 // GB-513: only a row that explicitly opted in has a spec to approve. Routine
                 // rows reach the same code and are returned untouched by `spec::enforce`.
                 super::spec::enforce_at(tx, wanted.value(), spec_root.as_deref())?;
-                refuse_final_row(tx, wanted.value(), run.as_deref())?;
+                refuse_final_row_for_claim(tx, wanted.value(), run.as_deref(), &who.id)?;
                 if !skip_budget {
                     refuse_spent_row(tx, wanted.value(), &cfg.attempts)?;
                 }
@@ -859,6 +862,15 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                     return Err(held(tx, &other.resource).with("requested", name.clone()));
                 }
             }
+            // A repository-wide claim excludes every pull-request merge claim of that repository,
+            // and a merge claim excludes the repository-wide one. Two different pull requests do
+            // not exclude each other.
+            let clash = claims(tx, "WHERE released IS NULL", [])?
+                .into_iter()
+                .find(|c| c.live(now) && resource::exclusive(&name, &c.resource));
+            if let Some(other) = clash {
+                return Err(held(tx, &other.resource).with("requested", name.clone()));
+            }
             let previous = latest_claim(tx, &name)?;
             let inserted = tx.execute(
                 "INSERT INTO claims(resource, holder, fence, run, acquired, ttl_ms, expires) \
@@ -870,7 +882,24 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                 Err(rusqlite::Error::SqliteFailure(e, _))
                     if e.code == rusqlite::ErrorCode::ConstraintViolation =>
                 {
-                    return Err(held(tx, &name));
+                    // The unique index reports the resource taken. When the caller is its own
+                    // holder, the claim is renewed into this fence instead of reading as
+                    // contention (a retry, or a request that repeats one of its resources). The
+                    // index stays load-bearing: without it this path never runs, and the
+                    // self-test's mutant claims the same row twice.
+                    let live = previous
+                        .as_ref()
+                        .filter(|c| c.released.is_none() && c.holder == who.id);
+                    let Some(live) = live else {
+                        return Err(held(tx, &name));
+                    };
+                    end_claim(tx, live, RENEWED, None)?;
+                    tx.execute(
+                        "INSERT INTO claims(resource, holder, fence, run, acquired, ttl_ms, expires) \
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![name, who.id, fence, run, now, ttl_ms, expires],
+                    )?;
+                    renewed.push(name.clone());
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -912,6 +941,9 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         touch(tx, &who.id)?;
         let mut answer = json!({"ok": true, "fence": fence, "resources": taken, "run": run,
             "expires": iso(expires), "takeover": takeovers});
+        if !renewed.is_empty() {
+            answer["renewed"] = json!(renewed);
+        }
         let told = quota::advisories(tx, &cfg.quota, &who.account)?;
         if !told.is_empty() {
             answer["warning"] = json!(told.join("; "));
@@ -1042,25 +1074,51 @@ pub fn auto_checkpoint(store: &mut Store, worker_id: &str, seen: &Value) -> HubR
 }
 
 fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<()> {
-    // Only a run that lists the row again opens a new attempt: outside every run any current
-    // `done` stands.
-    let done: Option<String> = conn
+    match final_done_by(conn, row, run)? {
+        Some(by) => Err(row_final(row, &by)),
+        None => Ok(()),
+    }
+}
+
+/// Closure stays reachable: the worker that handed a row back as `done` without a receipt may
+/// claim it once more to record the receipt it lacked. Once the receipt exists the row is final
+/// again, and for every other worker it is final at once.
+fn refuse_final_row_for_claim(
+    conn: &Connection,
+    row: &str,
+    run: Option<&str>,
+    worker: &str,
+) -> HubResult<()> {
+    match final_done_by(conn, row, run)? {
+        None => Ok(()),
+        Some(by) if by == worker && !super::receipt::recorded(conn, &format!("row:{row}"))? => {
+            Ok(())
+        }
+        Some(by) => Err(row_final(row, &by)),
+    }
+}
+
+/// Who handed `row` back as `done`. Only a run that lists the row again opens a new attempt:
+/// outside every run any current `done` stands.
+fn final_done_by(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<Option<String>> {
+    Ok(conn
         .query_row(
             "SELECT worker FROM results WHERE row = ?1 AND (?2 = '' OR IFNULL(run, '') = ?2) \
              AND current = 1 AND verdict = 'done'",
             params![row, run.unwrap_or_default()],
             |r| r.get(0),
         )
-        .optional()?;
-    match done {
-        Some(by) => Err(HubError::refused(
-            "row_final",
-            format!("{row} was already handed back as done by {by}"),
-            "review that result (stenio hub audit); a new attempt needs a new run",
-        )
-        .with("resource", format!("row:{row}"))),
-        None => Ok(()),
-    }
+        .optional()?)
+}
+
+fn row_final(row: &str, by: &str) -> HubError {
+    HubError::refused(
+        "row_final",
+        format!("{row} was already handed back as done by {by}"),
+        "review that result (stenio hub audit); its own worker may claim it to record a missing \
+         receipt, and a new attempt needs a new run",
+    )
+    .with("resource", format!("row:{row}"))
 }
 
 /// Attempts of a row since the owner last reset it: distinct fences whose lease expired or that

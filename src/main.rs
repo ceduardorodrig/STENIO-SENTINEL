@@ -4,8 +4,10 @@ use colored::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod acl;
 mod backlog;
 mod baseline;
+mod build_paths;
 mod ci;
 mod clean;
 mod cli_help;
@@ -60,6 +62,7 @@ mod ports;
 mod pre_release;
 mod reconcile;
 mod registry;
+mod release_bump;
 mod release_engine;
 mod release_file_gate;
 mod release_order;
@@ -71,6 +74,7 @@ mod rule_fixtures;
 mod secrets_guard;
 mod secrets_suite;
 mod selectors;
+mod selftest_scratch;
 mod semantic;
 mod sentinel;
 mod shell;
@@ -101,7 +105,7 @@ use rule::{Rule, Severity};
     author = "Sumænimá Platform",
     version = env!("CARGO_PKG_VERSION"),
     about = "StenioSentinel — Universal Governance & Homelab Engine in Rust",
-    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to backlog-archive.md and drop their ids from every pending: list\n  backlog note      Append a dated note to an open row in backlog.md without changing State\n  preflight         Alias of --pre-release --static-only"
+    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n  backlog note      Append a dated note to an open row without changing State\n  backlog repair-text  Rewrite only the Item cell of one row, open or archived (GB-684)\n  backlog set-state Rewrite only the State cell of an open row (open, in-progress, blocked)\n  release-bump      Move Cargo.toml, Cargo.lock and the action default to one version; refuse a stale pin, commit, open the PR\n  preflight         Alias of --pre-release --static-only"
 )]
 struct Args {
     #[arg(
@@ -169,6 +173,12 @@ struct Args {
 
     #[arg(long, help = "Run synthetic self-test suite of engine rules")]
     self_test: bool,
+
+    #[arg(
+        long,
+        help = "Print the private scratch directory the self-test uses (removed when it ends)"
+    )]
+    verbose: bool,
 
     #[arg(
         long,
@@ -716,7 +726,10 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(pre_release::self_test_cases())
         .chain(infra::compose_restart_cases())
         .chain(backlog::self_test_cases())
+        .chain(backlog::close_from_pr::self_test_cases())
         .chain(backlog::outside::self_test_cases())
+        .chain(backlog::ghost::self_test_cases())
+        .chain(backlog::repair_text::self_test_cases())
         .chain(hub::exclusions::self_test_cases())
         .chain(hub::merge::self_test_cases())
         .chain(hub::digest::self_test_cases())
@@ -752,6 +765,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(docrules::self_test_cases())
         .chain(docrules::english_debt::self_test_cases())
         .chain(isolate::self_test_cases())
+        .chain(acl::self_test_cases())
         .chain(compact_cases())
         .chain(scope_path_cases())
     {
@@ -1859,18 +1873,26 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
     Ok(())
 }
 
-/// Formats a blocking violation for the gate report: `[RULE] file:line: msg (💡 hint)`.
-
-fn run_quality_gate(request: &pipeline::Request, prepared: pipeline::Prepared) -> Result<()> {
-    baseline::print_banner(concat!(
-        "StenioSentinel Quality Gate (v",
-        env!("CARGO_PKG_VERSION"),
-        ") — Rigorous Pre-Delivery Inspection"
-    ));
-    println!(
-        "{}",
-        "🛡️  Executing holistic zero-tolerance audit for task release...\n".white()
-    );
+/// The gate's prose report and its JSON document are the same finding set: text and JSON are
+/// rendered from it here — a flag that changes nothing about the output is refused, not ignored.
+fn run_quality_gate(
+    args: &Args,
+    request: &pipeline::Request,
+    prepared: pipeline::Prepared,
+) -> Result<()> {
+    // GB-703: `--json` is answered, never ignored. The banner and the numbered prose belong to the
+    // text report; the JSON run prints one document and nothing else.
+    if !args.json {
+        baseline::print_banner(concat!(
+            "StenioSentinel Quality Gate (v",
+            env!("CARGO_PKG_VERSION"),
+            ") — Rigorous Pre-Delivery Inspection"
+        ));
+        println!(
+            "{}",
+            "🛡️  Executing holistic zero-tolerance audit for task release...\n".white()
+        );
+    }
 
     let report = match pipeline::run_prepared(request, prepared) {
         Ok(outcome) => outcome.report,
@@ -1883,6 +1905,15 @@ fn run_quality_gate(request: &pipeline::Request, prepared: pipeline::Prepared) -
         .iter()
         .filter(|v| v.rule_id == "ARCH-DRY-DUPLICATION" && v.severity == Severity::Warning)
         .count();
+
+    if args.json {
+        let document = gate_json(&report, dry_warnings);
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        if !blocker_errors.is_empty() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     if blocker_errors.is_empty() {
         baseline::print_banner_green(
@@ -1946,6 +1977,32 @@ fn run_quality_gate(request: &pipeline::Request, prepared: pipeline::Prepared) -
     std::process::exit(1);
 }
 
+/// The gate's finding set as one JSON document: the blocking violations the text report numbers,
+/// one for one, plus totals per rule and per class, so two runs are compared without reading prose
+/// (GB-703).
+fn gate_json(report: &engine::ScanReport, dry_warnings: usize) -> serde_json::Value {
+    let blocking: Vec<&Violation> = report
+        .violations
+        .iter()
+        .filter(|v| v.severity == Severity::Error)
+        .collect();
+    let mut per_rule: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut per_class: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for v in &blocking {
+        *per_rule.entry(v.rule_id.as_str()).or_insert(0) += 1;
+        *per_class.entry(rule::class_of(&v.rule_id)).or_insert(0) += 1;
+    }
+    serde_json::json!({
+        "gate": if blocking.is_empty() { "passed" } else { "rejected" },
+        "files_scanned": report.total_files_scanned,
+        "blocking": blocking.len(),
+        "dry_warnings": dry_warnings,
+        "violations": blocking,
+        "totals_per_rule": per_rule,
+        "totals_per_class": per_class,
+    })
+}
+
 /// `--scope frappe`: prints the findings of the Frappe rules and returns the exit code.
 fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline::Prepared) -> i32 {
     let fc = prepared.config.frappe.clone().unwrap_or_default();
@@ -1964,14 +2021,24 @@ fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline
         }
         return 0;
     }
-    baseline::print_banner("StenioSentinel - scope frappe");
+    // GB-703: the banner belongs to the text report; a JSON run prints the document and nothing else.
+    if !args.json {
+        baseline::print_banner("StenioSentinel - scope frappe");
+    }
     if args.fix {
         match frappe::desk::fix::apply(&args.path, &fc) {
             Ok(changes) => {
+                let mut said = String::new();
                 for line in &changes {
-                    println!("{} {line}", "FIXED".green().bold());
+                    said.push_str(&format!("{} {line}\n", "FIXED".green().bold()));
                 }
-                println!("frappe fix: {} change(s)", changes.len());
+                said.push_str(&format!("frappe fix: {} change(s)", changes.len()));
+                // GB-703: a JSON run owns stdout, so the fix narrative goes to stderr.
+                if args.json {
+                    eprintln!("{said}");
+                } else {
+                    println!("{said}");
+                }
             }
             Err(e) => {
                 eprintln!("{} {}", "ERROR".red().bold(), e);
@@ -1987,10 +2054,13 @@ fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline
         }
     };
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&violations).unwrap_or_default()
-        );
+        match serde_json::to_string_pretty(&violations) {
+            Ok(document) => println!("{document}"),
+            Err(e) => {
+                eprintln!("{} {e}", "ERROR".red().bold());
+                return 2;
+            }
+        }
     } else {
         for v in &violations {
             let sev = if v.severity == Severity::Error {
@@ -2016,11 +2086,17 @@ fn run_frappe_scope(args: &Args, request: &pipeline::Request, prepared: pipeline
         .iter()
         .filter(|v| v.severity == Severity::Error)
         .count();
-    println!(
+    let summary = format!(
         "{} error(s), {} warning(s)",
         errors,
         violations.len() - errors
     );
+    // GB-703: in the JSON run the document is the only thing on stdout; the counts go to stderr.
+    if args.json {
+        eprintln!("{summary}");
+    } else {
+        println!("{summary}");
+    }
     i32::from(errors > 0 && !args.advisory)
 }
 
@@ -2033,6 +2109,43 @@ fn should_audit_queues(vault: bool, homelab: bool, tag: Option<&str>) -> bool {
 fn refuse(reason: &str) -> ! {
     eprintln!("stenio: {reason}");
     std::process::exit(2);
+}
+
+/// The modes that print a human report and hold no JSON document, so `--json` on one of them is
+/// refused rather than ignored (GB-703). The order is the order of `main`'s dispatch: the first
+/// flag that decides the output wins.
+fn prose_only_mode(args: &Args) -> Option<&'static str> {
+    let modes: &[(bool, &str)] = &[
+        (args.deploy.is_some(), "--deploy"),
+        (args.explain.is_some(), "--explain"),
+        (args.learn.is_some(), "--learn"),
+        (args.health, "--health"),
+        (args.gaming, "--gaming"),
+        (args.mesh, "--mesh"),
+        (args.ports, "--ports"),
+        (args.tools, "--tools"),
+        (args.typegen, "--typegen"),
+        (args.context, "--context"),
+        (args.clean.is_some(), "--clean"),
+        (args.pre_commit.is_some(), "--pre-commit"),
+        (args.guardian, "--guardian"),
+        (args.backlog_new.is_some(), "--backlog-new"),
+        (args.next_id.is_some(), "--next-id"),
+        (args.backlog || args.search.is_some(), "--backlog"),
+        (
+            args.graph || args.graph_orphans || args.graph_dot,
+            "--graph",
+        ),
+        (args.semantic.is_some(), "--semantic"),
+        (args.docker, "--docker"),
+        (args.dry, "--dry"),
+        (args.watch, "--watch"),
+        (args.mcp, "--mcp"),
+        (args.mcp_sse, "--mcp-sse"),
+        (args.list, "--list"),
+        (args.self_test, "--self-test"),
+    ];
+    modes.iter().find(|(set, _)| *set).map(|(_, name)| *name)
 }
 
 /// `stenio config show [--path DIR] [--config FILE]`.
@@ -2149,11 +2262,39 @@ fn main() -> Result<()> {
         std::process::exit(backlog::close::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("close-from-pr")
+    {
+        let mut rest = vec!["stenio backlog close-from-pr".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::close_from_pr::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
         && argv.get(2).map(String::as_str) == Some("note")
     {
         let mut rest = vec!["stenio backlog note".to_string()];
         rest.extend_from_slice(&argv[3..]);
         std::process::exit(backlog::note::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("repair-text")
+    {
+        let mut rest = vec!["stenio backlog repair-text".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::repair_text::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("set-state")
+    {
+        let mut rest = vec!["stenio backlog set-state".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::set_state::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("ghost")
+    {
+        let mut rest = vec!["stenio backlog ghost".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::ghost::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
         && let Some(command @ ("verify" | "adopt")) = argv.get(2).map(String::as_str)
@@ -2183,6 +2324,7 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     match argv.get(1).map(String::as_str) {
+        Some("acl") => std::process::exit(acl::run_cli(&argv[1..])),
         Some("binary-parity") => std::process::exit(parity::run_binary_parity(&argv[1..])),
         Some("drift") => std::process::exit(parity::run_drift(&argv[1..])),
         Some("verify-release") => std::process::exit(verify_release::run_cli(&argv[1..])),
@@ -2196,6 +2338,7 @@ fn main() -> Result<()> {
             std::process::exit(secrets_guard::run_cli(&rest))
         }
         Some("pre-release") => std::process::exit(pre_release::run_cli(&argv[1..])),
+        Some("release-bump") => std::process::exit(release_bump::run_cli(&argv[1..])),
         Some("release-engine") => std::process::exit(release_engine::run_cli(&argv[1..])),
         Some("compare-engines") => {
             let mut rest = vec!["stenio compare-engines".to_string()];
@@ -2258,6 +2401,18 @@ fn main() -> Result<()> {
         std::process::exit(run_config_cli(&argv[2..]));
     }
     let args = Args::parse_from(&argv);
+
+    // GB-703: a flag that is accepted and ignored is worse than one that errors — the caller
+    // cannot tell whether the output it reads is a JSON document. Every mode that prints prose
+    // refuses `--json` here; `--gate`, `--reconcile`, `--scope frappe` and the main scan answer it.
+    if args.json
+        && let Some(mode) = prose_only_mode(&args)
+    {
+        refuse(&format!(
+            "--json is not supported with {mode}: that mode prints a human report and emits no JSON document, so the flag is refused instead of silently ignored (GB-703)."
+        ));
+    }
+
     // GB-165/GB-196: `--path release.sh` alone judges the order of that one script.
     if argv.len() <= 3
         && let Some(code) = release_file_gate::run_path(&args.path)
@@ -2566,7 +2721,7 @@ fn main() -> Result<()> {
 
     // ── Pre-Delivery Quality Gate Mode (--gate) ─────────────────────────────
     if args.gate {
-        run_quality_gate(&request, prepared)?;
+        run_quality_gate(&args, &request, prepared)?;
         return Ok(());
     }
 
@@ -2626,6 +2781,12 @@ fn main() -> Result<()> {
 
     // ── Self-Test Mode (--self-test) ──────────────────────────────────────
     if args.self_test {
+        // GB-303: every fixture writes under `std::env::temp_dir()`, so the run happens in a
+        // child whose TMPDIR is private to it. The parent removes the tree even when the child
+        // panics, aborts or is signalled.
+        if !selftest_scratch::in_child() {
+            std::process::exit(selftest_scratch::run_isolated(&argv, args.verbose));
+        }
         run_self_tests(&prepared.rules)?;
         return Ok(());
     }

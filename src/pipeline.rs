@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backlog::{self, audit_backlog};
 use crate::baseline::Whitelist;
+use crate::build_paths;
 use crate::config::SteniocheckConfig;
 use crate::cv::audit_curriculum_vitae;
 use crate::doc::audit_documentation;
@@ -89,21 +90,11 @@ pub fn prepare(req: &Request) -> Result<Prepared, String> {
         selectors::check_only(only, &declared_scope, &all_rules)?;
     }
     // A derived repository (third-party fork) keeps what protects its author; the laws that
-    // describe how the author builds their own software do not apply to upstream code.
-    if is(&["fork", "derived"]) {
-        let kept = [
-            "SEC-",
-            "VAULT-",
-            "DOC-",
-            "GOV-LEFTOVER-TEST-ARTIFACTS",
-            "HOMELAB-",
-            "INFRA-",
-        ];
-        rules.retain(|r| kept.iter().any(|p| r.id.starts_with(p)));
-    }
-    // A generated mirror of live configuration: secrets and infrastructure syntax only.
-    if is(&["mirror", "snapshot", "generated"]) {
-        let kept = ["SEC-", "INFRA-", "GOV-LEFTOVER-TEST-ARTIFACTS"];
+    // describe how the author builds their own software do not apply to upstream code. A generated
+    // mirror of live configuration keeps secrets and infrastructure syntax only. One table, owned
+    // by `selectors::scope_keeps`.
+    if is(&["fork", "derived"]) || is(&["mirror", "snapshot", "generated"]) {
+        let kept = selectors::scope_keeps(&declared_scope).unwrap_or_default();
         rules.retain(|r| kept.iter().any(|p| r.id.starts_with(p)));
     }
     Ok(Prepared {
@@ -121,6 +112,17 @@ fn run_frappe(req: &Request, config: &SteniocheckConfig) -> Result<Vec<Violation
     let mut violations = frappe::audit(&req.path, &fc)?;
     violations.extend(docrules::language_findings(&req.path));
     Ok(violations)
+}
+
+/// Keeps the findings that name a file the base revision changed. `--diff` judges what changed;
+/// pre-existing findings elsewhere must not turn a one-line edit into a blocked turn.
+fn retain_changed(found: &mut Vec<Violation>, repo: &Path, changed: &[PathBuf]) {
+    found.retain(|v| {
+        changed.iter().any(|c| {
+            let name = c.strip_prefix(repo).unwrap_or(c);
+            Path::new(&v.file_path).ends_with(name)
+        })
+    });
 }
 
 pub fn run(req: &Request) -> Result<Outcome, String> {
@@ -483,6 +485,37 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         report.violations.extend(found);
     }
 
+    // ── Live Docker log rotation (LOG-ROTATION-DRIFT, GB-550) ─────────────
+    // A container's LogConfig is fixed when it is created, so neither the compose files nor
+    // `daemon.json` can answer this: only the live host can. The probe applies where the policy is
+    // declared in the tree — a fixture or another repository without the guide stays offline (the
+    // absence of the declaration is not a violation). `--fast` is the git-diff path, a sandbox
+    // cannot see a host, and a host that cannot be read is reported, never judged.
+    let declares_log_policy = req
+        .path
+        .join("mnemocine/guides/docker-log-rotation.md")
+        .is_file()
+        || scan_target.join("guides/docker-log-rotation.md").is_file();
+    let log_drift_only = only_rule.filter(|r| r.eq_ignore_ascii_case(hostops::log_drift::RULE_ID));
+    let in_sandbox = std::env::var_os(crate::isolate::IPC_ENV).is_some();
+    let should_audit_log_drift = log_drift_only.is_some()
+        || (is_homelab_active
+            && declares_log_policy
+            && tag_lower.is_none()
+            && only_rule.is_none()
+            && !req.fast
+            && !in_sandbox);
+    if should_audit_log_drift {
+        let severity = if log_drift_only.is_some() {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        let live = hostops::log_drift::audit_fleet(&hostops::log_drift::DOCKER_HOSTS, severity);
+        doc_messages.extend(live.notes);
+        report.violations.extend(live.violations);
+    }
+
     // ── Agent hook fixtures (AGENT-HOOK-FIXTURES-IN-PIPELINE, GB-275) ──────
     let should_audit_hook_fixtures = (is_vault_active || is_homelab_active)
         && (tag_lower.is_none() || tag_lower.as_deref() == Some("agent"))
@@ -546,18 +579,27 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         let mut found = shell::audit(repo);
         found.extend(lockparity::audit(repo));
         if let Some(base) = diff_target {
-            let changed = match gitfiles::changed(repo, base) {
-                Ok(files) => files,
-                Err(e) => return Err(e),
-            };
-            found.retain(|v| {
-                changed.iter().any(|c| {
-                    let name = c.strip_prefix(repo).unwrap_or(c);
-                    Path::new(&v.file_path).ends_with(name)
-                })
-            });
+            let changed = gitfiles::changed(repo, base)?;
+            retain_changed(&mut found, repo, &changed);
         }
         report.violations.extend(found);
+    }
+
+    // ── Build paths (BUILD-PATH-EXISTS, GB-193) ────────────────────────────
+    // A COPY/ADD source, a compose build declaration and a relative bind mount are resolved
+    // against the tree the build would read; the build is the only other place that notices a
+    // path was renamed or deleted, and it notices during a release.
+    let mut build_messages = Vec::new();
+    let should_audit_build = (is_hub_active || is_homelab_active)
+        && (tag_lower.as_deref() == Some("infra") || tag_lower.is_none())
+        && only_rule.is_none_or(|s| s.eq_ignore_ascii_case(build_paths::RULE_ID));
+    if should_audit_build {
+        let found = build_paths::audit(&req.path);
+        report.total_files_scanned += found.total_files_scanned;
+        build_messages = found.messages;
+        let mut found_violations = found.violations;
+        selectors::retain_tag(&mut found_violations, tag_lower.as_deref(), &all_rules);
+        report.violations.extend(found_violations);
     }
 
     // ── CI workflow rules (CI-STEP-STENIO-PARITY GB-262, CI-RUST-COMPILE-ON-DEPENDENCY-PR GB-272, CI-RULE-SCOPE-NEVER-INVOKED GB-283)
@@ -673,6 +715,11 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         .retain(|v| selectors::wanted(v, only_rule));
     report.recount();
 
+    // GB-036: the duplication pass is not a gate-only lens. `--path <dir>` used to answer
+    // "0 ARCH-DRY-DUPLICATION" on the very tree where `--gate --path <dir>` found dozens, so the
+    // same tree had two verdicts. A directory is scanned for duplication in both modes; a single
+    // file keeps the fast path (a DRY pass over one file costs more than the whole scan of it).
+    let dry_target_is_directory = req.path.is_dir();
     if req.gate {
         let integrity = guardian::audit_stenio_integrity(&guardian_src);
         for alert in integrity.tamper_alerts {
@@ -687,7 +734,16 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
                 suggestion: Some("Restore the engine sources and rebuild.".to_string()),
             });
         }
-        let (found, _, _) = dry::scan_dry_directory(&req.path, 6, &dry_whitelist);
+    }
+    if req.gate || dry_target_is_directory {
+        let (mut found, _, _) = dry::scan_dry_directory(&req.path, 6, &dry_whitelist);
+        // `--diff` judges what changed: pre-existing duplication elsewhere must not turn a
+        // one-line edit into a blocked turn. The gate has no diff and judges the whole tree.
+        if let Some(base) = diff_target {
+            let repo = dependabot::repo_root(&req.path, &scan_target);
+            let changed = gitfiles::changed(repo, base)?;
+            retain_changed(&mut found, repo, &changed);
+        }
         report.violations.extend(found);
     }
     report.violations.extend(diagnostics);
@@ -733,6 +789,11 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
             is_homelab_active && !homelab_messages.is_empty(),
             "Mnemocine Homelab Subsystem (Infrastructure)",
             homelab_messages,
+        ),
+        (
+            should_audit_build && !build_messages.is_empty(),
+            "Build Path Subsystem (Dockerfile & Compose)",
+            build_messages,
         ),
         (
             is_vault_active && !vault_messages.is_empty(),

@@ -198,6 +198,19 @@ pub struct ParityFile {
     pub repo: String,
 }
 
+/// One `[[parity.unit_timeouts]]` entry: the start/stop bounds systemd really applies to a
+/// unit, read from the main file and every drop-in in the order systemd merges them.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct UnitTimeout {
+    /// Host the entry applies to; absent means every host of the configuration.
+    pub host: Option<String>,
+    pub unit: String,
+    /// Minimum effective `TimeoutStopSec` in seconds (a docker host documents 30 s).
+    pub min_stop_secs: Option<u64>,
+    /// Minimum effective `TimeoutStartSec` in seconds.
+    pub min_start_secs: Option<u64>,
+}
+
 /// `[parity]` table: managed-file parity and engine version parity checked by `stenio verify-host`.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct ParityConfig {
@@ -209,6 +222,9 @@ pub struct ParityConfig {
     pub failed_units_max: Option<usize>,
     /// Restarts a service may count before it is reported as a restart loop.
     pub unit_restarts_max: Option<u64>,
+    /// Units whose effective start/stop timeouts must stay above a declared minimum.
+    #[serde(default)]
+    pub unit_timeouts: Vec<UnitTimeout>,
 }
 
 /// One `[[language.allow]]` entry: a gitignore glob where Portuguese is allowed, and why.
@@ -323,6 +339,23 @@ impl std::error::Error for ConfigError {}
 
 pub const FILE_NAME: &str = "steniocheck.toml";
 
+/// The arguments every release tool shares: the repository it judges and an optional config file.
+pub trait ReleaseArgs {
+    fn repo(&self) -> &Path;
+    fn config(&self) -> Option<&Path>;
+}
+
+/// Parses a release tool's argv and loads the Frappe section of its repository config.
+/// `pre-release` and `verify-release` share this prologue, so both read the same file the same way.
+/// `Err` is the exit code the caller returns as is.
+pub fn release_prologue<T: clap::Parser + ReleaseArgs>(
+    argv: &[String],
+) -> Result<(T, FrappeConfig), i32> {
+    let args = crate::util::parse_cli::<T>(argv)?;
+    let frappe = SteniocheckConfig::frappe_for_run(args.repo(), args.config())?;
+    Ok((args, frappe))
+}
+
 impl SteniocheckConfig {
     /// Parses a configuration text and checks every custom rule (pattern, severity, id).
     pub fn parse(content: &str) -> Result<Self, String> {
@@ -379,6 +412,23 @@ impl SteniocheckConfig {
                 Ok(Self::default())
             }
             _ => Self::load_from_file(&toml_path),
+        }
+    }
+
+    /// The Frappe section of the repository config and the exit code to return: the explicit file
+    /// when one is named, else `<repo>/steniocheck.toml`. The error is printed here because both
+    /// release tools (pre-release and verify-release) report it the same way.
+    pub fn frappe_for_run(repo: &Path, explicit: Option<&Path>) -> Result<FrappeConfig, i32> {
+        let loaded = match explicit {
+            Some(file) => Self::load_from_file(file),
+            None => Self::load_from_dir(repo),
+        };
+        match loaded {
+            Ok(config) => Ok(config.frappe.unwrap_or_default()),
+            Err(e) => {
+                eprintln!("stenio: {e}");
+                Err(2)
+            }
         }
     }
 
