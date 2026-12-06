@@ -222,6 +222,46 @@ fn viol(rule: &Rule, path: &str, line: usize, snip: &str, msg: String, hint: &st
     }
 }
 
+/// Reports every data field of every app DocType that `judge` rejects. `judge` sees the document,
+/// the field, its name and its level; the anchor and the snippet are built once, here.
+fn audit_permlevel_fields(
+    rule: &Rule,
+    t: &Tree,
+    mut judge: impl FnMut(&Doc, &Value, &str, i64) -> Option<(String, &'static str)>,
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for d in t.docs.iter().filter(|d| !d.is_child()) {
+        for f in d.fields().iter().filter(|f| data_field(f)) {
+            let name = str_of(f, "fieldname");
+            let level = int_of(f, "permlevel");
+            if let Some((msg, hint)) = judge(d, f, name, level) {
+                out.push(permlevel_violation(rule, d, name, level, msg, hint));
+            }
+        }
+    }
+    out
+}
+
+/// A finding on field `name` of `d` at permission level `level`: the anchor and snippet every
+/// permlevel rule shares, so the two rules differ only in what they say.
+fn permlevel_violation(
+    rule: &Rule,
+    d: &Doc,
+    name: &str,
+    level: i64,
+    msg: String,
+    hint: &str,
+) -> Violation {
+    viol(
+        rule,
+        &d.rel,
+        d.field_line(name),
+        &format!("{name} permlevel {level}"),
+        msg,
+        hint,
+    )
+}
+
 fn tree(root: &Path, pkg: &Path, files: &[PathBuf], validated: BTreeSet<String>) -> Tree {
     let docs = files
         .iter()

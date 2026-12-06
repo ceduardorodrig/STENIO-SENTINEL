@@ -6,7 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-type Fallible = Result<(), Box<dyn std::error::Error>>;
+type Fallible = May<()>;
+
+/// A test step that returns a value.
+type May<T> = Result<T, Box<dyn std::error::Error>>;
 
 struct Fixture {
     root: PathBuf,
@@ -166,19 +169,21 @@ fn commit(dir: &std::path::Path) -> Fallible {
 }
 
 fn close(f: &Fixture) -> Result<(bool, String), Box<dyn std::error::Error>> {
-    let out = f
-        .command()
-        .args([
-            "backlog",
-            "close",
-            "GB-001",
-            "--note",
-            "done",
-            "--dry-run",
-            "--path",
-        ])
-        .arg(f.vault())
-        .output()?;
+    close_row(f, "GB-001", true)
+}
+
+/// `backlog close <id> --note done`, dry or real, under the fixture's vault.
+fn close_row(
+    f: &Fixture,
+    id: &str,
+    dry_run: bool,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let mut command = f.command();
+    command.args(["backlog", "close", id, "--note", "done"]);
+    if dry_run {
+        command.arg("--dry-run");
+    }
+    let out = command.arg("--path").arg(f.vault()).output()?;
     Ok((
         out.status.success(),
         format!(
@@ -187,6 +192,123 @@ fn close(f: &Fixture) -> Result<(bool, String), Box<dyn std::error::Error>> {
             String::from_utf8_lossy(&out.stderr)
         ),
     ))
+}
+
+/// A committed project with a `src/`, a `docs/` and a repository-root script.
+fn project(f: &Fixture) -> May<PathBuf> {
+    let dir = f.root.join("project");
+    fs::create_dir_all(dir.join("src"))?;
+    fs::create_dir_all(dir.join("docs"))?;
+    fs::create_dir_all(dir.join("scripts"))?;
+    fs::write(dir.join(".gitignore"), "target/\n")?;
+    fs::write(dir.join("src/lib.rs"), "pub fn one() {}\n")?;
+    fs::write(dir.join("docs/guide.md"), "one\n")?;
+    fs::write(dir.join("scripts/check.sh"), "exit 0\n")?;
+    git(&dir, &["init", "-q"])?;
+    commit(&dir)?;
+    Ok(dir)
+}
+
+/// `hub receipt` over `tree` with extra flags, and the command after `--`.
+fn receipt_of(
+    f: &Fixture,
+    worker: &str,
+    row: &str,
+    tree: &str,
+    extra: &[&str],
+    command: &[&str],
+) -> May<(Option<i32>, Value)> {
+    let out = f
+        .command()
+        .args([
+            "hub", "receipt", "--worker", worker, "--row", row, "--tree", tree,
+        ])
+        .args(extra)
+        .args(["--json", "--"])
+        .args(command)
+        .output()?;
+    Ok((out.status.code(), serde_json::from_slice(&out.stdout)?))
+}
+
+/// GB-663: a receipt anchored to a commit outlives every merge that leaves its paths alone, and
+/// a covered path that moves names itself instead of only saying that the tree moved.
+#[test]
+fn a_commit_anchored_receipt_survives_an_unrelated_merge_and_names_the_path_that_moved() -> Fallible
+{
+    let f = Fixture::new("anchored")?;
+    let w = f.join("claude")?;
+    f.claim(&w, "row:GB-001")?;
+    let dir = project(&f)?;
+    let tree = dir.to_str().ok_or("path")?;
+
+    // PR A: the row's work is in `src` at this commit.
+    let (code, green) = receipt_of(&f, &w, "GB-001", tree, &["--paths", "src"], &["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    assert_eq!(green["anchored"], json!(true), "{green}");
+    assert_eq!(green["scope"], json!(["src"]), "{green}");
+    f.ok(&["closable", "--row", "GB-001"])?;
+
+    // PR B merges on main and touches a path the row never covered: the proof must survive it.
+    fs::write(dir.join("docs/guide.md"), "two\n")?;
+    commit(&dir)?;
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0, "an unrelated merge left the row unclosable");
+
+    // A covered path moves: the refusal names it, and only it.
+    fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n")?;
+    commit(&dir)?;
+    let refused = f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    assert_eq!(refused["changed"], json!(["src/lib.rs"]), "{refused}");
+    assert!(refused.to_string().contains("src/lib.rs"), "{refused}");
+
+    // A working-tree proof (the row's tree was dirty) names its path too.
+    fs::write(dir.join("src/lib.rs"), "pub fn three() {}\n")?;
+    let (code, legacy) = receipt_of(&f, &w, "GB-001", tree, &["--paths", "src"], &["true"])?;
+    assert_eq!(code, Some(0), "{legacy}");
+    assert!(legacy["anchored"].is_null(), "{legacy}");
+    fs::write(dir.join("src/lib.rs"), "pub fn four() {}\n")?;
+    let refused = f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    assert_eq!(refused["changed"], json!(["src/lib.rs"]), "{refused}");
+    Ok(())
+}
+
+/// GB-682: `--tree docs` fingerprints the docs tree while the command runs from the repository
+/// root, so a repository-root script is reachable by its relative path.
+#[test]
+fn a_tree_receipt_runs_a_repo_root_script_from_cwd() -> Fallible {
+    let f = Fixture::new("cwd")?;
+    let w = f.join("claude")?;
+    f.claim(&w, "row:GB-002")?;
+    let dir = project(&f)?;
+    let (root, docs) = (dir.to_str().ok_or("path")?, dir.join("docs"));
+    let docs = docs.to_str().ok_or("path")?;
+    let script = ["sh", "scripts/check.sh"];
+
+    // Without --cwd the command runs inside the fingerprinted tree and cannot find the script.
+    let (_, nowhere) = receipt_of(&f, &w, "GB-002", docs, &[], &script)?;
+    assert_ne!(nowhere["exit"], json!(0), "{nowhere}");
+
+    // With --cwd it runs at the repository root and still proves the docs tree.
+    let (code, green) = receipt_of(
+        &f,
+        &w,
+        "GB-002",
+        docs,
+        &["--cwd", root, "--paths", "docs"],
+        &script,
+    )?;
+    assert_eq!(code, Some(0), "{green}");
+    assert_eq!(green["exit"], json!(0), "{green}");
+    assert_eq!(green["cwd"], json!(root), "{green}");
+    assert_eq!(green["authoritative"], json!(true), "{green}");
+    assert_eq!(green["scope"], json!(["docs"]), "{green}");
+    f.ok(&["closable", "--row", "GB-002"])?;
+
+    // A commit outside the scope leaves the docs proof valid.
+    fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n")?;
+    commit(&dir)?;
+    f.ok(&["closable", "--row", "GB-002"])?;
+    Ok(())
 }
 
 #[test]
@@ -297,6 +419,138 @@ fn a_content_receipt_of_a_vault_goes_stale_when_a_note_changes() -> Fallible {
     assert_eq!(code, Some(0), "{green}");
     f.ok(&["closable", "--row", "GB-001"])?;
     assert!(close(&f)?.0);
+    Ok(())
+}
+
+#[test]
+fn three_closes_in_a_row_leave_every_receipt_valid() -> Fallible {
+    let f = Fixture::new("three-closes")?;
+    let w = f.join("claude")?;
+    let tree = f.vault();
+    let record = |row: &str| -> Fallible {
+        f.claim(&w, &format!("row:{row}"))?;
+        let out = f
+            .command()
+            .arg("hub")
+            .args(["receipt", "--worker", &w, "--row", row, "--tree"])
+            .arg(&tree)
+            .args(["--json", "--", "true"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (code, value) = finish(out)?;
+        assert_eq!(code, 0, "{row} -> {value}");
+        Ok(())
+    };
+    let closed = ["GB-001", "GB-002", "GB-003"];
+    for (n, row) in closed.iter().enumerate() {
+        record(row)?;
+        let (done, why) = close_row(&f, row, false)?;
+        assert!(done, "{row}: {why}");
+        // The act of closing rewrites the queue and the `pending:` index of area.md. Every
+        // receipt recorded so far must still prove the tree, not only the newest one.
+        for earlier in &closed[..=n] {
+            f.ok(&["closable", "--row", earlier])?;
+        }
+    }
+
+    // (c) A real work file changed: the proof stops, including for a row already closed.
+    let area = f.vault().join("governance/area.md");
+    let body = fs::read_to_string(&area)?;
+    fs::write(&area, format!("{body}\nedited body\n"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // (d) A hand edit of the queue is invisible to the fingerprint on purpose: the ledger's own
+    // record is the mechanism that catches it, and the next close refuses outside the engine.
+    record("GB-004")?;
+    let archive = f.vault().join("governance/backlog-archive.md");
+    let text = fs::read_to_string(&archive)?;
+    fs::write(
+        &archive,
+        format!("{text}| GB-900 | hand edit | x | 🟡 | resolved | 2026-12-04 | — |\n"),
+    )?;
+    f.ok(&["closable", "--row", "GB-004"])?;
+    let (done, why) = close_row(&f, "GB-004", false)?;
+    assert!(!done && why.contains("changed outside the engine"), "{why}");
+    Ok(())
+}
+
+#[test]
+fn a_receipt_survives_mtime_churn_and_still_sees_every_content_change() -> Fallible {
+    let f = Fixture::new("churn")?;
+    let w = f.join("claude")?;
+    f.claim(&w, "row:GB-001")?;
+    let receipt = |tree: &std::path::Path, command: &[&str]| {
+        let mut args = vec![
+            "receipt",
+            "--worker",
+            &w,
+            "--row",
+            "GB-001",
+            "--tree",
+            tree.to_str().ok_or("path")?,
+            "--json",
+            "--",
+        ];
+        args.extend_from_slice(command);
+        let out = f.command().arg("hub").args(&args).output()?;
+        let value: Value = serde_json::from_slice(&out.stdout)?;
+        Ok::<_, Box<dyn std::error::Error>>((out.status.code(), value))
+    };
+    // (a) Every mtime moves, not one byte does: Syncthing rewriting a vault must not void a proof.
+    let notes = f.root.join("notes");
+    fs::create_dir_all(&notes)?;
+    fs::write(notes.join("session.md"), "one\n")?;
+    let touched = [
+        "sh",
+        "-c",
+        "find . -exec touch -d '2001-02-03 04:05:06' {} +",
+    ];
+    let (code, green) = receipt(&notes, &touched)?;
+    assert_eq!(
+        (code, &green["authoritative"]),
+        (Some(0), &json!(true)),
+        "{green}"
+    );
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+
+    // (b) A single byte stops the proof.
+    fs::write(notes.join("session.md"), "two\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // (c) A new file is delivered content, and removing it returns the tree to its proof.
+    let (code, green) = receipt(&notes, &["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    fs::write(notes.join("new.md"), "n\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::remove_file(notes.join("new.md"))?;
+    f.ok(&["closable", "--row", "GB-001"])?;
+
+    // (d) A deleted delivered file stops it too.
+    fs::remove_file(notes.join("session.md"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+
+    // The same four cases on a Git checkout, where the index's stat cache used to be the verdict.
+    let dir = checkout(&f)?;
+    let (code, green) = receipt(&dir, &touched)?;
+    assert_eq!(
+        (code, &green["authoritative"], &green["vcs"]),
+        (Some(0), &json!(true), &json!("git")),
+        "{green}"
+    );
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0);
+
+    fs::write(dir.join("a.txt"), "two\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::write(dir.join("new.txt"), "n\n")?;
+    let (code, green) = receipt(&dir, &["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    fs::write(dir.join("later.txt"), "l\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    fs::remove_file(dir.join("a.txt"))?;
+    f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
     Ok(())
 }
 

@@ -1,9 +1,46 @@
 use ignore::WalkBuilder;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::engine::Violation;
 use crate::rule::Severity;
+
+/// Directories a vault walk never reads: Syncthing history, editor caches and build output.
+const SKIPPED_SEGMENTS: &[&str] = &[
+    "/.stversions/",
+    "/.smart-env/",
+    "/target/",
+    "/node_modules/",
+    "/.obsidian/",
+    "/.git/",
+];
+
+/// Every Markdown note under `root` as `(path relative to root, path)`, in walk order.
+/// One walker for the graph and the semantic index, so both see the same corpus.
+pub fn markdown_notes(root: &Path) -> Vec<(String, PathBuf)> {
+    WalkBuilder::new(root)
+        .standard_filters(true)
+        .hidden(false)
+        .build()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.into_path();
+            let path_str = path.to_string_lossy();
+            if SKIPPED_SEGMENTS.iter().any(|skip| path_str.contains(skip)) {
+                return None;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                return None;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            Some((rel, path))
+        })
+        .collect()
+}
 
 pub struct VaultReport {
     pub total_files_scanned: usize,

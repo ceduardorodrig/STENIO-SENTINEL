@@ -447,3 +447,188 @@ fn batch_file_format() {
     assert_eq!(items[1].state, "discarded");
     assert!(parse_batch("GB-001 done\n", "resolved").is_err());
 }
+
+// ── GB-673: a discarded row reads the mother its note names ───────────────────────────────────
+
+fn discard(id: &str, note: &str) -> CloseItem {
+    CloseItem {
+        id: id.to_string(),
+        state: "discarded".to_string(),
+        note: note.to_string(),
+    }
+}
+
+/// `GB-002` is discarded; `GB-003` is open beside it. The mother named in the note decides.
+fn discard_vault(name: &str, active: &str, archive: &str) -> Vault {
+    Vault::new(name, active, archive, "GB-002")
+}
+
+#[test]
+fn gb673_mother_is_the_first_id_and_the_explicit_row_form_wins() {
+    use super::mother::named_mother;
+    // The measured 2026-12-04 note: the mother first, the closed target explained afterwards.
+    assert_eq!(
+        named_mother(
+            "consolidado em GB-672 (mae criada porque GB-058 ja fechou como J)",
+            "GB-085"
+        )
+        .as_deref(),
+        Some("GB-672")
+    );
+    // `row:<ID>` is the explicit form and wins over an earlier bare id.
+    assert_eq!(
+        named_mother("superseded by GB-058, row:GB-672", "GB-085").as_deref(),
+        Some("GB-672")
+    );
+    // Not an id: an encoding, a word glued to a prefix, the row itself.
+    assert_eq!(
+        named_mother("written in UTF-8, see emgb-100", "GB-085"),
+        None
+    );
+    assert_eq!(named_mother("GB-085 again", "GB-085"), None);
+}
+
+#[test]
+fn gb673_discard_refuses_a_mother_that_does_not_exist_and_writes_nothing() {
+    let v = discard_vault(
+        "mother-missing",
+        &(row("GB-002", "child", "🟡") + &row("GB-003", "mother", "🟡")),
+        &done("GB-001", "old", "🟡"),
+    );
+    let before = (
+        v.read("governance/backlog.md"),
+        v.read("governance/backlog-archive.md"),
+    );
+    let err = plan(
+        v.root(),
+        &[discard("GB-002", "consolidado em GB-999")],
+        "2026-12-05",
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(err.contains("mother_missing"), "{err}");
+    assert!(err.contains("GB-999") && err.contains("GB-002"), "{err}");
+    assert_eq!(
+        before,
+        (
+            v.read("governance/backlog.md"),
+            v.read("governance/backlog-archive.md")
+        )
+    );
+}
+
+#[test]
+fn gb673_discard_closes_under_an_open_absorbent_mother_and_says_what_it_checked() {
+    let active = row("GB-002", "child", "🟡")
+        + "| **GB-003** | **Stenio: GRAPH.** Status: open. Classe: D | [d](doc.md) | 🟠 | open | 2026-12-04 | — |\n";
+    let v = discard_vault("mother-open", &active, &done("GB-001", "old", "🟡"));
+    let Ok(p) = plan(
+        v.root(),
+        &[discard("GB-002", "consolidado em GB-003")],
+        "2026-12-05",
+    ) else {
+        panic!("plan refused an open, absorbent mother");
+    };
+    assert_eq!(p.checks.len(), 1, "{:?}", p.checks);
+    assert!(p.checks[0].contains("mother GB-003"), "{:?}", p.checks);
+    assert!(p.checks[0].contains("class D"), "{:?}", p.checks);
+    assert!(
+        p.checks[0].contains("human judgement"),
+        "the command must not pretend to judge coverage: {:?}",
+        p.checks
+    );
+    assert!(apply(&p).is_ok());
+    assert!(!v.read("governance/backlog.md").contains("GB-002"));
+    assert!(
+        v.read("governance/backlog-archive.md")
+            .contains("| **GB-002** |")
+    );
+}
+
+#[test]
+fn gb673_discard_refuses_a_mother_archived_as_resolved_and_names_the_archive() {
+    let v = discard_vault(
+        "mother-closed",
+        &(row("GB-002", "child", "🟡") + &row("GB-003", "mother", "🟡")),
+        &done("GB-001", "old", "🟡"),
+    );
+    let err = plan(
+        v.root(),
+        &[discard("GB-002", "consolidado em GB-001")],
+        "2026-12-05",
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(err.contains("mother_closed"), "{err}");
+    assert!(
+        err.contains("GB-001") && err.contains("backlog-archive.md"),
+        "{err}"
+    );
+    assert!(err.contains("resolved"), "{err}");
+    assert!(v.read("governance/backlog.md").contains("GB-002"));
+}
+
+#[test]
+fn gb673_discard_refuses_a_mother_discarded_in_the_same_batch() {
+    let v = discard_vault(
+        "mother-same-batch",
+        &(row("GB-002", "child", "🟡") + &row("GB-003", "mother", "🟡")),
+        "",
+    );
+    let batch = [
+        discard("GB-002", "consolidado em GB-003"),
+        discard("GB-003", "duplicata da faixa"),
+    ];
+    let err = plan(v.root(), &batch, "2026-12-05")
+        .err()
+        .unwrap_or_default();
+    assert!(err.contains("mother_discarded"), "{err}");
+    assert!(err.contains("same batch"), "{err}");
+}
+
+#[test]
+fn gb673_discard_refuses_a_mother_whose_class_cannot_absorb() {
+    let head =
+        "| ID | Item | Ref | Sev | State | Origin | Classe |\n|---|---|---|---|---|---|---|\n";
+    let active = format!(
+        "{head}| **GB-002** | child | [d](doc.md) | 🟡 | open | 2026-12-04 | — |\n| **GB-003** | mother | [d](doc.md) | 🟡 | open | 2026-12-04 | X |\n"
+    );
+    let v = Vault::new(
+        "mother-class",
+        &active,
+        &done("GB-001", "old", "🟡"),
+        "GB-002",
+    );
+    let err = plan(
+        v.root(),
+        &[discard("GB-002", "consolidado em GB-003")],
+        "2026-12-05",
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(err.contains("mother_class"), "{err}");
+    assert!(err.contains("class X"), "{err}");
+}
+
+#[test]
+fn gb673_discard_without_a_mother_still_closes() {
+    // GB-009/176/182/245/321 were exactly this: a standalone discard has no mother to resolve.
+    let v = discard_vault(
+        "standalone",
+        &(row("GB-002", "child", "🟡") + &row("GB-003", "other", "🟡")),
+        &done("GB-001", "old", "🟡"),
+    );
+    let Ok(p) = plan(
+        v.root(),
+        &[discard("GB-002", "obsolete: the object no longer exists")],
+        "2026-12-05",
+    ) else {
+        panic!("a standalone discard must still close");
+    };
+    assert!(p.checks.is_empty(), "{:?}", p.checks);
+    assert!(apply(&p).is_ok());
+    assert!(
+        v.read("governance/backlog-archive.md")
+            .contains("| **GB-002** |")
+    );
+}

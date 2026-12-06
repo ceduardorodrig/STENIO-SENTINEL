@@ -5,7 +5,6 @@
 
 use clap::Parser;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use super::queue_index::present_queues;
@@ -61,16 +60,6 @@ pub fn state(history: &[Value], prefix: &str, path: &str, hash: Option<&str>) ->
     }
 }
 
-fn hash_of(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(
-        Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
-}
-
 /// The state of every queue file under `root`.
 pub fn inspect(root: &Path, history: &[Value]) -> Vec<(String, PathBuf, bool, State)> {
     let mut out = Vec::new();
@@ -84,7 +73,7 @@ pub fn inspect(root: &Path, history: &[Value]) -> Vec<(String, PathBuf, bool, St
                 history,
                 &queue.prefix,
                 &path.display().to_string(),
-                hash_of(&path).as_deref(),
+                crate::util::sha256_file_hex(&path).as_deref(),
             );
             out.push((queue.prefix.clone(), path, archive, found));
         }

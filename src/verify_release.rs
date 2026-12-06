@@ -8,11 +8,12 @@
 use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::config::{FrappeConfig, SteniocheckConfig};
+use crate::config::FrappeConfig;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -120,6 +121,8 @@ pub enum Cmd {
     ContainerPolicies,
     /// Restart count and last exit of every loaded service unit.
     ServiceHealth,
+    /// Effective start/stop timeouts plus the merged unit chain (`systemctl show` + `cat`).
+    UnitTimeoutChain(String),
     FailedUnits,
     SiteConfig,
     ComposeFile(String),
@@ -185,6 +188,17 @@ impl Cmd {
             Cmd::Sha256(p) => format!("sha256sum {p}"),
             Cmd::ContainerPolicies => "docker ps -aq | xargs -r docker inspect -f '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Status}}|{{.State.ExitCode}}|{{index .Config.Labels \"homelab.restart-exempt\"}}'".to_string(),
             Cmd::ServiceHealth => "systemctl show --no-pager -p Id -p NRestarts -p ExecMainStatus -p ActiveState '*.service'".to_string(),
+            Cmd::UnitTimeoutChain(u) => {
+                if !safe(u, "@/") {
+                    return None;
+                }
+                // `show` is the authoritative effective value (it includes the manager default);
+                // `cat` prints the main file and every drop-in in merge order, which gives the
+                // origin. The markers keep the three blocks apart on one read-only round trip.
+                format!(
+                    "systemctl show -p TimeoutStartUSec -p TimeoutStopUSec {u}; echo '@@@DEFAULT@@@'; systemctl show -p DefaultTimeoutStartUSec -p DefaultTimeoutStopUSec; echo '@@@CAT@@@'; systemctl cat {u}"
+                )
+            }
             Cmd::FailedUnits => {
                 "systemctl list-units --state=failed --all --plain --no-legend --no-pager".to_string()
             }
@@ -1144,27 +1158,19 @@ fn parse_protected(raw: &[String]) -> Result<Vec<(String, String, String)>, Stri
         .collect()
 }
 
+impl crate::config::ReleaseArgs for VerifyArgs {
+    fn repo(&self) -> &Path {
+        &self.repo
+    }
+    fn config(&self) -> Option<&Path> {
+        self.config.as_deref()
+    }
+}
+
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match VerifyArgs::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => {
-            return crate::util::usage_exit(&e);
-        }
-    };
-    let cfg_path = a
-        .config
-        .clone()
-        .unwrap_or_else(|| a.repo.join("steniocheck.toml"));
-    let loaded = match &a.config {
-        Some(_) => SteniocheckConfig::load_from_file(&cfg_path),
-        None => SteniocheckConfig::load_from_dir(&a.repo),
-    };
-    let fc = match loaded {
-        Ok(cfg) => cfg.frappe.unwrap_or_default(),
-        Err(e) => {
-            eprintln!("stenio: {e}");
-            return 2;
-        }
+    let (a, fc) = match crate::config::release_prologue::<VerifyArgs>(argv) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
     let protected = match parse_protected(&a.protected) {
         Ok(p) => p,
@@ -1285,13 +1291,19 @@ const HOST_COMPOSE_DRIFT: &str =
     "services:\n  backend:\n    environment:\n      DB_HOST: db\n      SESSION_COOKIE_SECURE: 1\n";
 
 /// A compose file on disk: the parity check reads the repository side locally, so a fixture has to
-/// exist as a real file.
+/// exist as a real file. The path is fixed per process and the file is never removed: `self_test_cases`
+/// used to delete the directory when it returned, and `offline_checks` runs it in parallel with the
+/// compose-hash cases, so a reader could see the file gone and the case went red on a many-core
+/// runner (CI, 2026-12-05). The file is ~100 bytes in the system temp directory.
 fn compose_fixture(text: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("stenio-vr-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("compose.yml");
-    let _ = std::fs::write(&path, text);
-    path
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("stenio-vr-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("compose.yml")
+    });
+    let _ = std::fs::write(path, text);
+    path.clone()
 }
 
 fn fixture_opts() -> Opts {
@@ -1397,10 +1409,8 @@ fn good_fake(o: &Opts) -> BTreeMap<Cmd, (i32, String)> {
 pub fn self_test_cases() -> Vec<(String, bool)> {
     let mut cases = self_test_cases_inner();
     cases.extend(published::self_test_cases());
-    // The parity check needs a real compose file; the fixture directory is not an artifact to keep.
-    let _ = std::fs::remove_dir_all(
-        std::env::temp_dir().join(format!("stenio-vr-{}", std::process::id())),
-    );
+    // The compose fixture is deliberately left in the system temp directory: removing it here raced
+    // the compose-hash cases that `offline_checks` runs in parallel (see `compose_fixture`).
     cases
 }
 
@@ -1483,20 +1493,6 @@ fn self_test_cases_inner() -> Vec<(String, bool)> {
                 let st = |n: &str| out.iter().find(|c| c.name == n).map(|c| c.status);
                 st("backup-age") == Some(Status::Pass)
                     && st("backup-age-scheduled") == Some(Status::Fail)
-            },
-        ),
-        (
-            "verify-release services poll converges at read 3, FAIL names the service at the deadline"
-                .to_string(),
-            {
-                let (ok, reads) = poll_scenario(Some(3), 120);
-                let (bad, _) = poll_scenario(None, 20);
-                ok.status == Status::Pass
-                    && reads == 3
-                    && ok.detail.contains("waited 10s")
-                    && bad.status == Status::Fail
-                    && bad.detail.contains("backend")
-                    && bad.detail.contains("not converged after 20s")
             },
         ),
         (

@@ -554,16 +554,9 @@ fn refuse(error: &HubError, json: bool) -> i32 {
 }
 
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match AddArgs::try_parse_from(argv) {
+    let a = match crate::util::parse_cli::<AddArgs>(argv) {
         Ok(a) => a,
-        Err(e) => {
-            let _ = e.print();
-            // `--help`/`--version` are a successful cycle, not a usage error.
-            return match e.kind() {
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => 0,
-                _ => 2,
-            };
-        }
+        Err(code) => return code,
     };
     let queue = a.queue.trim().trim_end_matches('-').to_uppercase();
     let default_doc = (queue == DEFAULT_QUEUE).then(|| DEFAULT_REF.to_string());

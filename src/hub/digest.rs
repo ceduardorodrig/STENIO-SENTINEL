@@ -764,14 +764,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
             }
             0
         }
-        Err(e) => {
-            if args.json {
-                println!("{}", e.to_json());
-            } else {
-                eprintln!("{e}");
-            }
-            e.exit_code()
-        }
+        Err(e) => super::report_error(&e, args.json),
     }
 }
 

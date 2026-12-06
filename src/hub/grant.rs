@@ -1200,8 +1200,12 @@ pub fn audit(conn: &Connection, trust: &super::signers::Trust) -> HubResult<Vec<
         };
         let said = payload(&e.payload);
         let revoke = act == QUOTA && said["until_ms"].as_i64().is_some_and(|u| u <= e.at);
+        // A question whose deadline passed is given its declared default by the ledger itself
+        // (`owner::apply_defaults`, via = "deadline"): nobody decided anything, so there is no
+        // owner act to grant — the same reason `metrics` does not count it as an answer.
+        let by_deadline = act == ANSWER && said["via"].as_str() == Some("deadline");
         let Some(id) = said["grant"].as_str() else {
-            if latch.is_some_and(|seq| e.seq > seq) && !revoke {
+            if latch.is_some_and(|seq| e.seq > seq) && !revoke && !by_deadline {
                 problems.push(format!(
                     "event {}: {act} without a grant after grants became required",
                     e.seq

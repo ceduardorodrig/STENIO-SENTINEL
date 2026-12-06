@@ -255,6 +255,7 @@ const DEFAULTS: &[(&str, &str)] = &[
         "parity.unit_restarts_max",
         "unset (restart loops are not checked)",
     ),
+    ("parity.unit_timeouts", "[]"),
     ("dependabot.exclude", "[]"),
     ("ci.parity_exclude", "[]"),
     ("env_wiring.ignore", "[]"),
