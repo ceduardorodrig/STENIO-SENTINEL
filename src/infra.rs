@@ -577,6 +577,326 @@ pub fn compose_restart_cases() -> Vec<(String, bool)> {
     ]
 }
 
+/// Self-test fixtures for `INFRA-COMPOSE-SOCKET-PROXY*` (GB-323): the same shapes
+/// as the module tests, run by `--self-test` as two named cases.
+pub fn socket_proxy_cases() -> Vec<(String, bool)> {
+    let bad = "services:\n  dockerproxy:\n    image: tecnativa/docker-socket-proxy:latest\n    environment: {POST: \"1\", CONTAINERS: \"1\"}\n    ports: [\"2375:2375\"]\n";
+    let good = "services:\n  dockerproxy:\n    image: tecnativa/docker-socket-proxy:latest\n    environment: {POST: \"0\", EXEC: \"0\", CONTAINERS: \"1\"}\n    ports: [\"127.0.0.1:2375:2375\"]\n";
+    let fires = |text: &str| {
+        check_compose_file("fixture/compose.yml", text, &[], &[])
+            .iter()
+            .any(|v| v.rule_id.starts_with("INFRA-COMPOSE-SOCKET-PROXY"))
+    };
+    vec![
+        ("compose socket proxy POST=1".to_string(), fires(bad)),
+        ("compose socket proxy loopback".to_string(), !fires(good)),
+    ]
+}
+
+/// Environment of a compose service as `(KEY, VALUE)` pairs, from both the
+/// mapping form (`POST: "0"`) and the list form (`- POST=0`).
+fn service_env(svc: &serde_yaml::Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match svc.get("environment") {
+        Some(serde_yaml::Value::Mapping(map)) => {
+            for (key, value) in map {
+                if let Some(key) = key.as_str() {
+                    out.push((key.to_string(), yaml_scalar(value)));
+                }
+            }
+        }
+        Some(serde_yaml::Value::Sequence(seq)) => {
+            for item in seq {
+                if let Some(text) = item.as_str() {
+                    match text.split_once('=') {
+                        Some((key, value)) => {
+                            out.push((key.trim().to_string(), value.trim().to_string()))
+                        }
+                        None => out.push((text.trim().to_string(), String::new())),
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A YAML scalar as text: a compose env value is written as a string (`"0"`)
+/// or as a bare number/bool (`0`), and both mean the same toggle.
+fn yaml_scalar(value: &serde_yaml::Value) -> String {
+    match value {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Reads an API-section toggle the way HAProxy does: `1`, `true`, `yes` and
+/// `on` grant the section; every other value revokes it. `None` means the key
+/// is absent, which is not `0`: the image's own default still applies.
+fn env_toggle(env: &[(String, String)], key: &str) -> Option<bool> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Toggles that only a Docker socket proxy declares.
+const SOCKET_PROXY_TOGGLES: [&str; 4] = ["POST", "EXEC", "CONTAINERS", "GET"];
+
+/// True for a service that proxies the Docker daemon: tecnativa's image, or any
+/// other service that mounts the socket and carries the API-section toggles.
+/// Image first, because an L7 guard in front of the proxy (nginx) mounts no
+/// socket and declares none of them — it must not be read as a proxy itself.
+fn is_socket_proxy(svc: &serde_yaml::Value, env: &[(String, String)]) -> bool {
+    let by_image = svc
+        .get("image")
+        .and_then(|image| image.as_str())
+        .is_some_and(|image| image.to_ascii_lowercase().contains("socket-proxy"));
+    if by_image {
+        return true;
+    }
+    let mounts_socket = svc
+        .get("volumes")
+        .and_then(|volumes| volumes.as_sequence())
+        .is_some_and(|volumes| {
+            volumes.iter().any(|volume| {
+                volume
+                    .as_str()
+                    .is_some_and(|text| text.contains("/var/run/docker.sock"))
+            })
+        });
+    mounts_socket
+        && env.iter().any(|(key, _)| {
+            let key = key.to_ascii_uppercase();
+            SOCKET_PROXY_TOGGLES.contains(&key.as_str())
+        })
+}
+
+/// Host binds published by a service as `(host_ip, host_port)`. `host_ip` is
+/// `None` when compose omits it — Docker then publishes on `0.0.0.0` and `::`.
+fn published_binds(svc: &serde_yaml::Value) -> Vec<(Option<String>, String)> {
+    let mut out = Vec::new();
+    let Some(ports) = svc.get("ports").and_then(|ports| ports.as_sequence()) else {
+        return out;
+    };
+    for entry in ports {
+        match entry {
+            serde_yaml::Value::String(spec) => out.push(parse_port_spec(spec)),
+            serde_yaml::Value::Number(port) => out.push((None, port.to_string())),
+            serde_yaml::Value::Mapping(map) => {
+                let host_ip = map
+                    .get("host_ip")
+                    .and_then(|ip| ip.as_str())
+                    .map(str::to_string);
+                let host_port = map.get("published").map(yaml_scalar).unwrap_or_default();
+                out.push((host_ip, host_port));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `[HOST_IP:][HOST_PORT]:CONTAINER_PORT` — an omitted host IP is the wildcard.
+fn parse_port_spec(spec: &str) -> (Option<String>, String) {
+    let spec = spec.trim();
+    // A bracketed IPv6 host bind: `[::1]:2375:2375`.
+    if let Some(rest) = spec.strip_prefix('[')
+        && let Some((address, tail)) = rest.split_once(']')
+    {
+        let host_port = tail
+            .trim_start_matches(':')
+            .split(':')
+            .next()
+            .unwrap_or_default();
+        return (Some(address.to_string()), host_port.to_string());
+    }
+    let parts: Vec<&str> = spec.split(':').collect();
+    match parts.as_slice() {
+        [host_port, _container] => (None, (*host_port).to_string()),
+        [host_ip, host_port, _container] => {
+            (Some((*host_ip).to_string()), (*host_port).to_string())
+        }
+        _ => (None, spec.to_string()),
+    }
+}
+
+/// The only two places a socket proxy may be published: loopback, or the
+/// tailnet. Tailscale allocates from the CGNAT range `100.64.0.0/10`, and a
+/// MagicDNS name ends in `.ts.net`.
+fn bind_is_local_or_tailnet(host_ip: &str) -> bool {
+    let ip = host_ip.trim();
+    if ip.is_empty() {
+        return false;
+    }
+    if ip == "::1" || ip == "localhost" || ip.starts_with("127.") {
+        return true;
+    }
+    if ip.ends_with(".ts.net") || ip.ends_with(".tailscale.net") {
+        return true;
+    }
+    if let Some(rest) = ip.strip_prefix("100.")
+        && let Some(octet) = rest.split('.').next().and_then(|o| o.parse::<u8>().ok())
+    {
+        return (64..=127).contains(&octet);
+    }
+    false
+}
+
+/// True when the compose declares an L7 guard in front of the proxy
+/// (`homelab.socket-proxy.guard: <service>`), in map or list label form.
+fn declares_socket_proxy_guard(svc: &serde_yaml::Value) -> bool {
+    const KEY: &str = "homelab.socket-proxy.guard";
+    match svc.get("labels") {
+        Some(serde_yaml::Value::Mapping(map)) => map.contains_key(KEY),
+        Some(serde_yaml::Value::Sequence(seq)) => seq
+            .iter()
+            .any(|item| item.as_str().is_some_and(|text| text.starts_with(KEY))),
+        _ => false,
+    }
+}
+
+/// `INFRA-COMPOSE-SOCKET-PROXY*`: a Docker socket proxy must stay read-only and
+/// reachable only from loopback or the tailnet.
+///
+/// The 2026-11-27 audit found three of five proxies with `POST` and
+/// `CONTAINERS` granted and the port on a tailnet address: unauthenticated
+/// root-equivalent access to the daemon. The quieter half is `POST=0` with
+/// `CONTAINERS=1` — `GET /containers/{id}/json` is still a GET, it returns
+/// `Config.Env`, and that is how `BORG_PASSPHRASE` stayed readable for months
+/// (GB-323, 2026-12-04). A read-only proxy published on loopback is silent:
+/// whatever serves the tailnet port is in front by construction, and the
+/// declared guard label covers the same case on a non-loopback bind.
+fn socket_proxy_findings(
+    name: &str,
+    svc: &serde_yaml::Value,
+    read_only_mirror: bool,
+) -> Vec<ComposeFinding> {
+    let mut findings = Vec::new();
+    let env = service_env(svc);
+    if !is_socket_proxy(svc, &env) {
+        return findings;
+    }
+    let severity = |s: Severity| {
+        if read_only_mirror {
+            Severity::Warning
+        } else {
+            s
+        }
+    };
+
+    // Write access is root-equivalent: POST reaches every mutating endpoint and
+    // EXEC opens a shell inside any container.
+    let granted: Vec<&str> = ["POST", "EXEC"]
+        .into_iter()
+        .filter(|toggle| env_toggle(&env, toggle) == Some(true))
+        .collect();
+    if !granted.is_empty() {
+        findings.push((
+            "INFRA-COMPOSE-SOCKET-PROXY",
+            "Docker Socket Proxy Grants Write Access",
+            severity(Severity::Error),
+            format!(
+                "Service '{name}' grants {} on the Docker socket proxy: any client that reaches the port can write to the daemon, which is root-equivalent on the host (2026-11-27 audit: three of five proxies).",
+                granted.join(" and ")
+            ),
+            Some(
+                "Set POST=0 and EXEC=0; a consumer that only reads keeps CONTAINERS=1 and nothing else."
+                    .to_string(),
+            ),
+        ));
+    }
+
+    // Where the proxy itself listens.
+    let host_network = svc.get("network_mode").and_then(|mode| mode.as_str()) == Some("host");
+    let bind_config = env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("BIND_CONFIG"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    let binds = published_binds(svc);
+    let mut exposed: Vec<String> = Vec::new();
+    if host_network {
+        // Under host networking `ports:` is ignored: the listener is the image's
+        // own bind, `:2375` (every interface) unless BIND_CONFIG says otherwise.
+        if !bind_config
+            .split(':')
+            .next()
+            .is_some_and(bind_is_local_or_tailnet)
+        {
+            exposed.push(format!(
+                "network_mode: host with no loopback/tailnet BIND_CONFIG ('{bind_config}')"
+            ));
+        }
+    } else {
+        for (host_ip, host_port) in &binds {
+            match host_ip {
+                Some(ip) if bind_is_local_or_tailnet(ip) => {}
+                Some(ip) => exposed.push(format!("{ip}:{host_port}")),
+                None => exposed.push(format!("{host_port} (no host IP)")),
+            }
+        }
+    }
+    if !exposed.is_empty() {
+        findings.push((
+            "INFRA-COMPOSE-SOCKET-PROXY",
+            "Docker Socket Proxy Published Beyond Loopback And Tailnet",
+            severity(Severity::Error),
+            format!(
+                "Service '{name}' publishes the Docker socket proxy on {}: every host on that network reaches an unauthenticated daemon API. Publish it on 127.0.0.1 or the tailnet address only.",
+                exposed.join(", ")
+            ),
+            Some(
+                "Bind the host port to '127.0.0.1:<port>' (a local consumer) or '<tailnet-ip>:<port>', and refuse 0.0.0.0, :: and LAN addresses."
+                    .to_string(),
+            ),
+        ));
+    }
+
+    // Inspect: `GET /containers/{id}/json` is a read, so POST=0 does not cover
+    // it. It returns Config.Env — every secret the container carries — to
+    // every peer that can reach the port.
+    let containers = env_toggle(&env, "CONTAINERS") == Some(true);
+    let read_allowed = env_toggle(&env, "GET") != Some(false);
+    // Reachable from another machine. A port published on loopback only is
+    // held by a local consumer; nothing published at all means only the docker
+    // network reaches it (the posture the upstream README asks for).
+    let bind_address = bind_config.split(':').next().unwrap_or_default();
+    let off_host_reach = if host_network {
+        !bind_is_loopback(bind_address)
+    } else {
+        !binds.is_empty()
+            && !binds
+                .iter()
+                .all(|(host_ip, _)| host_ip.as_deref().is_some_and(bind_is_loopback))
+    };
+    let guard_declared = declares_socket_proxy_guard(svc);
+    if containers && read_allowed && off_host_reach && !guard_declared {
+        findings.push((
+            "INFRA-COMPOSE-SOCKET-PROXY-INSPECT",
+            "Docker Socket Proxy Answers Container Inspect",
+            severity(Severity::Warning),
+            format!(
+                "Service '{name}' answers /containers with reads enabled (CONTAINERS=1, GET not revoked) on a non-loopback bind: `GET /containers/{{id}}/json` returns Config.Env, so every secret a container carries (BORG_PASSPHRASE on psicopompo, MYSQL_ROOT_PASSWORD on kuaray) is readable without authentication unless an L7 proxy in front allowlists only /containers/json and /containers/<id>/stats."
+            ),
+            Some(
+                "Put the nginx guard in front (allowlist /_ping, /version, /containers/json and /containers/<id>/stats) and declare it with label 'homelab.socket-proxy.guard: <service>' (mnemocine/services/homepage.md), or drop CONTAINERS when the consumer does not need it."
+                    .to_string(),
+            ),
+        ));
+    }
+
+    findings
+}
+
+/// A bind that only a process on the host itself can reach.
+fn bind_is_loopback(host_ip: &str) -> bool {
+    let ip = host_ip.trim();
+    ip == "::1" || ip == "localhost" || ip.starts_with("127.")
+}
+
 fn check_compose_file(
     path_str: &str,
     content: &str,
@@ -828,6 +1148,16 @@ fn check_compose_file(
                             suggestion,
                         ));
                     }
+
+                    // Docker socket proxy exposure (GB-323): a proxy that
+                    // grants POST/EXEC or listens beyond loopback is
+                    // root-equivalent, and CONTAINERS alone still hands out
+                    // `Config.Env` through `GET /containers/{id}/json`.
+                    findings.extend(socket_proxy_findings(
+                        svc_name,
+                        svc_val,
+                        mirror_info.is_some(),
+                    ));
 
                     // Single materialization point for every structural finding
                     // of this service (keeps the emission DRY).
@@ -2337,5 +2667,261 @@ services:
 "#;
         let found = healthcheck_snippets(&check_compose_file("compose.yml", stack, &[], &[]));
         assert_eq!(found, vec!["worker:".to_string()]);
+    }
+
+    // ── INFRA-COMPOSE-SOCKET-PROXY (GB-323) ──────────────────────────────
+    // The fixtures below are the fleet's own composes, verbatim where it
+    // matters: `ybytu` before the guard (POST=1), `psicopompo` after it
+    // (POST=0 + CONTAINERS=1 on the tailnet — the inspect leak), and `kavure`
+    // (read-only, loopback only — silent).
+
+    const PROXY_TEMPLATE: &str = r#"
+services:
+  dockerproxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: dockerproxy
+    restart: unless-stopped
+    environment:
+      CONTAINERS: "%CONTAINERS%"
+      EVENTS: "1"
+      GET: "%GET%"
+      PING: "1"
+      POST: "%POST%"
+      VERSION: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "%PORT%"
+"#;
+
+    fn proxy(post: &str, get: &str, containers: &str, port: &str) -> String {
+        PROXY_TEMPLATE
+            .replace("%POST%", post)
+            .replace("%GET%", get)
+            .replace("%CONTAINERS%", containers)
+            .replace("%PORT%", port)
+    }
+
+    fn rule_ids(violations: &[Violation]) -> Vec<&str> {
+        violations
+            .iter()
+            .map(|violation| violation.rule_id.as_str())
+            .collect()
+    }
+
+    fn run(compose: &str) -> Vec<Violation> {
+        check_compose_file("compose.yml", compose, &[], &[])
+            .into_iter()
+            .filter(|violation| violation.rule_id.starts_with("INFRA-COMPOSE-SOCKET-PROXY"))
+            .collect()
+    }
+
+    #[test]
+    fn a_proxy_granting_post_is_red() {
+        let violations = run(&proxy("1", "1", "1", "100.66.224.34:2375:2375"));
+        assert!(
+            rule_ids(&violations).contains(&"INFRA-COMPOSE-SOCKET-PROXY"),
+            "{:?}",
+            rule_ids(&violations)
+        );
+        assert!(
+            violations.iter().any(
+                |violation| violation.rule_id == "INFRA-COMPOSE-SOCKET-PROXY"
+                    && violation.severity == Severity::Error
+                    && violation.message.contains("POST")
+            ),
+            "the finding must name the granted section"
+        );
+    }
+
+    #[test]
+    fn a_proxy_granting_exec_is_red() {
+        let compose = proxy("0", "1", "0", "127.0.0.1:2375:2375").replace(
+            r#"      CONTAINERS: "0""#,
+            "      CONTAINERS: \"0\"\n      EXEC: \"1\"",
+        );
+        let violations = run(&compose);
+        assert!(
+            violations.iter().any(|violation| {
+                violation.rule_id == "INFRA-COMPOSE-SOCKET-PROXY"
+                    && violation.message.contains("EXEC")
+            }),
+            "{:?}",
+            rule_ids(&violations)
+        );
+    }
+
+    #[test]
+    fn a_wildcard_bind_and_a_lan_bind_are_red() {
+        for port in ["2375:2375", "0.0.0.0:2375:2375", "192.168.1.10:2375:2375"] {
+            let violations = run(&proxy("0", "1", "0", port));
+            assert!(
+                rule_ids(&violations).contains(&"INFRA-COMPOSE-SOCKET-PROXY"),
+                "{port} must be published-beyond-loopback: {:?}",
+                rule_ids(&violations)
+            );
+        }
+    }
+
+    #[test]
+    fn a_loopback_or_tailnet_bind_is_not_a_bind_finding() {
+        for port in ["127.0.0.1:2375:2375", "100.94.209.99:2375:2375"] {
+            let violations = run(&proxy("0", "1", "0", port));
+            assert!(
+                !rule_ids(&violations).contains(&"INFRA-COMPOSE-SOCKET-PROXY"),
+                "{port} is a sanctioned bind: {:?}",
+                rule_ids(&violations)
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_only_loopback_proxy_is_silent() {
+        // kavure's compose today: read-only, loopback only, nothing in front.
+        let violations = run(&proxy("0", "1", "1", "127.0.0.1:2375:2375"));
+        assert!(
+            violations.is_empty(),
+            "a read-only loopback proxy must be silent: {:?}",
+            rule_ids(&violations)
+        );
+    }
+
+    #[test]
+    fn containers_on_a_tailnet_bind_warns_that_inspect_is_readable() {
+        // psicopompo today: POST=0, but `GET /containers/{id}/json` still
+        // returns Config.Env (BORG_PASSPHRASE) to every tailnet peer.
+        let violations = run(&proxy("0", "1", "1", "100.82.51.112:2375:2375"));
+        assert_eq!(
+            rule_ids(&violations),
+            vec!["INFRA-COMPOSE-SOCKET-PROXY-INSPECT"]
+        );
+        let finding = &violations[0];
+        assert_eq!(finding.severity, Severity::Warning);
+        assert!(finding.message.contains("Config.Env"));
+    }
+
+    #[test]
+    fn a_declared_guard_silences_the_inspect_warning() {
+        let compose = proxy("0", "1", "1", "100.82.51.112:2375:2375")
+            + "    labels:\n      homelab.socket-proxy.guard: dockerproxy-guard\n";
+        assert!(
+            run(&compose).is_empty(),
+            "the declared guard is the exception: {:?}",
+            rule_ids(&run(&compose))
+        );
+        let list_form = proxy("0", "1", "1", "100.82.51.112:2375:2375")
+            + "    labels:\n      - \"homelab.socket-proxy.guard=dockerproxy-guard\"\n";
+        assert!(run(&list_form).is_empty());
+    }
+
+    #[test]
+    fn revoked_get_silences_the_inspect_warning() {
+        let violations = run(&proxy("0", "0", "1", "100.82.51.112:2375:2375"));
+        assert!(
+            violations.is_empty(),
+            "GET=0 is an explicit revocation: {:?}",
+            rule_ids(&violations)
+        );
+    }
+
+    #[test]
+    fn a_guard_container_is_not_read_as_a_socket_proxy() {
+        // The nginx guard: host network, own config, no socket, no toggles.
+        let guard = r#"
+services:
+  dockerproxy-guard:
+    image: nginx:alpine
+    network_mode: host
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    restart: unless-stopped
+"#;
+        assert!(run(guard).is_empty(), "{:?}", rule_ids(&run(guard)));
+    }
+
+    #[test]
+    fn host_networking_needs_a_declared_bind() {
+        let host = r#"
+services:
+  dockerproxy:
+    image: tecnativa/docker-socket-proxy:latest
+    network_mode: host
+    environment:
+      POST: "0"
+      CONTAINERS: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+"#;
+        assert!(
+            rule_ids(&run(host)).contains(&"INFRA-COMPOSE-SOCKET-PROXY"),
+            "host networking with the image's default :2375 is the wildcard"
+        );
+        let scoped = host.replace(
+            r#"      CONTAINERS: "0""#,
+            "      CONTAINERS: \"0\"\n      BIND_CONFIG: \"127.0.0.1:2375\"",
+        );
+        assert!(run(&scoped).is_empty(), "{:?}", rule_ids(&run(&scoped)));
+    }
+
+    #[test]
+    fn docker_network_only_publication_is_silent() {
+        let compose = proxy("0", "1", "0", "127.0.0.1:2375:2375")
+            .replace("    ports:\n      - \"127.0.0.1:2375:2375\"\n", "");
+        assert!(run(&compose).is_empty(), "{:?}", rule_ids(&run(&compose)));
+    }
+
+    #[test]
+    fn the_mirror_downgrades_the_exposure_to_a_warning() {
+        // A captured compose is not ours to fix: same rule, WARN, diagnosis
+        // overstated. The fix belongs to the host.
+        let path = "/mnt/BACKUP/configs-homelab/ybyra/homelab/dockerproxy/compose.yml";
+        let violations: Vec<Violation> = check_compose_file(
+            path,
+            &proxy("1", "1", "1", "100.66.224.34:2375:2375"),
+            &[],
+            &[],
+        )
+        .into_iter()
+        .filter(|violation| violation.rule_id.starts_with("INFRA-COMPOSE-SOCKET-PROXY"))
+        .collect();
+        assert!(
+            violations
+                .iter()
+                .all(|violation| violation.severity == Severity::Warning),
+            "{:?}",
+            violations
+                .iter()
+                .map(|v| (v.rule_id.as_str(), v.severity))
+                .collect::<Vec<_>>()
+        );
+        assert!(!violations.is_empty());
+    }
+
+    #[test]
+    fn the_port_spec_forms_all_resolve() {
+        assert_eq!(
+            parse_port_spec("127.0.0.1:2375:2375"),
+            (Some("127.0.0.1".to_string()), "2375".to_string())
+        );
+        assert_eq!(parse_port_spec("2375:2375"), (None, "2375".to_string()));
+        assert_eq!(
+            parse_port_spec("[::1]:2375:2375"),
+            (Some("::1".to_string()), "2375".to_string())
+        );
+    }
+
+    #[test]
+    fn non_proxy_services_are_never_judged() {
+        let other = r#"
+services:
+  homepage:
+    image: ghcr.io/gethomepage/homepage:latest
+    restart: unless-stopped
+    environment:
+      POST: "1"
+    ports:
+      - "0.0.0.0:3003:3000"
+"#;
+        assert!(run(other).is_empty(), "{:?}", rule_ids(&run(other)));
     }
 }
