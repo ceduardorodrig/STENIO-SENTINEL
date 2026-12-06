@@ -1447,12 +1447,15 @@ pub fn run_cli(argv: &[String]) -> i32 {
         },
         None => Facts::gather(&root, args.engine.as_deref(), &args.repo),
     };
-    let mut findings = audit(&root, &queue_prefixes(&args.queue), &facts, today);
-    let total_open = findings.len();
-    if args.only_obsolete {
-        findings.retain(|f| f.verdict.closable());
-    }
-    let closable: Vec<&Finding> = findings.iter().filter(|f| f.verdict.closable()).collect();
+    let audited = audit(&root, &queue_prefixes(&args.queue), &facts, today);
+    // GB-695: `--only-obsolete` filters what is printed, never what is counted. The footer is the
+    // queue's own census and the printed subset is stated next to it, so a quiet week reads
+    // `0 of 347 open row(s) shown`, never `0 open row(s)`.
+    let shown: Vec<&Finding> = audited
+        .iter()
+        .filter(|f| !args.only_obsolete || f.verdict.closable())
+        .collect();
+    let closable: Vec<&Finding> = audited.iter().filter(|f| f.verdict.closable()).collect();
 
     if let Some(path) = &args.emit_tsv
         && let Err(e) = fs::write(path, tsv_document(&closable, &root, &today_text))
@@ -1462,14 +1465,14 @@ pub fn run_cli(argv: &[String]) -> i32 {
     }
 
     if args.json {
-        for finding in &findings {
+        for finding in &shown {
             let value = finding.to_json(&root, &today_text);
             if let Ok(line) = serde_json::to_string(&value) {
                 println!("{line}");
             }
         }
     } else {
-        print_table(&findings, total_open);
+        print_table(&shown, &audited);
     }
 
     if args.close_obsolete {
@@ -1542,11 +1545,11 @@ fn tsv_field(text: &str) -> String {
     text.replace(['\t', '\n', '\r'], " ")
 }
 
-fn print_table(findings: &[Finding], total_open: usize) {
+fn print_table(shown: &[&Finding], audited: &[Finding]) {
     println!(
         "id         object                             exists?   class     age  verdict proof"
     );
-    for f in findings {
+    for f in shown {
         println!(
             "{:<10} {:<34} {:<9} {:<8} {:>4}  {:<6} {}",
             f.id,
@@ -1560,11 +1563,12 @@ fn print_table(findings: &[Finding], total_open: usize) {
             f.proof
         );
     }
-    let by = |v: Verdict| findings.iter().filter(|f| f.verdict == v).count();
+    let by = |v: Verdict| audited.iter().filter(|f| f.verdict == v).count();
     println!(
-        "\n{} of {total_open} open row(s) shown: alive {} · pending {} · obsolete {} + unclassed \
+        "\n{} of {} open row(s) shown: alive {} · pending {} · obsolete {} + unclassed \
          {} · merged-on-main {} · stale-file-ref {} · keep {} · unproven {} · no-object {}",
-        findings.len(),
+        shown.len(),
+        audited.len(),
         by(Verdict::Alive),
         by(Verdict::Pending),
         by(Verdict::Obsolete),
