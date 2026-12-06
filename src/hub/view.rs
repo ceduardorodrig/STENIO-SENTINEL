@@ -232,9 +232,11 @@ pub fn status(
             );
         }
         let (page, next) = paginate(items, cursor);
+        // A count of zero is only meaningful beside the total it was counted from.
+        let counted_from = store::size(conn)?.to_json();
         Ok(
-            json!({"ok": true, "open_runs": runs.len(), "counts": counts, "items": page,
-            "next_cursor": next}),
+            json!({"ok": true, "open_runs": runs.len(), "counts": counts,
+            "counted_from": counted_from, "items": page, "next_cursor": next}),
         )
     })
 }

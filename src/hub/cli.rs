@@ -1,4 +1,5 @@
-//! `stenio hub ...`. Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable.
+//! `stenio hub ...`. Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable;
+//! `hub doctor` uses 4 when the server rejects the credential.
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -9,8 +10,8 @@ use super::config::{self, Config, WORKER_ENV};
 use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, owner, quota, receipt,
-    remote, route, server, skill, spec, view,
+    HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner, quota,
+    receipt, remote, route, server, skill, spec, view,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -39,7 +40,7 @@ fn delivered(mut joined: Value, harness: &str) -> Value {
 #[command(
     name = "stenio hub",
     about = "Shared work ledger: claims with fenced leases, hand-backs, owner questions and quota",
-    after_help = "Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable.\nLedger: $STENIO_HUB_DB, else $XDG_STATE_HOME/stenio/hub.db. Worker: --worker or $STENIO_HUB_WORKER.\nStart with `stenio hub guide`."
+    after_help = "Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable (hub doctor: 3 not ready, 4 credential rejected).\nLedger: $STENIO_HUB_DB, else $XDG_STATE_HOME/stenio/hub.db. Worker: --worker or $STENIO_HUB_WORKER.\nStart with `stenio hub guide`."
 )]
 struct HubArgs {
     #[arg(long, global = true, help = "Print one JSON document")]
@@ -517,6 +518,14 @@ enum Cmd {
     },
     /// The worker instructions
     Guide,
+    /// Explain the client declaration: keys, token file mode and one authenticated call
+    Doctor {
+        #[arg(
+            long,
+            help = "Declaration to inspect (default: ~/.config/stenio/hub-remote.toml)"
+        )]
+        file: Option<PathBuf>,
+    },
     /// Shared memory: decisions, owner instructions and lessons for every harness
     Memory {
         #[command(subcommand)]
@@ -600,6 +609,12 @@ fn parse_instant(raw: &str) -> HubResult<i64> {
 
 fn open() -> HubResult<Store> {
     Store::open(&config::db_path()?)
+}
+
+/// A ledger that must already exist: the verbs that only report on it never create it. A missing
+/// path is `HubError::MissingStore` (exit 3) naming the file that was not found.
+fn open_existing() -> HubResult<Store> {
+    Store::open_existing(&config::db_path()?)
 }
 
 fn put_quota(
@@ -754,7 +769,7 @@ fn execute(command: Cmd) -> HubResult<Value> {
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
-                None => view::export(&mut open()?, None)?,
+                None => view::export(&mut open_existing()?, None)?,
             };
             super::metrics::report(
                 &events,
@@ -768,6 +783,9 @@ fn execute(command: Cmd) -> HubResult<Value> {
             Ok(json!({"ok": found.is_empty(), "drift": found}))
         }
         Cmd::Guide => Ok(Value::String(guide())),
+        Cmd::Doctor { .. } => Err(HubError::Usage(
+            "hub doctor does not use the ledger".to_string(),
+        )),
         Cmd::Memory { command } => memory::run(command),
         Cmd::Route(request) => route::run(&request),
         other => {
@@ -1318,7 +1336,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             QuotaCmd::Show { cursor } => view::quota_view(&mut open()?, &cfg, cursor),
         },
         Cmd::Audit { run, require_final } => {
-            audit::audit(&mut open()?, run.as_deref(), require_final)
+            audit::audit(&mut open_existing()?, run.as_deref(), require_final)
         }
         Cmd::Export { run, out } => {
             let text = view::export(&mut open()?, run.as_deref())?;
@@ -1339,15 +1357,26 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 None => Ok(Value::String(text)),
             }
         }
-        Cmd::Guide | Cmd::Serve { .. } | Cmd::Token { .. } => Err(HubError::Usage(
-            "this command does not use the ledger".to_string(),
-        )),
+        Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide | Cmd::Doctor { .. } => Err(
+            HubError::Usage("this command does not use the ledger".to_string()),
+        ),
         // The rest was decided before a ledger was chosen.
         other => before_ledger(&other),
     }
 }
 
-/// `key: value` lines, and one compact line per list item.
+/// The exit code of a completed answer: 0 for a pass, 1 for a negative answer, and 3 when the
+/// answer itself is `UNKNOWN` — a verdict of "nothing to verify" must never read as success.
+fn exit_code_of(value: &Value) -> i32 {
+    match value["verdict"].as_str() {
+        Some("UNKNOWN") => 3,
+        _ if value["ok"] == json!(false) => 1,
+        _ => 0,
+    }
+}
+
+/// `key: value` lines, and one compact line per list item. A report that carries a `verdict`
+/// leads with it: `PASS 12 items`, `FAIL 12 items` or `UNKNOWN (nothing to verify)`.
 fn plain(value: &Value) -> String {
     let scalar = |v: &Value| match v {
         Value::String(s) => s.clone(),
@@ -1356,8 +1385,15 @@ fn plain(value: &Value) -> String {
     let Value::Object(map) = value else {
         return scalar(value);
     };
-    let mut out = String::new();
-    for (key, v) in map.iter().filter(|(k, v)| *k != "ok" && !v.is_null()) {
+    let verdict = map.get("verdict").and_then(Value::as_str);
+    let mut out = match verdict {
+        Some(verdict) => format!("{}\n", headline(verdict, map.get("examined"))),
+        None => String::new(),
+    };
+    for (key, v) in map.iter().filter(|(k, v)| {
+        let in_headline = verdict.is_some() && (*k == "verdict" || *k == "examined");
+        *k != "ok" && !v.is_null() && !in_headline
+    }) {
         match v {
             Value::Array(items) => {
                 for item in items {
@@ -1378,6 +1414,17 @@ fn plain(value: &Value) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// The one line a report leads with, so a reader never has to guess what the counts mean.
+fn headline(verdict: &str, examined: Option<&Value>) -> String {
+    match verdict {
+        "UNKNOWN" => "UNKNOWN (nothing to verify)".to_string(),
+        other => format!(
+            "{other} {} items",
+            examined.and_then(Value::as_u64).unwrap_or_default()
+        ),
+    }
 }
 
 /// Writes the answer. A reader that closes the pipe early (`| head`) ends the output quietly
@@ -1420,7 +1467,21 @@ pub fn run_cli(args: &[String]) -> i32 {
             from_hook: true,
         } => return hooks::beat_hook(who.worker.as_deref(), *fence),
         Cmd::Guard => return hooks::guard_hook(),
+        Cmd::Doctor { .. } => {}
         _ => {}
+    }
+    // The doctor reads the declaration itself: the ledger is exactly what may be unreachable.
+    if let Cmd::Doctor { file } = &parsed.command {
+        if let Some(note) = doctor::environment_override() {
+            eprintln!("note: {note}");
+        }
+        let report = doctor::inspect(file.as_deref());
+        if parsed.json {
+            emit(&format!("{}\n", report.document()));
+        } else {
+            emit(&report.text());
+        }
+        return report.exit;
     }
     match execute(parsed.command) {
         Ok(Value::String(text)) => {
@@ -1438,8 +1499,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             } else {
                 emit(&format!("{}\n", plain(&value)));
             }
-            // An audit that found a problem is a completed command with a negative answer.
-            i32::from(value["ok"] == json!(false))
+            // An audit that found a problem is a completed command with a negative answer; one
+            // that had nothing to look at is not an answer at all (exit 3).
+            exit_code_of(&value)
         }
         Err(e) => {
             if parsed.json {
