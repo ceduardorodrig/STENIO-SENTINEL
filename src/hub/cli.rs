@@ -602,6 +602,12 @@ fn open() -> HubResult<Store> {
     Store::open(&config::db_path()?)
 }
 
+/// A ledger that must already exist: the verbs that only report on it never create it. A missing
+/// path is `HubError::MissingStore` (exit 3) naming the file that was not found.
+fn open_existing() -> HubResult<Store> {
+    Store::open_existing(&config::db_path()?)
+}
+
 fn put_quota(
     account: &str,
     window: Option<String>,
@@ -754,7 +760,7 @@ fn execute(command: Cmd) -> HubResult<Value> {
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
-                None => view::export(&mut open()?, None)?,
+                None => view::export(&mut open_existing()?, None)?,
             };
             super::metrics::report(
                 &events,
@@ -1318,7 +1324,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             QuotaCmd::Show { cursor } => view::quota_view(&mut open()?, &cfg, cursor),
         },
         Cmd::Audit { run, require_final } => {
-            audit::audit(&mut open()?, run.as_deref(), require_final)
+            audit::audit(&mut open_existing()?, run.as_deref(), require_final)
         }
         Cmd::Export { run, out } => {
             let text = view::export(&mut open()?, run.as_deref())?;
@@ -1347,7 +1353,18 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
     }
 }
 
-/// `key: value` lines, and one compact line per list item.
+/// The exit code of a completed answer: 0 for a pass, 1 for a negative answer, and 3 when the
+/// answer itself is `UNKNOWN` — a verdict of "nothing to verify" must never read as success.
+fn exit_code_of(value: &Value) -> i32 {
+    match value["verdict"].as_str() {
+        Some("UNKNOWN") => 3,
+        _ if value["ok"] == json!(false) => 1,
+        _ => 0,
+    }
+}
+
+/// `key: value` lines, and one compact line per list item. A report that carries a `verdict`
+/// leads with it: `PASS 12 items`, `FAIL 12 items` or `UNKNOWN (nothing to verify)`.
 fn plain(value: &Value) -> String {
     let scalar = |v: &Value| match v {
         Value::String(s) => s.clone(),
@@ -1356,8 +1373,15 @@ fn plain(value: &Value) -> String {
     let Value::Object(map) = value else {
         return scalar(value);
     };
-    let mut out = String::new();
-    for (key, v) in map.iter().filter(|(k, v)| *k != "ok" && !v.is_null()) {
+    let verdict = map.get("verdict").and_then(Value::as_str);
+    let mut out = match verdict {
+        Some(verdict) => format!("{}\n", headline(verdict, map.get("examined"))),
+        None => String::new(),
+    };
+    for (key, v) in map.iter().filter(|(k, v)| {
+        let in_headline = verdict.is_some() && (*k == "verdict" || *k == "examined");
+        *k != "ok" && !v.is_null() && !in_headline
+    }) {
         match v {
             Value::Array(items) => {
                 for item in items {
@@ -1378,6 +1402,17 @@ fn plain(value: &Value) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// The one line a report leads with, so a reader never has to guess what the counts mean.
+fn headline(verdict: &str, examined: Option<&Value>) -> String {
+    match verdict {
+        "UNKNOWN" => "UNKNOWN (nothing to verify)".to_string(),
+        other => format!(
+            "{other} {} items",
+            examined.and_then(Value::as_u64).unwrap_or_default()
+        ),
+    }
 }
 
 /// Writes the answer. A reader that closes the pipe early (`| head`) ends the output quietly
@@ -1438,8 +1473,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             } else {
                 emit(&format!("{}\n", plain(&value)));
             }
-            // An audit that found a problem is a completed command with a negative answer.
-            i32::from(value["ok"] == json!(false))
+            // An audit that found a problem is a completed command with a negative answer; one
+            // that had nothing to look at is not an answer at all (exit 3).
+            exit_code_of(&value)
         }
         Err(e) => {
             if parsed.json {
