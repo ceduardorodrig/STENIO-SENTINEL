@@ -169,7 +169,7 @@ pub fn plan_repair(
         .into_iter()
         .find(|q| q.prefix.trim_end_matches('-').eq_ignore_ascii_case(&queue))
         .ok_or_else(|| format!("{queue}: not a declared queue ({})", declared.join(", ")))?;
-    let id = id.trim().to_uppercase();
+    let id = super::ids::canonical(id).map_err(|e| e.to_string())?;
     if extract_id(&id, &q.prefix).is_none() {
         return Err(format!("{id} is not a {} id; nothing written", q.prefix));
     }
@@ -242,6 +242,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
     };
     let root = crate::opportunity::vault_root(a.path.as_deref());
     let queue = a.queue.trim().trim_end_matches('-').to_uppercase();
+    let id = match super::ids::canonical(&a.id) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     let date = a
         .date
         .clone()
@@ -258,7 +265,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         a.worker.as_deref(),
         a.dry_run,
         || {
-            let change = plan_repair(&root, &queue, &a.id, &a.text, &by, &date)?;
+            let change = plan_repair(&root, &queue, &id, &a.text, &by, &date)?;
             if !a.dry_run && change.before != change.after {
                 guarded_write(&change.path, &change.before, &change.after)
                     .map_err(|e| format!("cannot write {}: {e}", change.path.display()))?;
@@ -271,7 +278,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
             Ok((
                 change,
                 crate::hub::guard::Written {
-                    rows: vec![a.id.trim().to_uppercase()],
+                    rows: vec![id.clone()],
                     files,
                 },
             ))
@@ -289,11 +296,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
             } else {
                 "open row"
             };
-            println!(
-                "{verb} {} in {} ({place})",
-                a.id.trim().to_uppercase(),
-                change.path.display()
-            );
+            println!("{verb} {id} in {} ({place})", change.path.display());
             println!("  before: {}", change.old);
             println!("  after:  {}", change.new);
             println!("  row:    {}", change.row);

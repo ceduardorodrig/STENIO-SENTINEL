@@ -45,7 +45,7 @@ pub fn plan_note(
     note: &str,
     date: &str,
 ) -> Result<(PathBuf, String, String, String), String> {
-    let id = id.trim().to_uppercase();
+    let id = super::ids::canonical(id).map_err(|e| e.to_string())?;
     let note = clean_note(note);
     if note.is_empty() {
         return Err("--note must not be empty".to_string());
@@ -63,7 +63,7 @@ pub fn plan_note(
     let found = rows_of(&lines, &id, &q.prefix);
     let at = match found.as_slice() {
         [one] => *one,
-        [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
+        [] => return Err(super::ids::absent(&id, BACKLOG_REL, &[&before])),
         many => {
             let locs: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
             return Err(format!(
@@ -111,7 +111,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Err(e) => return crate::util::usage_exit(&e),
     };
     let root = crate::opportunity::vault_root(a.path.as_deref());
-    let id = a.id.trim().to_uppercase();
+    let id = match super::ids::canonical(&a.id) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     let prefix = match registry()
         .into_iter()
         .find(|q| extract_id(&id, &q.prefix).is_some())

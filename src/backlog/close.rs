@@ -176,18 +176,31 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
         return Err(format!("--date '{date}' is not YYYY-MM-DD"));
     }
+    // One spelling per row: `GB-1`, `gb-001` and `GB-001` name the same row of the queue.
+    let items: Vec<CloseItem> = items
+        .iter()
+        .map(|item| {
+            super::ids::canonical(&item.id)
+                .map(|id| CloseItem {
+                    id,
+                    state: item.state.clone(),
+                    note: item.note.clone(),
+                })
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<_, String>>()?;
     let mut seen = BTreeSet::new();
     // GB-673: a discarded note names the row that absorbs it; that id is resolved before anything
     // is planned, so a mother that closed, vanished or cannot absorb refuses the whole batch.
-    let checks = super::mother::check(root, items)?;
+    let checks = super::mother::check(root, &items)?;
     // queue prefix -> (queue, dir, active before, active lines, archive before, archive lines)
     type Files = (Queue, PathBuf, String, Vec<String>, String, Vec<String>);
     let mut files: BTreeMap<String, Files> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
 
-    for item in items {
-        let id = item.id.trim().to_uppercase();
+    for item in &items {
+        let id = item.id.clone();
         if !seen.insert(id.clone()) {
             return Err(format!("{id} is listed twice"));
         }
@@ -232,7 +245,15 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
         let found = rows_of(active, &id, &q.prefix);
         let at = match found.as_slice() {
             [one] => *one,
-            [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
+            [] => {
+                let active_text = active.join("\n");
+                let archive_text = archive.join("\n");
+                return Err(super::ids::absent(
+                    &id,
+                    BACKLOG_REL,
+                    &[&active_text, &archive_text],
+                ));
+            }
             many => {
                 let lines: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
                 return Err(format!(
@@ -456,7 +477,14 @@ fn collect_items(a: &CloseArgs) -> Result<Vec<CloseItem>, String> {
             note: note.clone(),
         }));
     }
-    Ok(items)
+    items
+        .into_iter()
+        .map(|item| {
+            super::ids::canonical(&item.id)
+                .map(|id| CloseItem { id, ..item })
+                .map_err(|e| e.to_string())
+        })
+        .collect()
 }
 
 /// GB-475: a row is resolved only on a receipt; one without it may be discarded (and is reported

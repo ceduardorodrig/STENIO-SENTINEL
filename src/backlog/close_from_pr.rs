@@ -227,9 +227,17 @@ fn where_open(root: &Path, id: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("{id}: cannot read {}: {e}", path.display()))?;
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     match close::rows_of(&lines, id, &queue.prefix).as_slice() {
-        [] => Err(format!(
-            "{id} is not in {BACKLOG_REL}: already closed, or never opened"
-        )),
+        [] => {
+            let near = super::ids::nearest(id, &[&text]);
+            let hint = if near.is_empty() {
+                String::new()
+            } else {
+                format!("; nearest existing ids: {}", near.join(", "))
+            };
+            Err(format!(
+                "{id} is not in {BACKLOG_REL}: already closed, or never opened{hint}"
+            ))
+        }
         [_] => Ok(dir),
         many => Err(format!(
             "{id} identifies {} rows of {BACKLOG_REL}: renumber before closing",
