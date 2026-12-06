@@ -235,7 +235,7 @@ enum Cmd {
         who: Who,
         #[arg(
             required = true,
-            help = "row:<ID> tree:<path> repo:<owner/name> branch: host: release: deploy: backlog:<P>:write fleet:slot"
+            help = "row:<ID> tree:<path> repo:<owner/name> merge:<owner/name>#<pr> branch: host: release: deploy: backlog:<P>:write fleet:slot"
         )]
         resources: Vec<String>,
         #[arg(long)]
