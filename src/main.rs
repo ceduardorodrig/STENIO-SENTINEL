@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 mod acl;
 mod backlog;
 mod baseline;
+mod build_paths;
 mod ci;
 mod clean;
 mod cli_help;

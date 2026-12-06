@@ -327,6 +327,12 @@ fn completed_successfully_targets(services: &serde_yaml::Mapping) -> Vec<String>
     out
 }
 
+/// True when `name` is one of those targets: a one-shot init container another
+/// service waits to finish, never a long-running service.
+fn is_one_shot_target(name: &str, one_shot: &[String]) -> bool {
+    one_shot.iter().any(|n| n == name)
+}
+
 /// `INFRA-COMPOSE-RESTART-POLICY`: a long-running service must be `unless-stopped` or `always`.
 /// Exempt: profiles `cold` / `tunnel`, one-shot services (`restart: "no"` that a dependant waits
 /// for with `service_completed_successfully`) and the label `homelab.restart-exempt: "<reason>"`.
@@ -356,7 +362,7 @@ fn restart_policy_finding(
         }),
         _ => false,
     });
-    let one_shot_ok = value == "no" && one_shot.iter().any(|n| n == name);
+    let one_shot_ok = value == "no" && is_one_shot_target(name, one_shot);
     if exempt_profile || labelled || one_shot_ok {
         return None;
     }
@@ -778,6 +784,9 @@ fn check_compose_file(path_str: &str, content: &str, gpu_consumers: &[String]) -
                     // Healthcheck (or explicit exception label for distroless images).
                     // Accepts label as map (`labels: {homelab.healthcheck: watchdog}`)
                     // or list (`labels: ["homelab.healthcheck=watchdog"]`).
+                    // A one-shot init container a dependant waits for with
+                    // `service_completed_successfully` is exempt: it is supposed to
+                    // exit, so a healthcheck would race its own completion.
                     let has_healthcheck = svc_val.get("healthcheck").is_some();
                     let has_watchdog_label = svc_val
                         .get("labels")
@@ -794,7 +803,10 @@ fn check_compose_file(path_str: &str, content: &str, gpu_consumers: &[String]) -
                             _ => false,
                         })
                         .unwrap_or(false);
-                    if !has_healthcheck && !has_watchdog_label {
+                    if !is_one_shot_target(svc_name, &one_shot_services)
+                        && !has_healthcheck
+                        && !has_watchdog_label
+                    {
                         let (message, suggestion) = if let Some((host, rel_path)) = mirror_info {
                             (
                                 format!(
@@ -1774,6 +1786,13 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                     violations.push(violation);
                 }
 
+                // ── 4b. A network call in ExecStart with no time bound (INFRA-NET-NO-TIMEOUT) ──
+                // The manager runs the line with `TimeoutStartSec` at infinity when the unit
+                // declares none, so a stalled `curl`/`xh`/`ssh` holds the oneshot forever (GB-317).
+                if file_name.ends_with(".service") {
+                    violations.extend(crate::shell::unit_check(&path_str, &content));
+                }
+
                 // ── 4. WordPress Hardening Guard (SEC-WORDPRESS-HARDENING) ────
                 if file_name == "wp-config.php" {
                     if !content.contains("DISALLOW_FILE_EDIT")
@@ -2194,6 +2213,65 @@ hl-infer
     fn ignores_non_unit_files() {
         assert!(check_service_naming("compose.yml", "x").is_none());
         assert!(check_service_naming("install-homelab-tools.sh", "x").is_none());
+    }
+
+    fn healthcheck_snippets(violations: &[Violation]) -> Vec<String> {
+        violations
+            .iter()
+            .filter(|v| v.rule_id == "INFRA-COMPOSE-HEALTHCHECK")
+            .map(|v| v.snippet.clone())
+            .collect()
+    }
+
+    /// The Frappe init trio: `configurator` and `create-site` exist to finish and
+    /// exit, and the next service waits on `service_completed_successfully`.
+    /// Asking them for a healthcheck is a false positive of the project.
+    #[test]
+    fn one_shot_init_containers_need_no_healthcheck() {
+        let stack = r#"
+services:
+  configurator:
+    image: frappe/erpnext:v15
+    restart: "no"
+  create-site:
+    image: frappe/erpnext:v15
+    restart: "no"
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+  backend:
+    image: frappe/erpnext:v15
+    restart: unless-stopped
+    healthcheck: {test: [CMD, true]}
+    depends_on:
+      create-site:
+        condition: service_completed_successfully
+"#;
+        let found = healthcheck_snippets(&check_compose_file("compose.yml", stack, &[]));
+        assert!(
+            found.is_empty(),
+            "one-shot init containers must be exempt, got {found:?}"
+        );
+    }
+
+    /// The exemption is scoped to the target itself: its dependant runs forever
+    /// and still needs a healthcheck.
+    #[test]
+    fn a_long_running_dependant_still_needs_a_healthcheck() {
+        let stack = r#"
+services:
+  create-site:
+    image: frappe/erpnext:v15
+    restart: "no"
+  worker:
+    image: frappe/erpnext:v15
+    restart: unless-stopped
+    depends_on:
+      create-site:
+        condition: service_completed_successfully
+"#;
+        let found = healthcheck_snippets(&check_compose_file("compose.yml", stack, &[]));
+        assert_eq!(found, vec!["worker:".to_string()]);
     }
 
     // ── INFRA-COMPOSE-SOCKET-PROXY (GB-323) ──────────────────────────────

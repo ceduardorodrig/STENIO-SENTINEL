@@ -192,10 +192,54 @@ fn excluded(path: &Path, root: &Path) -> bool {
     })
 }
 
+/// Trees no rule judges, hidden or not: version control, build output, dependency and cache
+/// directories. They are walked only to be discarded, which is the cost the language rule must
+/// not pay (`target/` alone is gigabytes).
+const UNWALKED: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    ".smart-env",
+    ".stversions",
+    ".cache",
+    ".gradle",
+    ".terraform",
+    ".next",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "node_modules",
+    "vendor",
+    "target",
+    "dist",
+    "build",
+];
+
 /// Every file of a tree, hidden and git-ignored ones left out, in a stable order.
 fn walk(root: &Path) -> Vec<PathBuf> {
+    walked(root, false)
+}
+
+/// Every file of a tree, hidden ones included, in a stable order. The language rule uses this:
+/// a hidden folder is where agent-written text goes unread, so it is judged; `UNWALKED` keeps
+/// the walk bounded.
+fn walk_hidden(root: &Path) -> Vec<PathBuf> {
+    walked(root, true)
+}
+
+fn walked(root: &Path, include_hidden: bool) -> Vec<PathBuf> {
     let mut walker = WalkBuilder::new(root);
-    walker.hidden(true).git_ignore(true).parents(false);
+    walker
+        .hidden(!include_hidden)
+        .git_ignore(true)
+        .parents(false);
+    if include_hidden {
+        walker.filter_entry(|e| {
+            !e.file_type().is_some_and(|t| t.is_dir())
+                || !UNWALKED.contains(&e.file_name().to_string_lossy().as_ref())
+        });
+    }
     let mut out: Vec<PathBuf> = walker
         .build()
         .flatten()
