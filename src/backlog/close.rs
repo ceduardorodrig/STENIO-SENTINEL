@@ -108,6 +108,18 @@ pub(super) fn clean_note(note: &str) -> String {
         .to_string()
 }
 
+/// The day a row was born: the first `YYYY-MM-DD` its `Origin` cell carries, else `—`.
+///
+/// Archiving must not lose it. Only the HB archive header kept an origin date (`Origin /
+/// Closed`); the GB and MB headers carry `Closed` alone, so 59.5% of the GB rows in the archive
+/// had no origin date at all and the time a row spent in the queue could not be measured.
+fn opened_in(origin: &str) -> String {
+    super::ghost::dates_in(origin)
+        .first()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
 /// Builds the archive row from the active row, column by column, following the archive header.
 fn archive_row(
     archive_header: &[String],
@@ -146,6 +158,7 @@ fn archive_row(
                 from(&["sev", "severity", "severidade"]).unwrap_or_default()
             }
             "state" | "estado" => item.state.clone(),
+            "opened" | "opened on" | "aberto" | "aberta" | "abriu" => opened_in(&origin),
             "closed" | "fechado" => date.to_string(),
             "origin / closed" => format!("{origin}; closed {date}"),
             "recurred-by" | "recurred by" | "recorrido por" => "—".to_string(),
