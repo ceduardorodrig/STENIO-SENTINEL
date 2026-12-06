@@ -18,8 +18,12 @@ unavailable.
    SHA-256 of the delivered files themselves, never by mtime and never by Git's stat cache, so a
    sync tool that rewrites timestamps cannot void a proof whose bytes are identical (hidden editor
    and VCS state is left out, and so is build output: `target/`, `node_modules/`, `dist/`,
-   `__pycache__/`, `.venv/`, `.cache/` — the receipt's `excluded` field says how many files and
-   bytes the fingerprint left out). The engine's own bookkeeping is left out too — the queue files
+   `__pycache__/`, `.venv/`, `.cache/` — the receipt's `excluded` field names each directory it
+   left out and how many entries it held). A proof is **anchored to a commit and scoped to the
+   paths the row touches**: `--commit <sha>` (or a clean tree, which anchors to HEAD) keeps it
+   valid while no covered path differs from that commit, so a later merge elsewhere cannot void
+   it, and `--paths <dir/glob>` narrows both the fingerprint and that diff. A covered path that
+   did change is named in the refusal. The engine's own bookkeeping is left out too — the queue files
    `backlog.md`/`backlog-archive.md` and the `pending:` index line of a document — because closing a
    row rewrites them and that act is not delivered work; their bytes are bound by the engine's
    `backlog_write` events, and `stenio backlog verify` reports a hand edit as
