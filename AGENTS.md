@@ -440,6 +440,29 @@ command is refused inside an agent session or without an interactive terminal, o
 as well as the local one; the mutation proofs are in `src/hub/owner_test.rs` and
 `tests/hub_remote.rs`.
 
+## Unreleased (GB-317): a network call with no time bound
+
+`INFRA-NET-NO-TIMEOUT` (WARNING during rollout) lives in `src/shell.rs` (`net_findings`,
+`unit_check`) and is registered in `shell::IDS`, so it runs with `--tag shell` and with any
+`--path`. It judges `curl`, `xh`, `wget`, `ssh` and `tailscale ssh` in shell scripts and in a
+unit's `ExecStart=`:
+
+- Bound: `timeout N` in front (also `timeout -k N M`), `--max-time`/`-m` for curl,
+  `--timeout`/`-t` for xh, `--timeout`/`-T`/`--read-timeout` for wget, `-o ConnectTimeout=N`
+  for ssh, or an option bag (`CURL=(-s -m 25 …)` with `curl "${CURL[@]}"`). `--connect-timeout`
+  alone does not count: it bounds the handshake, not a transfer that stalls afterwards.
+- Declared exception: `# net-timeout-exempt: <reason>` on the call's line or alone on the line
+  above it. A marker with no reason silences nothing, the same rule `[[ci.parity_exclude]]` and
+  `homelab.restart-exempt` follow.
+- `ExecStart=` is joined across continuations, so a bound written on the second physical line
+  counts; `TimeoutStartSec` is unlimited when the unit declares none.
+- Motivation: the ntfy publisher's `curl`, the `xh` poll and the Kuma dump's `tailscale ssh` each
+  hung in the fleet (guide `notification-load-reduction.md` §F9, HB-150). Measured on
+  psicopompo 2026-12-04: the three pre-fix lines fire; the shipped, bounded versions are silent;
+  `scripts/sync-opencode-go-models.sh` (an unbounded `xh`) and
+  `scripts/agent-harness/push-host.sh` (`ssh` without `ConnectTimeout`) are the first real
+  findings of the rollout.
+
 ## Unreleased (GB-513): the spec approval gate
 
 A row opts in to the gate only by carrying the explicit `requires_spec` metadata token in its

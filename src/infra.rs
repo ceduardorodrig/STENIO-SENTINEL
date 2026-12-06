@@ -1456,6 +1456,13 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                     violations.push(violation);
                 }
 
+                // ── 4b. A network call in ExecStart with no time bound (INFRA-NET-NO-TIMEOUT) ──
+                // The manager runs the line with `TimeoutStartSec` at infinity when the unit
+                // declares none, so a stalled `curl`/`xh`/`ssh` holds the oneshot forever (GB-317).
+                if file_name.ends_with(".service") {
+                    violations.extend(crate::shell::unit_check(&path_str, &content));
+                }
+
                 // ── 4. WordPress Hardening Guard (SEC-WORDPRESS-HARDENING) ────
                 if file_name == "wp-config.php" {
                     if !content.contains("DISALLOW_FILE_EDIT")
