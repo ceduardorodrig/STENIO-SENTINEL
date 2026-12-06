@@ -106,6 +106,26 @@ fn tags(rules: &[Rule]) -> impl Iterator<Item = &str> {
         .chain(SUBSYSTEM_TAGS.iter().map(|(t, _)| *t))
 }
 
+/// Rule-id prefixes a narrowed scope keeps; `None` means no narrowing (every rule survives).
+/// `frappe` is `Some(&[])`: that scope runs no custom rule through this filter.
+pub fn scope_keeps(scope: &str) -> Option<&'static [&'static str]> {
+    const FORK_KEPT: &[&str] = &[
+        "SEC-",
+        "VAULT-",
+        "DOC-",
+        "GOV-LEFTOVER-TEST-ARTIFACTS",
+        "HOMELAB-",
+        "INFRA-",
+    ];
+    const MIRROR_KEPT: &[&str] = &["SEC-", "INFRA-", "GOV-LEFTOVER-TEST-ARTIFACTS"];
+    match scope {
+        "fork" | "derived" => Some(FORK_KEPT),
+        "mirror" | "snapshot" | "generated" => Some(MIRROR_KEPT),
+        "frappe" => Some(&[]),
+        _ => None,
+    }
+}
+
 /// The `--scope` help, listing every accepted scope.
 pub fn scope_help() -> String {
     format!(

@@ -4,6 +4,7 @@ use colored::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod acl;
 mod backlog;
 mod baseline;
 mod ci;
@@ -60,6 +61,7 @@ mod ports;
 mod pre_release;
 mod reconcile;
 mod registry;
+mod release_bump;
 mod release_engine;
 mod release_file_gate;
 mod release_order;
@@ -71,6 +73,7 @@ mod rule_fixtures;
 mod secrets_guard;
 mod secrets_suite;
 mod selectors;
+mod selftest_scratch;
 mod semantic;
 mod sentinel;
 mod shell;
@@ -101,7 +104,7 @@ use rule::{Rule, Severity};
     author = "Sumænimá Platform",
     version = env!("CARGO_PKG_VERSION"),
     about = "StenioSentinel — Universal Governance & Homelab Engine in Rust",
-    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to backlog-archive.md and drop their ids from every pending: list\n  backlog note      Append a dated note to an open row in backlog.md without changing State\n  preflight         Alias of --pre-release --static-only"
+    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n  backlog note      Append a dated note to an open row without changing State\n  backlog repair-text  Rewrite only the Item cell of one row, open or archived (GB-684)\n  backlog set-state Rewrite only the State cell of an open row (open, in-progress, blocked)\n  release-bump      Move Cargo.toml, Cargo.lock and the action default to one version; refuse a stale pin, commit, open the PR\n  preflight         Alias of --pre-release --static-only"
 )]
 struct Args {
     #[arg(
@@ -169,6 +172,12 @@ struct Args {
 
     #[arg(long, help = "Run synthetic self-test suite of engine rules")]
     self_test: bool,
+
+    #[arg(
+        long,
+        help = "Print the private scratch directory the self-test uses (removed when it ends)"
+    )]
+    verbose: bool,
 
     #[arg(
         long,
@@ -717,7 +726,10 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(infra::compose_restart_cases())
         .chain(infra::socket_proxy_cases())
         .chain(backlog::self_test_cases())
+        .chain(backlog::close_from_pr::self_test_cases())
         .chain(backlog::outside::self_test_cases())
+        .chain(backlog::ghost::self_test_cases())
+        .chain(backlog::repair_text::self_test_cases())
         .chain(hub::exclusions::self_test_cases())
         .chain(hub::merge::self_test_cases())
         .chain(hub::digest::self_test_cases())
@@ -753,6 +765,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(docrules::self_test_cases())
         .chain(docrules::english_debt::self_test_cases())
         .chain(isolate::self_test_cases())
+        .chain(acl::self_test_cases())
         .chain(compact_cases())
         .chain(scope_path_cases())
     {
@@ -2150,11 +2163,39 @@ fn main() -> Result<()> {
         std::process::exit(backlog::close::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("close-from-pr")
+    {
+        let mut rest = vec!["stenio backlog close-from-pr".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::close_from_pr::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
         && argv.get(2).map(String::as_str) == Some("note")
     {
         let mut rest = vec!["stenio backlog note".to_string()];
         rest.extend_from_slice(&argv[3..]);
         std::process::exit(backlog::note::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("repair-text")
+    {
+        let mut rest = vec!["stenio backlog repair-text".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::repair_text::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("set-state")
+    {
+        let mut rest = vec!["stenio backlog set-state".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::set_state::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("ghost")
+    {
+        let mut rest = vec!["stenio backlog ghost".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::ghost::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
         && let Some(command @ ("verify" | "adopt")) = argv.get(2).map(String::as_str)
@@ -2184,6 +2225,7 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     match argv.get(1).map(String::as_str) {
+        Some("acl") => std::process::exit(acl::run_cli(&argv[1..])),
         Some("binary-parity") => std::process::exit(parity::run_binary_parity(&argv[1..])),
         Some("drift") => std::process::exit(parity::run_drift(&argv[1..])),
         Some("verify-release") => std::process::exit(verify_release::run_cli(&argv[1..])),
@@ -2197,6 +2239,7 @@ fn main() -> Result<()> {
             std::process::exit(secrets_guard::run_cli(&rest))
         }
         Some("pre-release") => std::process::exit(pre_release::run_cli(&argv[1..])),
+        Some("release-bump") => std::process::exit(release_bump::run_cli(&argv[1..])),
         Some("release-engine") => std::process::exit(release_engine::run_cli(&argv[1..])),
         Some("compare-engines") => {
             let mut rest = vec!["stenio compare-engines".to_string()];
@@ -2627,6 +2670,12 @@ fn main() -> Result<()> {
 
     // ── Self-Test Mode (--self-test) ──────────────────────────────────────
     if args.self_test {
+        // GB-303: every fixture writes under `std::env::temp_dir()`, so the run happens in a
+        // child whose TMPDIR is private to it. The parent removes the tree even when the child
+        // panics, aborts or is signalled.
+        if !selftest_scratch::in_child() {
+            std::process::exit(selftest_scratch::run_isolated(&argv, args.verbose));
+        }
         run_self_tests(&prepared.rules)?;
         return Ok(());
     }

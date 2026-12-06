@@ -80,6 +80,43 @@ fn hit(item: &Item, path: &str, line: usize, snippet: &str, message: String) -> 
     }
 }
 
+/// The rehearsal script of the tree under audit, resolved **inside** `c.root`.
+///
+/// GB-304: `frappe::rehearsal_script` falls back to a bounded search in the root's parent, so a
+/// sibling checkout on the same machine (`miracena-infra/…`, another agent's worktree) supplies the
+/// module list and the verdict changes with what else lives beside the tree. A gate must be a
+/// function of the tree it judges: an explicit `STENIO_FRAPPE_REHEARSAL` (operator input, taken as
+/// given), `[frappe] rehearsal_file`, then the two documented repository positions — never a
+/// discovery walk outside the tree.
+fn rehearsal_script(c: &Ctx) -> Option<PathBuf> {
+    let configured = std::env::var("STENIO_FRAPPE_REHEARSAL")
+        .ok()
+        .into_iter()
+        .chain(c.cfg.rehearsal_file.clone());
+    let mut candidates: Vec<PathBuf> = configured
+        .map(|f| {
+            let p = Path::new(&f);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                c.root.join(p)
+            }
+        })
+        .collect();
+    candidates.push(c.root.join("scripts/rehearse.sh"));
+    candidates.push(c.root.join("compose/frappe/scripts/rehearse.sh"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Names of the modules the rehearsal of THIS tree iterates, or `None` when this tree has no
+/// rehearsal script (GB-304). `None` is not "use the neighbour's list": the caller then judges
+/// every `tests/*.py` that carries half of the contract.
+fn rehearsal_list(c: &Ctx) -> Option<Vec<String>> {
+    let script = rehearsal_script(c)?;
+    let modules = super::rehearsal_modules(&super::read(&script))?;
+    Some(modules.into_iter().map(|(name, _)| name).collect())
+}
+
 /// `(relative path, text)` of the Python modules directly or deeper under `<app>/tests`.
 fn test_modules(c: &Ctx) -> Vec<(String, PathBuf, String)> {
     python_under(c, &c.pkg.join("tests"))

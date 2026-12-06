@@ -250,7 +250,7 @@ fn a_hidden_change_and_a_finished_row_are_refused() -> Fallible {
 }
 
 #[test]
-fn a_done_row_stays_done_outside_a_new_run() -> Fallible {
+fn a_done_row_is_final_except_for_the_receipt_its_worker_owes() -> Fallible {
     let f = Fixture::new("done", &shipped())?;
     let w = f.join()?;
     let run = f.ok(&[
@@ -277,7 +277,11 @@ fn a_done_row_stays_done_outside_a_new_run() -> Fallible {
         "p",
     ])?;
     f.ok(&["run", "close", "--run", &run])?;
-    f.refused(&["claim", "--worker", &w, "row:GB-001"], "row_final")?;
+    // Outside a new run the row is final for another worker; the one that handed it back may
+    // claim it again only to record the missing receipt (hub_proof closes it with one).
+    let other = f.join()?;
+    f.refused(&["claim", "--worker", &other, "row:GB-001"], "row_final")?;
+    f.ok(&["claim", "--worker", &w, "row:GB-001"])?;
     Ok(())
 }
 

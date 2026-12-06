@@ -40,6 +40,24 @@ fn key_exists_in_json(json: &serde_json::Value, key_path: &str) -> bool {
     true
 }
 
+/// Appends every i18n namespace written as `needle` + `<namespace>:` in `content`: `t('privacy:x')`
+/// and `t("privacy:x")` name the same namespace, so the two spellings share one scan.
+fn collect_namespaces(content: &str, needle: &str, namespaces: &mut Vec<String>) {
+    for line in content.lines() {
+        let Some(at) = line.find(needle) else {
+            continue;
+        };
+        let rest = &line[at + needle.len()..];
+        let Some(end) = rest.find(':') else { continue };
+        let name = &rest[..end];
+        let shaped =
+            !name.is_empty() && !name.contains(' ') && !name.contains('(') && !name.contains('/');
+        if shaped && !namespaces.iter().any(|n| n == name) {
+            namespaces.push(name.to_string());
+        }
+    }
+}
+
 pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) -> Vec<Violation> {
     let mut violations = Vec::new();
     let path_str = path.to_string_lossy().to_string();
@@ -739,35 +757,8 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
         if has_prefixed_t {
             // Check if any t('namespace:key') is used
             let mut detected_ns: Vec<String> = Vec::new();
-            for line in content.lines() {
-                if let Some(pos) = line.find("t('") {
-                    let rem = &line[pos + 3..];
-                    if let Some(colon_pos) = rem.find(':') {
-                        let potential_ns = &rem[..colon_pos];
-                        if !potential_ns.contains(' ')
-                            && !potential_ns.contains('(')
-                            && !potential_ns.contains('/')
-                            && !potential_ns.is_empty()
-                            && !detected_ns.contains(&potential_ns.to_string())
-                        {
-                            detected_ns.push(potential_ns.to_string());
-                        }
-                    }
-                }
-                if let Some(pos) = line.find("t(\"") {
-                    let rem = &line[pos + 3..];
-                    if let Some(colon_pos) = rem.find(':') {
-                        let potential_ns = &rem[..colon_pos];
-                        if !potential_ns.contains(' ')
-                            && !potential_ns.contains('(')
-                            && !potential_ns.contains('/')
-                            && !potential_ns.is_empty()
-                            && !detected_ns.contains(&potential_ns.to_string())
-                        {
-                            detected_ns.push(potential_ns.to_string());
-                        }
-                    }
-                }
+            for needle in ["t('", "t(\""] {
+                collect_namespaces(content, needle, &mut detected_ns);
             }
 
             if !detected_ns.is_empty() {

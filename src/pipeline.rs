@@ -89,21 +89,11 @@ pub fn prepare(req: &Request) -> Result<Prepared, String> {
         selectors::check_only(only, &declared_scope, &all_rules)?;
     }
     // A derived repository (third-party fork) keeps what protects its author; the laws that
-    // describe how the author builds their own software do not apply to upstream code.
-    if is(&["fork", "derived"]) {
-        let kept = [
-            "SEC-",
-            "VAULT-",
-            "DOC-",
-            "GOV-LEFTOVER-TEST-ARTIFACTS",
-            "HOMELAB-",
-            "INFRA-",
-        ];
-        rules.retain(|r| kept.iter().any(|p| r.id.starts_with(p)));
-    }
-    // A generated mirror of live configuration: secrets and infrastructure syntax only.
-    if is(&["mirror", "snapshot", "generated"]) {
-        let kept = ["SEC-", "INFRA-", "GOV-LEFTOVER-TEST-ARTIFACTS"];
+    // describe how the author builds their own software do not apply to upstream code. A generated
+    // mirror of live configuration keeps secrets and infrastructure syntax only. One table, owned
+    // by `selectors::scope_keeps`.
+    if is(&["fork", "derived"]) || is(&["mirror", "snapshot", "generated"]) {
+        let kept = selectors::scope_keeps(&declared_scope).unwrap_or_default();
         rules.retain(|r| kept.iter().any(|p| r.id.starts_with(p)));
     }
     Ok(Prepared {
@@ -479,6 +469,37 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         let (messages, found) = hostops::audit(&req.path, hostops_only);
         doc_messages.extend(messages);
         report.violations.extend(found);
+    }
+
+    // ── Live Docker log rotation (LOG-ROTATION-DRIFT, GB-550) ─────────────
+    // A container's LogConfig is fixed when it is created, so neither the compose files nor
+    // `daemon.json` can answer this: only the live host can. The probe applies where the policy is
+    // declared in the tree — a fixture or another repository without the guide stays offline (the
+    // absence of the declaration is not a violation). `--fast` is the git-diff path, a sandbox
+    // cannot see a host, and a host that cannot be read is reported, never judged.
+    let declares_log_policy = req
+        .path
+        .join("mnemocine/guides/docker-log-rotation.md")
+        .is_file()
+        || scan_target.join("guides/docker-log-rotation.md").is_file();
+    let log_drift_only = only_rule.filter(|r| r.eq_ignore_ascii_case(hostops::log_drift::RULE_ID));
+    let in_sandbox = std::env::var_os(crate::isolate::IPC_ENV).is_some();
+    let should_audit_log_drift = log_drift_only.is_some()
+        || (is_homelab_active
+            && declares_log_policy
+            && tag_lower.is_none()
+            && only_rule.is_none()
+            && !req.fast
+            && !in_sandbox);
+    if should_audit_log_drift {
+        let severity = if log_drift_only.is_some() {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        let live = hostops::log_drift::audit_fleet(&hostops::log_drift::DOCKER_HOSTS, severity);
+        doc_messages.extend(live.notes);
+        report.violations.extend(live.violations);
     }
 
     // ── Agent hook fixtures (AGENT-HOOK-FIXTURES-IN-PIPELINE, GB-275) ──────

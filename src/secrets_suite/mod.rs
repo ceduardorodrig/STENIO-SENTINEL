@@ -151,10 +151,6 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
 mod tests {
     #[test]
     fn fixtures_hold() {
-        let bad: Vec<_> = super::self_test_cases()
-            .into_iter()
-            .filter(|(_, ok)| !ok)
-            .collect();
-        assert!(bad.is_empty(), "{bad:?}");
+        crate::testkit::assert_cases(super::self_test_cases());
     }
 }

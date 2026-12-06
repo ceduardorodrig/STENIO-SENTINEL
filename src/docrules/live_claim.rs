@@ -3,7 +3,7 @@
 
 use regex::Regex;
 
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -32,6 +32,8 @@ const CLAIM: &str = r"(?ix)
   | \b (?: production\s+(?:is\s+(?:now\s+|currently\s+)?(?:on|at|running)\s+ | runs\s+ | is\s+)
          | (?:a\s+)?produção\s+(?:está\s+(?:na|no|em)\s+ | roda\s+ | é\s+) )
         [`*]{0,3} (?: rc\d{2,4} | v?\d+\.\d+\.\d+ ) \b";
+
+const UNDATED: &str = "present-tense release claim with no date saying when it was true";
 
 /// Dated when an ISO or `DD/MM/YYYY` date sits on the line, earlier in its paragraph or list
 /// item, or in an enclosing heading.
@@ -65,6 +67,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     ) else {
         return;
     };
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         // A file named after its day is a dated log as a whole.
@@ -74,14 +77,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
         let lines = prose_lines(&content);
         for (at, (idx, line)) in lines.iter().enumerate() {
             if claim.is_match(line) && !dated(&lines, at, &date) {
-                out.push(finding(
-                    &RULE.explain,
-                    Severity::Warning,
-                    ctx.display(&path),
-                    idx + 1,
-                    line,
-                    "present-tense release claim with no date saying when it was true".to_string(),
-                ));
+                report.at(&path, *idx, line, Severity::Warning, UNDATED);
             }
         }
     }

@@ -50,6 +50,17 @@ use serde_json::{Map, Value, json};
 
 pub use selftest::self_test_cases;
 
+/// Reports an error the way every `stenio hub` CLI reports it: one JSON document on `--json`,
+/// the message on stderr otherwise, and the error's own exit code.
+pub fn report_error(err: &HubError, json: bool) -> i32 {
+    if json {
+        println!("{}", err.to_json());
+    } else {
+        eprintln!("{err}");
+    }
+    err.exit_code()
+}
+
 /// Why an operation did not happen.
 #[derive(Debug, Clone)]
 pub enum HubError {

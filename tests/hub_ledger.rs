@@ -459,8 +459,9 @@ fn a_late_hand_back_is_accepted_only_when_nobody_took_the_row() -> Fallible {
         "test output",
     ])?;
     assert_eq!(back["late"], true, "{back}");
-    // A done row is final: it cannot be claimed or handed back again.
-    f.refused(&["claim", "--worker", &w1, "row:GB-001"], "row_final")?;
+    // A done row is final for every other worker, and for its own once a receipt exists.
+    let w2 = f.join("hermes")?;
+    f.refused(&["claim", "--worker", &w2, "row:GB-001"], "row_final")?;
     f.refused(
         &[
             "handback",
@@ -479,6 +480,52 @@ fn a_late_hand_back_is_accepted_only_when_nobody_took_the_row() -> Fallible {
         ],
         "handed_back",
     )?;
+    // Its own worker may claim it once more while the receipt is missing, so closure stays
+    // reachable; `hub_proof` records the receipt and closes the row with it.
+    let again = f.ok(&["claim", "--worker", &w1, "row:GB-001"])?;
+    assert!(
+        again["fence"].as_i64().ok_or("fence")? > fence.parse::<i64>()?,
+        "{again}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_claim_including_a_resource_the_worker_already_holds_succeeds() -> Fallible {
+    let f = Fixture::new("renew")?;
+    let (w1, w2) = (f.join("claude")?, f.join("hermes")?);
+    let first = f.claim(&w1, "backlog:GB:write")?;
+
+    // The same worker repeats one of its own resources: success under the new fence, not `held`.
+    let again = f.ok(&["claim", "--worker", &w1, "row:GB-001", "backlog:GB:write"])?;
+    let fence = again["fence"].as_i64().ok_or("fence")?;
+    assert!(fence > first, "{again}");
+    assert_eq!(
+        again["resources"],
+        json!(["row:GB-001", "backlog:GB:write"]),
+        "{again}"
+    );
+    assert_eq!(again["renewed"], json!(["backlog:GB:write"]), "{again}");
+
+    // The repeated resource moved into this fence: one hand-back ends the row and the queue,
+    // and the ledger replays to exactly the claims it stores.
+    f.ok(&[
+        "handback",
+        "--lesson",
+        "none",
+        "--worker",
+        &w1,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence.to_string(),
+        "--verdict",
+        "partial",
+        "--remaining",
+        "still open",
+    ])?;
+    f.claim(&w2, "backlog:GB:write")?;
+    f.ok(&["audit"])?;
     Ok(())
 }
 
