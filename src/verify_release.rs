@@ -121,6 +121,8 @@ pub enum Cmd {
     ContainerPolicies,
     /// Restart count and last exit of every loaded service unit.
     ServiceHealth,
+    /// Effective start/stop timeouts plus the merged unit chain (`systemctl show` + `cat`).
+    UnitTimeoutChain(String),
     FailedUnits,
     SiteConfig,
     ComposeFile(String),
@@ -186,6 +188,17 @@ impl Cmd {
             Cmd::Sha256(p) => format!("sha256sum {p}"),
             Cmd::ContainerPolicies => "docker ps -aq | xargs -r docker inspect -f '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Status}}|{{.State.ExitCode}}|{{index .Config.Labels \"homelab.restart-exempt\"}}'".to_string(),
             Cmd::ServiceHealth => "systemctl show --no-pager -p Id -p NRestarts -p ExecMainStatus -p ActiveState '*.service'".to_string(),
+            Cmd::UnitTimeoutChain(u) => {
+                if !safe(u, "@/") {
+                    return None;
+                }
+                // `show` is the authoritative effective value (it includes the manager default);
+                // `cat` prints the main file and every drop-in in merge order, which gives the
+                // origin. The markers keep the three blocks apart on one read-only round trip.
+                format!(
+                    "systemctl show -p TimeoutStartUSec -p TimeoutStopUSec {u}; echo '@@@DEFAULT@@@'; systemctl show -p DefaultTimeoutStartUSec -p DefaultTimeoutStopUSec; echo '@@@CAT@@@'; systemctl cat {u}"
+                )
+            }
             Cmd::FailedUnits => {
                 "systemctl list-units --state=failed --all --plain --no-legend --no-pager".to_string()
             }
