@@ -113,6 +113,17 @@ fn run_frappe(req: &Request, config: &SteniocheckConfig) -> Result<Vec<Violation
     Ok(violations)
 }
 
+/// Keeps the findings that name a file the base revision changed. `--diff` judges what changed;
+/// pre-existing findings elsewhere must not turn a one-line edit into a blocked turn.
+fn retain_changed(found: &mut Vec<Violation>, repo: &Path, changed: &[PathBuf]) {
+    found.retain(|v| {
+        changed.iter().any(|c| {
+            let name = c.strip_prefix(repo).unwrap_or(c);
+            Path::new(&v.file_path).ends_with(name)
+        })
+    });
+}
+
 pub fn run(req: &Request) -> Result<Outcome, String> {
     let prepared = prepare(req)?;
     run_prepared(req, prepared)
@@ -565,16 +576,8 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         let mut found = shell::audit(repo);
         found.extend(lockparity::audit(repo));
         if let Some(base) = diff_target {
-            let changed = match gitfiles::changed(repo, base) {
-                Ok(files) => files,
-                Err(e) => return Err(e),
-            };
-            found.retain(|v| {
-                changed.iter().any(|c| {
-                    let name = c.strip_prefix(repo).unwrap_or(c);
-                    Path::new(&v.file_path).ends_with(name)
-                })
-            });
+            let changed = gitfiles::changed(repo, base)?;
+            retain_changed(&mut found, repo, &changed);
         }
         report.violations.extend(found);
     }
@@ -692,6 +695,11 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         .retain(|v| selectors::wanted(v, only_rule));
     report.recount();
 
+    // GB-036: the duplication pass is not a gate-only lens. `--path <dir>` used to answer
+    // "0 ARCH-DRY-DUPLICATION" on the very tree where `--gate --path <dir>` found dozens, so the
+    // same tree had two verdicts. A directory is scanned for duplication in both modes; a single
+    // file keeps the fast path (a DRY pass over one file costs more than the whole scan of it).
+    let dry_target_is_directory = req.path.is_dir();
     if req.gate {
         let integrity = guardian::audit_stenio_integrity(&guardian_src);
         for alert in integrity.tamper_alerts {
@@ -706,7 +714,16 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
                 suggestion: Some("Restore the engine sources and rebuild.".to_string()),
             });
         }
-        let (found, _, _) = dry::scan_dry_directory(&req.path, 6, &dry_whitelist);
+    }
+    if req.gate || dry_target_is_directory {
+        let (mut found, _, _) = dry::scan_dry_directory(&req.path, 6, &dry_whitelist);
+        // `--diff` judges what changed: pre-existing duplication elsewhere must not turn a
+        // one-line edit into a blocked turn. The gate has no diff and judges the whole tree.
+        if let Some(base) = diff_target {
+            let repo = dependabot::repo_root(&req.path, &scan_target);
+            let changed = gitfiles::changed(repo, base)?;
+            retain_changed(&mut found, repo, &changed);
+        }
         report.violations.extend(found);
     }
     report.violations.extend(diagnostics);
