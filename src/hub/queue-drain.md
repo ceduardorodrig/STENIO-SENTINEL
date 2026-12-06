@@ -76,8 +76,9 @@ unavailable.
 ## Coordinator duties
 
 Any worker may coordinate; each duty is a single-holder claim (`backlog:<prefix>:write`,
-`release:<name>`, `repo:<owner/name>`, `deploy:<app>`, `fleet:slot`). Claim a `fleet:slot` before
-starting a sub-agent, and let the sub-agent join with `--parent`.
+`release:<name>`, `merge:<owner/name>#<n>` per pull request, `repo:<owner/name>` only for a tag
+cut, a release, a deploy or a force-push, `deploy:<app>`, `fleet:slot`). Claim a `fleet:slot`
+before starting a sub-agent, and let the sub-agent join with `--parent`.
 
 `run start --path <vault> --rows <IDs> --slots <n>`, then `run show`, `audit --run <id>
 --require-final`, `export --run <id>`, and `run close`.
