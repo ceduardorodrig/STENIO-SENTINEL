@@ -17,6 +17,7 @@ pub mod cli;
 pub mod config;
 pub mod digest;
 pub mod dispatch;
+pub mod doctor;
 pub mod exclusions;
 pub mod grant;
 pub mod grant_cli;

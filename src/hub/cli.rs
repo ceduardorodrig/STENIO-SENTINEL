@@ -1,4 +1,5 @@
-//! `stenio hub ...`. Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable.
+//! `stenio hub ...`. Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable;
+//! `hub doctor` uses 4 when the server rejects the credential.
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -9,8 +10,8 @@ use super::config::{self, Config, WORKER_ENV};
 use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, owner, quota, receipt,
-    remote, route, server, skill, spec, view,
+    HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner, quota,
+    receipt, remote, route, server, skill, spec, view,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -39,7 +40,7 @@ fn delivered(mut joined: Value, harness: &str) -> Value {
 #[command(
     name = "stenio hub",
     about = "Shared work ledger: claims with fenced leases, hand-backs, owner questions and quota",
-    after_help = "Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable.\nLedger: $STENIO_HUB_DB, else $XDG_STATE_HOME/stenio/hub.db. Worker: --worker or $STENIO_HUB_WORKER.\nStart with `stenio hub guide`."
+    after_help = "Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable (hub doctor: 3 not ready, 4 credential rejected).\nLedger: $STENIO_HUB_DB, else $XDG_STATE_HOME/stenio/hub.db. Worker: --worker or $STENIO_HUB_WORKER.\nStart with `stenio hub guide`."
 )]
 struct HubArgs {
     #[arg(long, global = true, help = "Print one JSON document")]
@@ -499,6 +500,14 @@ enum Cmd {
     },
     /// The worker instructions
     Guide,
+    /// Explain the client declaration: keys, token file mode and one authenticated call
+    Doctor {
+        #[arg(
+            long,
+            help = "Declaration to inspect (default: ~/.config/stenio/hub-remote.toml)"
+        )]
+        file: Option<PathBuf>,
+    },
     /// Shared memory: decisions, owner instructions and lessons for every harness
     Memory {
         #[command(subcommand)]
@@ -742,6 +751,9 @@ fn execute(command: Cmd) -> HubResult<Value> {
             Ok(json!({"ok": found.is_empty(), "drift": found}))
         }
         Cmd::Guide => Ok(Value::String(guide())),
+        Cmd::Doctor { .. } => Err(HubError::Usage(
+            "hub doctor does not use the ledger".to_string(),
+        )),
         Cmd::Memory { command } => memory::run(command),
         Cmd::Route(request) => route::run(&request),
         other => {
@@ -1313,9 +1325,9 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 None => Ok(Value::String(text)),
             }
         }
-        Cmd::Guide | Cmd::Serve { .. } | Cmd::Token { .. } => Err(HubError::Usage(
-            "this command does not use the ledger".to_string(),
-        )),
+        Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide | Cmd::Doctor { .. } => Err(
+            HubError::Usage("this command does not use the ledger".to_string()),
+        ),
         // The rest was decided before a ledger was chosen.
         other => before_ledger(&other),
     }
@@ -1394,7 +1406,21 @@ pub fn run_cli(args: &[String]) -> i32 {
             from_hook: true,
         } => return hooks::beat_hook(who.worker.as_deref(), *fence),
         Cmd::Guard => return hooks::guard_hook(),
+        Cmd::Doctor { .. } => {}
         _ => {}
+    }
+    // The doctor reads the declaration itself: the ledger is exactly what may be unreachable.
+    if let Cmd::Doctor { file } = &parsed.command {
+        if let Some(note) = doctor::environment_override() {
+            eprintln!("note: {note}");
+        }
+        let report = doctor::inspect(file.as_deref());
+        if parsed.json {
+            emit(&format!("{}\n", report.document()));
+        } else {
+            emit(&report.text());
+        }
+        return report.exit;
     }
     match execute(parsed.command) {
         Ok(Value::String(text)) => {
