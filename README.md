@@ -243,6 +243,7 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 - `stenio pre-release --repo <app root> --tag vX [--prev vY] [--after-build] [--tagged]` runs the frappe, fork, and custom-rule scopes in parallel and checks `__version__`, tag usage, clean tree, `HEAD = origin/main`, FULL/TEXT-ONLY classification, translated msgids, credential shapes in the diff, Dockerfile `APP_REF`, and the built image marker.
 - `stenio pre-release --repo <this repository> --tag vX [--tagged]` checks the `Cargo.toml` version and tag, then runs every `run:` step of `.github/workflows/ci.yml` locally.
 - `stenio frappe-drift --repo <dir with the Dockerfile> [--runtime-frappe X] (--latest X | --latest-file F | --online)` compares the pinned `BASE_IMAGE` with the newest stable release of the same major and, optionally, with the running image.
+- `stenio frappe-cabal --records <snapshot|-> [--policy <doc>] [--as-of YYYY-MM-DD] [--json]` audits every active cabal inside its mandate against the two tables of `## Cabal requirements` in the governance document (`clients/miracena/plataforma/acesso-por-funcao.md`): the minimum active members of each function it carries, and the function the document gives that cabal. The numbers are read from the document, never from the engine; the snapshot is a Cabal list with the child rows inside, the shape Frappe returns for a document. `MIRACENA-CABAL-SENSITIVE-MIN-MEMBERS` and `MIRACENA-CABAL-MISSING-FUNCTION`, exit `1` on any finding (GB-219).
 
 ### Release Verification & Operations
 
