@@ -296,11 +296,7 @@ fn governing_header(text: &str, id: &str) -> Vec<String> {
     let Some(at) = lines.iter().position(|l| id_of(l).as_deref() == Some(id)) else {
         return Vec::new();
     };
-    let prefix = id
-        .split_once('-')
-        .map(|(p, _)| format!("{p}-"))
-        .unwrap_or_default();
-    let cells_of = super::governing_header(&lines, at, &prefix).unwrap_or_default();
+    let cells_of = super::governing_header(&lines, at, id).unwrap_or_default();
     cells_of.iter().map(|h| h.to_lowercase()).collect()
 }
 
