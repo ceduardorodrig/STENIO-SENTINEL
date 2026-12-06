@@ -232,3 +232,54 @@ fn exemptions_match_exact_paths() -> Fallible {
     assert!(!text.contains("CODE-NO-EMPTY-CATCH"), "{text}");
     Ok(())
 }
+
+/// GB-036: `--path <dir>` and `--gate --path <dir>` judge the same tree with the same duplication
+/// pass. Before the fix the plain scan answered zero on a tree the gate blocked.
+const PLANTED_DUPLICATE: &str = "fn planted() {\n    let alpha = 1;\n    let beta = 2;\n    let gamma = alpha + beta;\n    let delta = gamma * 2;\n    let epsilon = delta - 1;\n    let zeta = epsilon + 3;\n    let eta = zeta * zeta;\n    println!(\"{alpha} {beta} {gamma} {delta} {epsilon} {zeta} {eta}\");\n}\n";
+
+#[test]
+fn a_directory_reports_the_same_duplication_in_scan_and_gate() -> Fallible {
+    let t = Tree::new("gb036-dir")?;
+    t.put(
+        "src/planted.rs",
+        &format!("{PLANTED_DUPLICATE}\n{PLANTED_DUPLICATE}"),
+    )?;
+    t.stage()?;
+    let count = |text: &str| text.matches("[ARCH-DRY-DUPLICATION]").count();
+    let (scan_code, scan) = run(&t.0, &["--path", ".", "--compact"])?;
+    let (gate_code, gate) = run(&t.0, &["--gate", "--path", "."])?;
+    assert!(
+        count(&scan) > 0,
+        "the planted duplicate must be reported by --path:\n{scan}"
+    );
+    assert_eq!(
+        count(&scan),
+        count(&gate),
+        "--path and --gate must agree on the same tree:\nscan:\n{scan}\ngate:\n{gate}"
+    );
+    assert_eq!(scan_code, 1, "{scan}");
+    assert_eq!(gate_code, 1, "{gate}");
+    Ok(())
+}
+
+/// A single file keeps the fast path: the DRY pass is skipped, so a clean file stays fast and
+/// never reports a duplication against itself.
+#[test]
+fn a_single_file_stays_on_the_fast_path_without_false_duplication() -> Fallible {
+    let t = Tree::new("gb036-file")?;
+    t.put("one.rs", "fn one() -> i32 {\n    41 + 1\n}\n")?;
+    t.stage()?;
+    let started = std::time::Instant::now();
+    let (code, text) = run(&t.0, &["--path", "one.rs", "--compact"])?;
+    let elapsed = started.elapsed();
+    assert!(
+        !text.contains("[ARCH-DRY-DUPLICATION]"),
+        "a single file must not grow a duplication finding:\n{text}"
+    );
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "single-file scan took {elapsed:?}"
+    );
+    Ok(())
+}

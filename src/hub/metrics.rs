@@ -199,7 +199,11 @@ fn report_at(events: &[Event], audit: &Path, window_secs: u64, now: i64) -> HubR
             "rows done per quota percent (`stenio hub quota` shows the limits now)"
         ]),
     );
-    out.insert("ok".into(), json!(true));
+    // A report over an empty export counted nothing: that is not a pass.
+    let verdict = if events.is_empty() { "UNKNOWN" } else { "PASS" };
+    out.insert("verdict".into(), json!(verdict));
+    out.insert("examined".into(), json!(events.len()));
+    out.insert("ok".into(), json!(verdict == "PASS"));
     Ok(Value::Object(out))
 }
 
