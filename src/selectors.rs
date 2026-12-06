@@ -178,12 +178,12 @@ pub fn check_only(only: &str, scope: &str, rules: &[Rule]) -> Result<(), String>
     if frappe && !upper.starts_with("FRAPPE-") && !upper.starts_with("LANG-") {
         return Err(format!("--only {only} is not a rule of --scope frappe"));
     }
-    if let Some((_, command)) = ELSEWHERE.iter().find(|(p, _)| upper.starts_with(p)) {
-        if !(frappe && upper.starts_with("FRAPPE-")) {
-            return Err(format!(
-                "--only {only} is not run by this scan, so it would pass unread; use `{command}`"
-            ));
-        }
+    if let Some((_, command)) = ELSEWHERE.iter().find(|(p, _)| upper.starts_with(p))
+        && !(frappe && upper.starts_with("FRAPPE-"))
+    {
+        return Err(format!(
+            "--only {only} is not run by this scan, so it would pass unread; use `{command}`"
+        ));
     }
     Ok(())
 }

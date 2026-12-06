@@ -73,6 +73,10 @@ pub struct Rule {
 }
 
 impl Rule {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one parameter per column of a rule literal in sources.toml; a builder would hide which fields every rule must declare"
+    )]
     pub fn new(
         id: &str,
         tag: &str,
@@ -161,15 +165,15 @@ impl Rule {
         only_rule: Option<&str>,
         ext: &str,
     ) -> bool {
-        if let Some(target) = only_rule {
-            if !self.id.eq_ignore_ascii_case(target) {
-                return false;
-            }
+        if let Some(target) = only_rule
+            && !self.id.eq_ignore_ascii_case(target)
+        {
+            return false;
         }
-        if let Some(tag) = tag_filter {
-            if self.tag != tag {
-                return false;
-            }
+        if let Some(tag) = tag_filter
+            && self.tag != tag
+        {
+            return false;
         }
         self.file_extensions.iter().any(|e| e == ext)
     }

@@ -512,16 +512,17 @@ fn check_compose_file(path_str: &str, content: &str, gpu_consumers: &[String]) -
                     // unless documented as an authorized agent (autoheal, watchtower, dockerproxy).
                     if let Some(volumes) = svc_val.get("volumes").and_then(|v| v.as_sequence()) {
                         for vol in volumes {
-                            if let Some(vol_str) = vol.as_str() {
-                                if vol_str.contains("/var/run/docker.sock") {
-                                    let is_infra_exempt = svc_name == "autoheal"
-                                        || svc_name == "watchtower"
-                                        || svc_name == "dockerproxy"
-                                        || svc_name == "tecnativa-dockerproxy";
-                                    let is_ro = vol_str.ends_with(":ro");
+                            if let Some(vol_str) = vol.as_str()
+                                && vol_str.contains("/var/run/docker.sock")
+                            {
+                                let is_infra_exempt = svc_name == "autoheal"
+                                    || svc_name == "watchtower"
+                                    || svc_name == "dockerproxy"
+                                    || svc_name == "tecnativa-dockerproxy";
+                                let is_ro = vol_str.ends_with(":ro");
 
-                                    if !is_infra_exempt && !is_ro {
-                                        findings.push((
+                                if !is_infra_exempt && !is_ro {
+                                    findings.push((
                                             "SEC-COMPOSE-DOCKER-SOCK-RW",
                                             "Dangerous Read-Write docker.sock Mount",
                                             Severity::Error,
@@ -529,11 +530,8 @@ fn check_compose_file(path_str: &str, content: &str, gpu_consumers: &[String]) -
                                                 "Service '{}' mounts '/var/run/docker.sock' with write privileges. A compromised container gains root-equivalent control over the Docker daemon host.",
                                                 svc_name
                                             ),
-                                            Some(format!(
-                                                "Remove '/var/run/docker.sock' or mount it as read-only ('/var/run/docker.sock:/var/run/docker.sock:ro') and proxy requests through 'dockerproxy'."
-                                            )),
+                                            Some("Remove '/var/run/docker.sock' or mount it as read-only ('/var/run/docker.sock:/var/run/docker.sock:ro') and proxy requests through 'dockerproxy'.".to_string()),
                                         ));
-                                    }
                                 }
                             }
                         }
@@ -704,7 +702,7 @@ pub fn audit_compose_dir(root: &Path, gpu_consumers: &[String]) -> InfraReport {
         report.total_files_scanned += 1;
         report
             .violations
-            .extend(check_compose_file(&path_str, &content, &gpu_consumers));
+            .extend(check_compose_file(&path_str, &content, gpu_consumers));
     }
 
     report
@@ -1300,7 +1298,7 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
     walker.hidden(false).git_ignore(true);
 
     for result in walker.build().flatten() {
-        if !result.file_type().map_or(false, |ft| ft.is_file()) {
+        if !result.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let path = result.into_path();
@@ -1340,36 +1338,39 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                 | "key"
         );
 
-        if is_text_or_config {
-            if let Ok(content) = fs::read_to_string(&path) {
-                // File with .enc.* extension MUST contain SOPS or Age armor
-                let is_sops_encrypted = content.contains("sops:") && content.contains("mac:");
-                let is_age_armored = content.contains("-----BEGIN AGE ENCRYPTED FILE-----");
+        if is_text_or_config && let Ok(content) = fs::read_to_string(&path) {
+            // File with .enc.* extension MUST contain SOPS or Age armor
+            let is_sops_encrypted = content.contains("sops:") && content.contains("mac:");
+            let is_age_armored = content.contains("-----BEGIN AGE ENCRYPTED FILE-----");
 
-                let has_dotenv_sops = crate::guardian::has_sops_dotenv_markers(&content);
-                if file_name.contains(".enc.")
-                    && !is_sops_encrypted
-                    && !has_dotenv_sops
-                    && !is_age_armored
-                {
-                    violations.push(Violation {
-                        rule_id: "SEC-SOPS-UNENCRYPTED".to_string(),
-                        rule_name: ".enc File Missing SOPS/Age Encryption".to_string(),
-                        severity: Severity::Error,
-                        file_path: path_str.clone(),
-                        line_number: 1,
-                        snippet: mask_snippet(content.lines().next().unwrap_or("")),
-                        message: "File with .enc extension does not contain SOPS or Age encrypted header.".to_string(),
-                        suggestion: Some("Encrypt with: sops --encrypt --age <KEY> file > file.enc.yaml".to_string()),
-                    });
-                }
+            let has_dotenv_sops = crate::guardian::has_sops_dotenv_markers(&content);
+            if file_name.contains(".enc.")
+                && !is_sops_encrypted
+                && !has_dotenv_sops
+                && !is_age_armored
+            {
+                violations.push(Violation {
+                    rule_id: "SEC-SOPS-UNENCRYPTED".to_string(),
+                    rule_name: ".enc File Missing SOPS/Age Encryption".to_string(),
+                    severity: Severity::Error,
+                    file_path: path_str.clone(),
+                    line_number: 1,
+                    snippet: mask_snippet(content.lines().next().unwrap_or("")),
+                    message:
+                        "File with .enc extension does not contain SOPS or Age encrypted header."
+                            .to_string(),
+                    suggestion: Some(
+                        "Encrypt with: sops --encrypt --age <KEY> file > file.enc.yaml".to_string(),
+                    ),
+                });
+            }
 
-                // Detects unprotected cleartext private keys
-                if content.contains("-----BEGIN")
-                    && content.contains("PRIVATE KEY-----")
-                    && !is_age_armored
-                {
-                    violations.push(Violation {
+            // Detects unprotected cleartext private keys
+            if content.contains("-----BEGIN")
+                && content.contains("PRIVATE KEY-----")
+                && !is_age_armored
+            {
+                violations.push(Violation {
                         rule_id: "SEC-PRIVATE-KEY-CLEARTEXT".to_string(),
                         rule_name: "Cleartext Private Key Detected".to_string(),
                         severity: Severity::Error,
@@ -1379,22 +1380,21 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                         message: "Unprotected SSH/TLS private key found in repository.".to_string(),
                         suggestion: Some("Move to ~/.ssh/ or store encrypted with sops/age in mnemocine/secrets.enc.env.".to_string()),
                     });
-                }
+            }
 
-                // Literal tokens and passwords in plaintext (outside templates/examples).
-                // Every hit is reported; token shapes also fire on lines the key-name
-                // heuristic cannot see (any file type, comments included).
-                if !path_str.contains(".template")
-                    && !path_str.contains(".example")
-                    && !path_str.contains("templates/")
-                    && !is_age_armored
-                {
-                    violations.extend(plaintext_secret_violations(
-                        &path_str,
-                        &content,
-                        is_sops_encrypted,
-                    ));
-                }
+            // Literal tokens and passwords in plaintext (outside templates/examples).
+            // Every hit is reported; token shapes also fire on lines the key-name
+            // heuristic cannot see (any file type, comments included).
+            if !path_str.contains(".template")
+                && !path_str.contains(".example")
+                && !path_str.contains("templates/")
+                && !is_age_armored
+            {
+                violations.extend(plaintext_secret_violations(
+                    &path_str,
+                    &content,
+                    is_sops_encrypted,
+                ));
             }
         }
 
@@ -1445,12 +1445,12 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                 }
 
                 // ── 4. WordPress Hardening Guard (SEC-WORDPRESS-HARDENING) ────
-                if file_name == "wp-config.php" {
-                    if !content.contains("DISALLOW_FILE_EDIT")
+                if file_name == "wp-config.php"
+                    && (!content.contains("DISALLOW_FILE_EDIT")
                         || content.contains("define('DISALLOW_FILE_EDIT', false)")
-                        || content.contains("define( 'DISALLOW_FILE_EDIT', false )")
-                    {
-                        violations.push(Violation {
+                        || content.contains("define( 'DISALLOW_FILE_EDIT', false )"))
+                {
+                    violations.push(Violation {
                             rule_id: "SEC-WORDPRESS-HARDENING".to_string(),
                             rule_name: "WordPress In-Dashboard File Editing Enabled".to_string(),
                             severity: Severity::Error,
@@ -1460,7 +1460,6 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                             message: "WordPress configuration is missing DISALLOW_FILE_EDIT. In-dashboard file editing allows code execution on compromised admin accounts (Incident 2026-10).".to_string(),
                             suggestion: Some("Add \"define( 'DISALLOW_FILE_EDIT', true );\" to wp-config.php.".to_string()),
                         });
-                    }
                 }
             }
         }
@@ -1468,9 +1467,11 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
         // ── 4. Strict Bash Scripting Practices (INFRA-BASH-STRICT) ───────────
         if file_name.ends_with(".sh") {
             scanned_count += 1;
-            if let Ok(content) = fs::read_to_string(&path) {
-                if !content.contains("set -euo pipefail") && !content.contains("set -e") {
-                    violations.push(Violation {
+            if let Ok(content) = fs::read_to_string(&path)
+                && !content.contains("set -euo pipefail")
+                && !content.contains("set -e")
+            {
+                violations.push(Violation {
                         rule_id: "INFRA-BASH-STRICT".to_string(),
                         rule_name: "Bash Script Missing Strict Mode (set -euo pipefail)".to_string(),
                         severity: Severity::Warning,
@@ -1480,7 +1481,6 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                         message: "Automation scripts in Homelab must contain 'set -euo pipefail' for rapid fail-fast on error.".to_string(),
                         suggestion: Some("Add 'set -euo pipefail' right below the shebang (#!/bin/bash).".to_string()),
                     });
-                }
             }
         }
 
@@ -1541,9 +1541,10 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
     }
 
     // ── 9. Production Static Parity Verification (OPS-STATIC-PARITY) ──────
-    if let Some(parity) = crate::deploy::check_static_parity(root) {
-        if !parity.in_sync {
-            violations.push(Violation {
+    if let Some(parity) = crate::deploy::check_static_parity(root)
+        && !parity.in_sync
+    {
+        violations.push(Violation {
                 rule_id: "OPS-STATIC-PARITY".to_string(),
                 rule_name: "Production Frontend Static Parity Drift".to_string(),
                 severity: Severity::Warning,
@@ -1561,7 +1562,6 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                     ),
                 }),
             });
-        }
     }
 
     // A bundle comparison means nothing when the local build predates its sources (GB-238).
@@ -1572,36 +1572,39 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
     // ── 8. Release Integrity Audit (REL-PKGBUILD-SYNC & REL-TAG-DRIFT) ─────
     let pkgbuild_path = root.join("PKGBUILD");
     let cargo_path = root.join("Cargo.toml");
-    if pkgbuild_path.exists() && cargo_path.exists() {
-        if let (Ok(pkg_content), Ok(cargo_content)) = (
+    if pkgbuild_path.exists()
+        && cargo_path.exists()
+        && let (Ok(pkg_content), Ok(cargo_content)) = (
             fs::read_to_string(&pkgbuild_path),
             fs::read_to_string(&cargo_path),
-        ) {
-            let mut cargo_ver = None;
-            for line in cargo_content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("version = \"") && trimmed.ends_with('"') {
-                    cargo_ver = Some(
-                        trimmed
-                            .trim_start_matches("version = \"")
-                            .trim_end_matches('"'),
-                    );
-                    break;
-                }
+        )
+    {
+        let mut cargo_ver = None;
+        for line in cargo_content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("version = \"") && trimmed.ends_with('"') {
+                cargo_ver = Some(
+                    trimmed
+                        .trim_start_matches("version = \"")
+                        .trim_end_matches('"'),
+                );
+                break;
             }
+        }
 
-            let mut pkg_ver = None;
-            for line in pkg_content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("pkgver=") {
-                    pkg_ver = Some(trimmed.trim_start_matches("pkgver=").trim());
-                    break;
-                }
+        let mut pkg_ver = None;
+        for line in pkg_content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("pkgver=") {
+                pkg_ver = Some(trimmed.trim_start_matches("pkgver=").trim());
+                break;
             }
+        }
 
-            if let (Some(cver), Some(pver)) = (cargo_ver, pkg_ver) {
-                if cver != pver {
-                    violations.push(Violation {
+        if let (Some(cver), Some(pver)) = (cargo_ver, pkg_ver)
+            && cver != pver
+        {
+            violations.push(Violation {
                         rule_id: "REL-PKGBUILD-SYNC".to_string(),
                         rule_name: "Version Mismatch Between Cargo.toml and PKGBUILD".to_string(),
                         severity: Severity::Error,
@@ -1614,8 +1617,6 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                         ),
                         suggestion: Some(format!("Synchronize pkgver={} in PKGBUILD per governance/release-policy.md.", cver)),
                     });
-                }
-            }
         }
     }
 

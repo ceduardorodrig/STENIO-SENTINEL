@@ -30,8 +30,10 @@ jobs:
       - name: Check Formatting (cargo fmt)
         run: cargo fmt --check
 
-      - name: Lint Codebase (cargo clippy)
-        run: cargo clippy --all-targets
+      - name: Lint Codebase (cargo clippy, warnings are errors)
+        # The strict flag is the budget: it was paid in PR chore/clippy-budget (145 -> 0 diagnostics),
+        # so from now on a new warning fails CI instead of hiding in the log.
+        run: cargo clippy --all-targets -- -D warnings
 
       # The unit tests were never a CI step: a race between parallel tests (a sibling-repository search that
       # found another test's fixture) failed 7 local runs in 8 and the CI stayed green (2026-11-09). Verified

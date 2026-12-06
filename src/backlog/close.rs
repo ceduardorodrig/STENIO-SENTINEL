@@ -134,10 +134,10 @@ fn archive_row(
                 for open in ["Status: open.", "Status: in progress.", "Status: blocked."] {
                     text = text.replace(open, "Status: closed.");
                 }
-                if let Some(rec) = from(&["recurrence", "recorrência", "recorrencia"]) {
-                    if rec.chars().any(|c| c.is_ascii_digit()) {
-                        text = format!("{text} Recurrence: {rec}.");
-                    }
+                if let Some(rec) = from(&["recurrence", "recorrência", "recorrencia"])
+                    && rec.chars().any(|c| c.is_ascii_digit())
+                {
+                    text = format!("{text} Recurrence: {rec}.");
                 }
                 format!("{text} Closed {date} ({}): {note}.", item.state)
             }

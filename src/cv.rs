@@ -18,8 +18,6 @@ pub fn audit_curriculum_vitae(root: &Path) -> CvReport {
 
     let cv_root = if root.join("curriculum-vitae").is_dir() {
         root.join("curriculum-vitae")
-    } else if root.ends_with("curriculum-vitae") {
-        root.to_path_buf()
     } else {
         root.to_path_buf()
     };
@@ -57,31 +55,31 @@ pub fn audit_curriculum_vitae(root: &Path) -> CvReport {
     let mut pt_files = HashMap::new();
     let mut en_files = HashMap::new();
 
-    if pt_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&pt_dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(".md") {
-                        scanned_count += 1;
-                        if let Ok(content) = fs::read_to_string(entry.path()) {
-                            pt_files.insert(name.to_string(), content);
-                        }
-                    }
+    if pt_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&pt_dir)
+    {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.ends_with(".md")
+            {
+                scanned_count += 1;
+                if let Ok(content) = fs::read_to_string(entry.path()) {
+                    pt_files.insert(name.to_string(), content);
                 }
             }
         }
     }
 
-    if en_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&en_dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(".md") {
-                        scanned_count += 1;
-                        if let Ok(content) = fs::read_to_string(entry.path()) {
-                            en_files.insert(name.to_string(), content);
-                        }
-                    }
+    if en_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&en_dir)
+    {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.ends_with(".md")
+            {
+                scanned_count += 1;
+                if let Ok(content) = fs::read_to_string(entry.path()) {
+                    en_files.insert(name.to_string(), content);
                 }
             }
         }

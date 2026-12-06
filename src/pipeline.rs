@@ -565,10 +565,7 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         let mut found = shell::audit(repo);
         found.extend(lockparity::audit(repo));
         if let Some(base) = diff_target {
-            let changed = match gitfiles::changed(repo, base) {
-                Ok(files) => files,
-                Err(e) => return Err(e),
-            };
+            let changed = gitfiles::changed(repo, base)?;
             found.retain(|v| {
                 changed.iter().any(|c| {
                     let name = c.strip_prefix(repo).unwrap_or(c);

@@ -37,13 +37,13 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
         catalog_corpus.push_str(&c);
         catalog_corpus.push('\n');
     }
-    if servers_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&servers_dir) {
-            for entry in entries.flatten() {
-                if let Ok(c) = fs::read_to_string(entry.path()) {
-                    catalog_corpus.push_str(&c);
-                    catalog_corpus.push('\n');
-                }
+    if servers_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&servers_dir)
+    {
+        for entry in entries.flatten() {
+            if let Ok(c) = fs::read_to_string(entry.path()) {
+                catalog_corpus.push_str(&c);
+                catalog_corpus.push('\n');
             }
         }
     }
@@ -87,7 +87,7 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
                     .to_string();
 
                 // Rule 1.1: Service documentation must reference the host/server where it runs
-                let is_subdoc = service_path.parent().map_or(false, |p| p != services_dir);
+                let is_subdoc = service_path.parent().is_some_and(|p| p != services_dir);
                 let has_server_field = is_subdoc
                     || content.lines().any(|l| {
                         let tl = l.trim().to_lowercase();
@@ -113,11 +113,10 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
                         let tl = line.trim().to_lowercase();
                         if (tl.contains("servidor") || tl.contains("host") || tl.contains("server"))
                             && tl.contains(':')
+                            && valid_hosts.iter().any(|&vh| tl.contains(vh))
                         {
-                            if valid_hosts.iter().any(|&vh| tl.contains(vh)) {
-                                found_valid = true;
-                                break;
-                            }
+                            found_valid = true;
+                            break;
                         }
                     }
 
@@ -161,33 +160,35 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
     }
 
     // ── 2. Server Audit (Integrity of Service References) ─────────────────────
-    if servers_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&servers_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
-                    total_docs += 1;
-                    let path_display = path
-                        .strip_prefix(repo_root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .to_string();
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        for (idx, line) in content.lines().enumerate() {
-                            if line.contains("services/") && line.contains("](") {
-                                if let Some(start) = line.find("](") {
-                                    let sub = &line[start + 2..];
-                                    if let Some(end) = sub.find(')') {
-                                        let link =
-                                            sub[..end].split('#').next().unwrap_or("").trim();
-                                        if link.ends_with(".md") && !link.starts_with("http") {
-                                            let target_path = if link.starts_with('/') {
-                                                repo_root.join(&link[1..])
-                                            } else {
-                                                path.parent().unwrap_or(repo_root).join(link)
-                                            };
-                                            if !target_path.exists() {
-                                                violations.push(Violation {
+    if servers_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&servers_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                total_docs += 1;
+                let path_display = path
+                    .strip_prefix(repo_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .to_string();
+                if let Ok(content) = fs::read_to_string(&path) {
+                    for (idx, line) in content.lines().enumerate() {
+                        if line.contains("services/")
+                            && line.contains("](")
+                            && let Some(start) = line.find("](")
+                        {
+                            let sub = &line[start + 2..];
+                            if let Some(end) = sub.find(')') {
+                                let link = sub[..end].split('#').next().unwrap_or("").trim();
+                                if link.ends_with(".md") && !link.starts_with("http") {
+                                    let target_path = if let Some(rest) = link.strip_prefix('/') {
+                                        repo_root.join(rest)
+                                    } else {
+                                        path.parent().unwrap_or(repo_root).join(link)
+                                    };
+                                    if !target_path.exists() {
+                                        violations.push(Violation {
                                                     rule_id: "DOC-SERVER-BROKEN-SERVICE-REF".to_string(),
                                                     rule_name: "Non-Existent Service Reference on Server".to_string(),
                                                     severity: Severity::Error,
@@ -197,8 +198,6 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
                                                     message: format!("Server references non-existent service: '{}'.", link),
                                                     suggestion: Some("Create the documentation file in services/ or remove the reference.".to_string()),
                                                 });
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -211,49 +210,50 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
 
     // ── 3. Cold Storage Project Integrity Audit ──────────────────────────────
     let cold_storage_dir = repo_root.join("projects").join("cold-storage");
-    if cold_storage_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&cold_storage_dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().map_or(false, |ft| ft.is_dir()) {
-                    let project_dir = entry.path();
-                    let project_name = entry.file_name().to_string_lossy().to_string();
+    if cold_storage_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&cold_storage_dir)
+    {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                let project_dir = entry.path();
+                let project_name = entry.file_name().to_string_lossy().to_string();
 
-                    let mut has_archive = false;
-                    let mut has_sha256 = false;
-                    let has_manifest = project_dir.join("MANIFEST.md").is_file();
+                let mut has_archive = false;
+                let mut has_sha256 = false;
+                let has_manifest = project_dir.join("MANIFEST.md").is_file();
 
-                    if let Ok(files) = fs::read_dir(&project_dir) {
-                        for f in files.flatten() {
-                            let n = f.file_name().to_string_lossy().to_string();
-                            if n.ends_with(".tar.zst") || n.ends_with(".tar.gz") {
-                                has_archive = true;
-                            }
-                            if n.ends_with(".sha256") {
-                                has_sha256 = true;
-                            }
+                if let Ok(files) = fs::read_dir(&project_dir) {
+                    for f in files.flatten() {
+                        let n = f.file_name().to_string_lossy().to_string();
+                        if n.ends_with(".tar.zst") || n.ends_with(".tar.gz") {
+                            has_archive = true;
+                        }
+                        if n.ends_with(".sha256") {
+                            has_sha256 = true;
                         }
                     }
+                }
 
-                    if !has_archive || !has_sha256 || !has_manifest {
-                        let missing = format!(
-                            "{}{}{}",
-                            if !has_archive {
-                                "[missing tarball] "
-                            } else {
-                                ""
-                            },
-                            if !has_sha256 {
-                                "[missing .sha256] "
-                            } else {
-                                ""
-                            },
-                            if !has_manifest {
-                                "[missing MANIFEST.md] "
-                            } else {
-                                ""
-                            }
-                        );
-                        violations.push(Violation {
+                if !has_archive || !has_sha256 || !has_manifest {
+                    let missing = format!(
+                        "{}{}{}",
+                        if !has_archive {
+                            "[missing tarball] "
+                        } else {
+                            ""
+                        },
+                        if !has_sha256 {
+                            "[missing .sha256] "
+                        } else {
+                            ""
+                        },
+                        if !has_manifest {
+                            "[missing MANIFEST.md] "
+                        } else {
+                            ""
+                        }
+                    );
+                    violations.push(Violation {
                             rule_id: "DOC-COLD-STORAGE-INCOMPLETE".to_string(),
                             rule_name: "Incomplete Cold Storage Project".to_string(),
                             severity: Severity::Error,
@@ -263,7 +263,6 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
                             message: format!("Cold storage for '{}' is incomplete: {}", project_name, missing.trim()),
                             suggestion: Some("Generate compressed archive (.tar.zst), .sha256 checksum, and MANIFEST.md.".to_string()),
                         });
-                    }
                 }
             }
         }
@@ -335,11 +334,12 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
                                     .unwrap_or("")
                                     .trim();
                                 if !link_target.is_empty() && link_target.ends_with(".md") {
-                                    let target_path = if link_target.starts_with('/') {
-                                        repo_root.join(&link_target[1..])
-                                    } else {
-                                        doc_path.parent().unwrap_or(repo_root).join(link_target)
-                                    };
+                                    let target_path =
+                                        if let Some(rest) = link_target.strip_prefix('/') {
+                                            repo_root.join(rest)
+                                        } else {
+                                            doc_path.parent().unwrap_or(repo_root).join(link_target)
+                                        };
                                     if !target_path.exists() {
                                         let err_msg = format!(
                                             "{}: link to '{}' not found",
@@ -454,30 +454,29 @@ pub fn audit_documentation(repo_root: &Path) -> DocAuditResult {
         PathBuf::from("/mnt/NVME_PCI/homelab"),
         PathBuf::from("/home/edu/homelab"),
     ] {
-        if base_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(base_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.join(".git").exists() {
-                        // Also inspect 1-level subdirectories (e.g. sumaenimahub/sumaenima-hub)
-                        if let Ok(subentries) = fs::read_dir(&p) {
-                            for sub in subentries.flatten() {
-                                let sub_p = sub.path();
-                                if sub_p.join(".git").exists() {
-                                    let sub_readme = sub_p.join("README.md");
-                                    if sub_readme.is_file() && !check_targets.contains(&sub_readme)
-                                    {
-                                        check_targets.push(sub_readme);
-                                    }
+        if base_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(base_dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.join(".git").exists() {
+                    // Also inspect 1-level subdirectories (e.g. sumaenimahub/sumaenima-hub)
+                    if let Ok(subentries) = fs::read_dir(&p) {
+                        for sub in subentries.flatten() {
+                            let sub_p = sub.path();
+                            if sub_p.join(".git").exists() {
+                                let sub_readme = sub_p.join("README.md");
+                                if sub_readme.is_file() && !check_targets.contains(&sub_readme) {
+                                    check_targets.push(sub_readme);
                                 }
                             }
                         }
-                        continue;
                     }
-                    let repo_readme = p.join("README.md");
-                    if repo_readme.is_file() && !check_targets.contains(&repo_readme) {
-                        check_targets.push(repo_readme);
-                    }
+                    continue;
+                }
+                let repo_readme = p.join("README.md");
+                if repo_readme.is_file() && !check_targets.contains(&repo_readme) {
+                    check_targets.push(repo_readme);
                 }
             }
         }
@@ -790,7 +789,7 @@ fn collect_md_files(dir: &Path) -> Vec<PathBuf> {
     walker.hidden(true).git_ignore(true).parents(true);
 
     for result in walker.build().flatten() {
-        if !result.file_type().map_or(false, |ft| ft.is_file()) {
+        if !result.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let path = result.into_path();

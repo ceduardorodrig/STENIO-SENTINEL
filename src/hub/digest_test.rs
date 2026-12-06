@@ -131,9 +131,11 @@ pub fn cases() -> Vec<(String, bool)> {
     let (en, priority, counts) = message(&full, "en");
     let (pt, _, _) = message(&full, "pt-BR");
     let quiet = message(&Sources::default(), "en");
-    let mut broken = Sources::default();
-    broken.gate_broken = 2;
-    broken.ledger_problem = Some("hub audit".to_string());
+    let broken = Sources {
+        gate_broken: 2,
+        ledger_problem: Some("hub audit".to_string()),
+        ..Default::default()
+    };
     let broken = message(&broken, "en");
     let mut many = sample();
     for n in 0..200 {

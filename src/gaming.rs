@@ -8,6 +8,7 @@ use std::process::Command;
 ///   - CachyOS wiki  → https://wiki.cachyos.org/configuration/gaming/
 ///   - ArchWiki      → https://wiki.archlinux.org/title/Gaming
 ///   - Hyprland wiki → https://wiki.hypr.land/
+///
 /// Canonized on 21/09/2026 (see mnemocine/guides/hyprland-noctalia-guide.md).
 pub fn run_gaming_health() -> Result<()> {
     crate::baseline::print_banner("StenioKernel — Gaming Health Snapshot (--gaming)");
@@ -242,12 +243,11 @@ fn parse_vidmem_low(content: &str) -> u64 {
     for line in content.lines() {
         let mut tokens = line.split_whitespace();
         while let Some(tok) = tokens.next() {
-            if tok == "vidmem" || tok.ends_with("/vidmem") {
-                if let Some(val_str) = tokens.next() {
-                    if let Ok(val) = val_str.parse::<u64>() {
-                        max_low = max_low.max(val);
-                    }
-                }
+            if (tok == "vidmem" || tok.ends_with("/vidmem"))
+                && let Some(val_str) = tokens.next()
+                && let Ok(val) = val_str.parse::<u64>()
+            {
+                max_low = max_low.max(val);
             }
         }
     }
@@ -271,10 +271,9 @@ fn max_scope_dmem_low(dir: &std::path::Path) -> u64 {
             .and_then(|n| n.to_str())
             .map(|n| n.ends_with(".scope") || n.ends_with(".service"))
             .unwrap_or(false)
+            && let Ok(content) = std::fs::read_to_string(path.join("dmem.low"))
         {
-            if let Ok(content) = std::fs::read_to_string(path.join("dmem.low")) {
-                max_low = max_low.max(parse_vidmem_low(&content));
-            }
+            max_low = max_low.max(parse_vidmem_low(&content));
         }
         max_low = max_low.max(max_scope_dmem_low(&path));
     }

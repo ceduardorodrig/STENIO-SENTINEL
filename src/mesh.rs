@@ -173,43 +173,42 @@ pub fn discover_tailscale_nodes() -> Vec<(DynamicNode, bool)> {
         .args(["status", "--json"])
         .output();
 
-    if let Ok(out) = output {
-        if out.status.success() {
-            if let Ok(status) = serde_json::from_slice::<TailscaleStatus>(&out.stdout) {
-                // 1. Adds local node (Self)
-                if let Some(self_node) = status.self_node {
-                    let name = self_node
-                        .host_name
-                        .unwrap_or_else(|| "localhost".to_string());
-                    let ip = self_node
-                        .tailscale_ips
-                        .and_then(|ips| ips.into_iter().find(|i| !i.contains(':')))
-                        .unwrap_or_else(|| "100.82.51.112".to_string());
-                    let raw_os = self_node.os.unwrap_or_else(|| "linux".to_string());
-                    let node = DynamicNode::from_tailscale(name, ip, &raw_os);
-                    nodes.push((node, true)); // Local always online
-                }
+    if let Ok(out) = output
+        && out.status.success()
+        && let Ok(status) = serde_json::from_slice::<TailscaleStatus>(&out.stdout)
+    {
+        // 1. Adds local node (Self)
+        if let Some(self_node) = status.self_node {
+            let name = self_node
+                .host_name
+                .unwrap_or_else(|| "localhost".to_string());
+            let ip = self_node
+                .tailscale_ips
+                .and_then(|ips| ips.into_iter().find(|i| !i.contains(':')))
+                .unwrap_or_else(|| "100.82.51.112".to_string());
+            let raw_os = self_node.os.unwrap_or_else(|| "linux".to_string());
+            let node = DynamicNode::from_tailscale(name, ip, &raw_os);
+            nodes.push((node, true)); // Local always online
+        }
 
-                // 2. Adds all Tailnet peers dynamically
-                if let Some(peers) = status.peers {
-                    for (_, peer) in peers {
-                        let name = match peer.host_name {
-                            Some(n) => n,
-                            None => continue,
-                        };
-                        let ip = match peer
-                            .tailscale_ips
-                            .and_then(|ips| ips.into_iter().find(|i| !i.contains(':')))
-                        {
-                            Some(ip) => ip,
-                            None => continue,
-                        };
-                        let raw_os = peer.os.unwrap_or_else(|| "linux".to_string());
-                        let is_online = peer.online.unwrap_or(false);
-                        let node = DynamicNode::from_tailscale(name, ip, &raw_os);
-                        nodes.push((node, is_online));
-                    }
-                }
+        // 2. Adds all Tailnet peers dynamically
+        if let Some(peers) = status.peers {
+            for (_, peer) in peers {
+                let name = match peer.host_name {
+                    Some(n) => n,
+                    None => continue,
+                };
+                let ip = match peer
+                    .tailscale_ips
+                    .and_then(|ips| ips.into_iter().find(|i| !i.contains(':')))
+                {
+                    Some(ip) => ip,
+                    None => continue,
+                };
+                let raw_os = peer.os.unwrap_or_else(|| "linux".to_string());
+                let is_online = peer.online.unwrap_or(false);
+                let node = DynamicNode::from_tailscale(name, ip, &raw_os);
+                nodes.push((node, is_online));
             }
         }
     }
@@ -385,10 +384,10 @@ pub fn print_mesh_report(results: &[NodeStatus], total_duration: Duration) {
             os_shell.cyan(),
             res.node.role
         );
-        if let Some(ref err) = res.error_msg {
-            if !res.is_online {
-                println!("                  └── Reason: {}", err.dimmed());
-            }
+        if let Some(ref err) = res.error_msg
+            && !res.is_online
+        {
+            println!("                  └── Reason: {}", err.dimmed());
         }
     }
 

@@ -245,10 +245,10 @@ pub fn is_active_state(state: &str) -> bool {
 
 /// Directory of a queue under `repo_root`, if the audited path contains it.
 fn resolve_queue_dir(repo_root: &Path, q: &Queue) -> Option<PathBuf> {
-    if let Some(req) = &q.requires {
-        if !repo_root.join(req).is_dir() {
-            return None;
-        }
+    if let Some(req) = &q.requires
+        && !repo_root.join(req).is_dir()
+    {
+        return None;
     }
     let dir = repo_root.join(&q.dir);
     if dir.is_dir() {
@@ -1502,7 +1502,7 @@ fn parse_pending(content: &str, prefix: &str) -> Vec<String> {
         let Some(value) = line.trim().strip_prefix("pending:") else {
             continue;
         };
-        for token in value.split(|c: char| c == '[' || c == ']' || c == ',') {
+        for token in value.split(['[', ']', ',']) {
             let candidate = token.trim();
             if extract_id(candidate, prefix).is_some() {
                 ids.push(candidate.to_string());

@@ -9,6 +9,7 @@
 //!      tag only in its step 7b). A rehearsal is
 //!      a line that RUNS rehearse.sh: copying it to the host (`scp`), removing it or running it
 //!      with `--dry-run` rehearses nothing.
+//!
 //! Echo lines (`say`, `note`, `pass`, `fail`, `echo`, `printf`) and comments are not calls.
 
 use regex::Regex;

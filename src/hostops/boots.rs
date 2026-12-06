@@ -109,11 +109,7 @@ pub fn parse_journal_boots(text: &str) -> Vec<JournalBoot> {
 }
 
 /// The journal boot that overlaps `[start, next]` and begins nearest to `start`.
-pub fn journal_boot<'a>(
-    boots: &'a [JournalBoot],
-    start: When,
-    next: When,
-) -> Option<&'a JournalBoot> {
+pub fn journal_boot(boots: &[JournalBoot], start: When, next: When) -> Option<&JournalBoot> {
     let start_us = start.timestamp_micros();
     let next_us = next.timestamp_micros();
     boots

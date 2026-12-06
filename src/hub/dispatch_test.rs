@@ -243,7 +243,8 @@ fn settings_refused(extra: &str, command: &str) -> bool {
 pub fn cases() -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     type Check = fn(&Seen) -> bool;
-    let table: [(&str, fn(&mut Case), Check); 13] = [
+    type Row = (&'static str, fn(&mut Case), Check);
+    let table: [Row; 13] = [
         (
             "a good setup starts one session through the runner, records it and frees the slot",
             |_| {},

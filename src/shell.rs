@@ -76,7 +76,12 @@ fn is_shell(path: &Path) -> bool {
 macro_rules! re {
     ($pat:expr) => {{
         static RE: OnceLock<Option<Regex>> = OnceLock::new();
-        RE.get_or_init(|| Regex::new($pat).ok()).as_ref()
+        #[allow(
+            clippy::regex_creation_in_loops,
+            reason = "the OnceLock above compiles this pattern once per call site, not once per loop iteration"
+        )]
+        let compiled = RE.get_or_init(|| Regex::new($pat).ok()).as_ref();
+        compiled
     }};
 }
 

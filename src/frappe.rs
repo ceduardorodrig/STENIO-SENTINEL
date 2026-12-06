@@ -1121,10 +1121,10 @@ fn desk_js_files(c: &Ctx) -> Vec<PathBuf> {
             Some(c.pkg.join(url)),
             Some(c.root.join(url)),
         ];
-        if let Some(p) = candidates.into_iter().flatten().find(|p| p.is_file()) {
-            if !out.contains(&p) {
-                out.push(p);
-            }
+        if let Some(p) = candidates.into_iter().flatten().find(|p| p.is_file())
+            && !out.contains(&p)
+        {
+            out.push(p);
         }
     }
     out
@@ -2888,10 +2888,7 @@ fn py_except_expr(raw: &[&str], start: usize) -> Option<(String, usize)> {
 /// True when `line` opens an `except` clause (bare, `except X:`, `except*` or `except(`).
 fn py_starts_except(line: &str) -> bool {
     match line.trim_start().strip_prefix("except") {
-        Some(rest) => {
-            rest.is_empty()
-                || rest.starts_with(|ch: char| matches!(ch, ' ' | '\t' | ':' | '(' | '*'))
-        }
+        Some(rest) => rest.is_empty() || rest.starts_with([' ', '\t', ':', '(', '*']),
         None => false,
     }
 }
@@ -2981,10 +2978,11 @@ fn rule_min_syntax(c: &Ctx) -> Vec<Violation> {
             if !py_code_line(line, &mut state) {
                 continue; // inside a triple-quoted string: prose, not code
             }
-            if py_starts_except(line) {
-                if let Some((expr, _)) = py_except_expr(&lines, i) {
-                    if py_bare_tuple(&expr) {
-                        out.push(viol(
+            if py_starts_except(line)
+                && let Some((expr, _)) = py_except_expr(&lines, i)
+                && py_bare_tuple(&expr)
+            {
+                out.push(viol(
                             "FRAPPE-PY-MIN-SYNTAX",
                             &path,
                             i + 1,
@@ -2995,8 +2993,6 @@ fn rule_min_syntax(c: &Ctx) -> Vec<Violation> {
                             ),
                             "Wrap the types in parentheses: `except (A, B):` — the form every Python 3 release accepts.",
                         ));
-                    }
-                }
             }
             if py_maybe_tstring(line) && py_tstring_at(&py_mask_code(line)).is_some() {
                 out.push(viol(
@@ -3246,10 +3242,10 @@ fn py_system_context(lines: &[&str], body: &str, depth: u8) -> bool {
     }
     for line in body.lines() {
         let code = py_strip_comment(line);
-        if let Some(at) = code.find("set_user(") {
-            if code[at..].contains("Administrator") {
-                return true;
-            }
+        if let Some(at) = code.find("set_user(")
+            && code[at..].contains("Administrator")
+        {
+            return true;
         }
     }
     if depth >= 1 {
@@ -3853,15 +3849,15 @@ fn rule_viz_panel(c: &Ctx) -> Vec<Violation> {
         if let Some((_, _, why)) = ORDINAL_SELECTS
             .iter()
             .find(|(d, f, _)| *d == doc && *f == grouped)
+            && let Some(field) = app_field(c, &doc, &grouped).filter(|f| f.fieldtype == "Select")
         {
-            if let Some(field) = app_field(c, &doc, &grouped).filter(|f| f.fieldtype == "Select") {
-                let opts: Vec<&str> = field
-                    .options
-                    .split('\n')
-                    .map(str::trim)
-                    .filter(|o| !o.is_empty())
-                    .collect();
-                out.push(viol(
+            let opts: Vec<&str> = field
+                .options
+                .split('\n')
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+                .collect();
+            out.push(viol(
                     "VIZ-PANEL-SCHEMA",
                     &path,
                     line,
@@ -3874,8 +3870,7 @@ fn rule_viz_panel(c: &Ctx) -> Vec<Violation> {
                         "Draw it as a Bar ordered by the Select order of `{doc}.{grouped}`, or split the process into a board/report instead of a circle."
                     ),
                 ));
-                continue;
-            }
+            continue;
         }
 
         let money = app_field(c, &doc, &measure)

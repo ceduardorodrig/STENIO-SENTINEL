@@ -89,12 +89,9 @@ pub fn find_frontend_dir(root: &Path) -> Option<PathBuf> {
         PathBuf::from("/mnt/NVME_PCI/agentic-ai/sumaenimahub/sumaenima-hub/app/frontend-v2"),
     ];
 
-    for candidate in candidates {
-        if candidate.exists() && candidate.join("package.json").exists() {
-            return Some(candidate);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.exists() && candidate.join("package.json").exists())
 }
 
 /// Audits parity between compiled local bundle and remote edge on Ybyra

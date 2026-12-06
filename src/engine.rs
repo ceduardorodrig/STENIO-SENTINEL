@@ -391,7 +391,7 @@ impl Engine {
         let mut file_paths = Vec::new();
         for result in walker.build() {
             let entry = result?;
-            if entry.file_type().map_or(false, |ft| ft.is_file()) {
+            if entry.file_type().is_some_and(|ft| ft.is_file()) {
                 let path = entry.into_path();
                 if !is_generated_path(root, &path) {
                     file_paths.push(path);
@@ -469,22 +469,23 @@ impl Engine {
         let mut file_violations = Vec::new();
 
         // Directory rules read the nearest configuration: every one of them must parse.
-        if !restricted && path.file_name().is_some_and(|n| n == FILE_NAME) {
-            if let Err(cause) = SteniocheckConfig::parse(&content) {
-                file_violations.push(engine_finding(
-                    CONFIG_INVALID_ID,
-                    "Configuration Not Readable",
-                    &path_str,
-                    format!("configuration error: {cause}"),
-                    "Fix the file: an unreadable configuration switches its rules off.",
-                ));
-            }
+        if !restricted
+            && path.file_name().is_some_and(|n| n == FILE_NAME)
+            && let Err(cause) = SteniocheckConfig::parse(&content)
+        {
+            file_violations.push(engine_finding(
+                CONFIG_INVALID_ID,
+                "Configuration Not Readable",
+                &path_str,
+                format!("configuration error: {cause}"),
+                "Fix the file: an unreadable configuration switches its rules off.",
+            ));
         }
 
         // 1. Specialized Frontend and SEO Rules Audit
         if !restricted
             && (tag_filter.is_none() || tag_filter == Some("frontend") || tag_filter == Some("seo"))
-            && only_rule.map_or(true, |r| {
+            && only_rule.is_none_or(|r| {
                 r.starts_with("FRONT-") || r.starts_with("PERF-") || r.starts_with("SEO-")
             })
         {
@@ -554,53 +555,48 @@ impl Engine {
             }
 
             // Server async runtime rules (Axum/Tokio)
-            if rule.id == "RUST-STRUCTURED-LOGGING"
+            if (rule.id == "RUST-STRUCTURED-LOGGING"
                 || rule.id == "RUST-ASYNC-BLOCKING-CMD"
                 || rule.id == "RUST-NO-SYNC-MUTEX-AWAIT"
                 || rule.id == "RUST-SPAWN-ERROR-HANDLING"
                 || rule.id == "BACKEND-BLOCKING-IO"
                 || rule.id == "BACKEND-NO-PANIC"
-                || rule.id == "BACKEND-NO-HARDCODED-TEXT"
-            {
-                if !path_str.contains("app/server/src/")
+                || rule.id == "BACKEND-NO-HARDCODED-TEXT")
+                && (!path_str.contains("app/server/src/")
                     || path_str.contains("/bin/")
                     || path_str.contains("/tests/")
                     || path_str.ends_with("_test.rs")
-                    || path_str.ends_with("_tests.rs")
-                {
-                    continue;
-                }
+                    || path_str.ends_with("_tests.rs"))
+            {
+                continue;
             }
 
             // Rust best-practice rules that do not apply to tests or build scripts
-            if rule.id == "RUST-NO-UNWRAP"
+            if (rule.id == "RUST-NO-UNWRAP"
                 || rule.id == "RUST-NO-UNBOUNDED-CHANNEL"
                 || rule.id == "RUST-IDIOMATIC-SLICES"
-                || rule.id == "RUST-IDIOMATIC-ARC-CLONE"
-            {
-                if path_str.contains("/tests/")
+                || rule.id == "RUST-IDIOMATIC-ARC-CLONE")
+                && (path_str.contains("/tests/")
                     || path_str.ends_with("_test.rs")
                     || path_str.ends_with("_tests.rs")
                     || path_str.contains("/examples/")
-                    || path_str.contains("/build.rs")
-                {
-                    continue;
-                }
+                    || path_str.contains("/build.rs"))
+            {
+                continue;
             }
 
-            if rule.id == "RUST-CANONICAL-REMOTE" {
-                if path_str.ends_with("/remote.rs") || path_str.ends_with("/src/remote.rs") {
-                    continue;
-                }
+            if rule.id == "RUST-CANONICAL-REMOTE"
+                && (path_str.ends_with("/remote.rs") || path_str.ends_with("/src/remote.rs"))
+            {
+                continue;
             }
 
-            if rule.id == "ARCH-BANNED-MODULES" {
-                if !path_str.contains("sumaenima-hub")
-                    && !path_str.contains("SUMAENIMA-HUB")
-                    && !path_str.contains("/app/")
-                {
-                    continue;
-                }
+            if rule.id == "ARCH-BANNED-MODULES"
+                && !path_str.contains("sumaenima-hub")
+                && !path_str.contains("SUMAENIMA-HUB")
+                && !path_str.contains("/app/")
+            {
+                continue;
             }
 
             let re = &self.compiled_regexes[idx];
@@ -623,19 +619,17 @@ impl Engine {
             };
 
             if rule.must_match {
-                if !re.is_match(&content) {
-                    if !self.whitelist.is_ignored(&path_str, &rule.id, "") {
-                        file_violations.push(Violation {
-                            rule_id: rule.id.clone(),
-                            rule_name: rule.name.clone(),
-                            severity,
-                            file_path: path_str.clone(),
-                            line_number: 1,
-                            snippet: "".to_string(),
-                            message: rule.description.clone(),
-                            suggestion: rule.suggestion.clone(),
-                        });
-                    }
+                if !re.is_match(&content) && !self.whitelist.is_ignored(&path_str, &rule.id, "") {
+                    file_violations.push(Violation {
+                        rule_id: rule.id.clone(),
+                        rule_name: rule.name.clone(),
+                        severity,
+                        file_path: path_str.clone(),
+                        line_number: 1,
+                        snippet: "".to_string(),
+                        message: rule.description.clone(),
+                        suggestion: rule.suggestion.clone(),
+                    });
                 }
             } else {
                 // Fast-reject: if the entire buffer does not contain the pattern, skip line-by-line iteration

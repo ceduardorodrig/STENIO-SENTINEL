@@ -29,6 +29,12 @@ pub mod hygiene;
 pub mod ledger;
 pub mod mcp;
 pub mod memory;
+#[allow(
+    clippy::too_many_arguments,
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    reason = "merge.rs is a GATE-TRUST file an agent may not edit: its grant path stays 8-argument, its one collapsible `if` and its two modulo tests are left exactly as written"
+)]
 pub mod merge;
 pub mod metrics;
 mod notify;

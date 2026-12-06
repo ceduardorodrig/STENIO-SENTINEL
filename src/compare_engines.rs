@@ -335,6 +335,10 @@ impl Default for Clones {
 }
 
 /// Core of the command. Returns the report lines and whether the new engine is safe to ship.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the headless comparison entry point receives the CLI selection as-is: runner, old, new, owners, extra repos, trees, workdir and clones are all independent filters"
+)]
 pub fn compare(
     r: &dyn Runner,
     old: &str,

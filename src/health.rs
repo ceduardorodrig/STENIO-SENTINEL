@@ -253,12 +253,11 @@ fn find_matching_health_file(target_folder: &str) -> Option<std::time::SystemTim
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name == format!("{}-last-ok", prefix) {
-                if let Ok(md) = e.metadata() {
-                    if let Ok(t) = md.modified() {
-                        return Some(t);
-                    }
-                }
+            if name == format!("{}-last-ok", prefix)
+                && let Ok(md) = e.metadata()
+                && let Ok(t) = md.modified()
+            {
+                return Some(t);
             }
         }
     }
@@ -418,26 +417,26 @@ fn check_gpu_health() {
         ])
         .output();
 
-    if let Ok(out) = output {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(first_line) = stdout.lines().next() {
-                let parts = crate::util::csv_fields(first_line);
-                if parts.len() >= 4 {
-                    let name = parts[0];
-                    let driver = parts[1];
-                    let total = parts[2];
-                    let free = parts[3];
-                    println!(
-                        "   {:<30} {} (Driver {}) | VRAM: {} MiB free / {} MiB total",
-                        "NVIDIA GPU".bold(),
-                        name.cyan().bold(),
-                        driver,
-                        free.green().bold(),
-                        total
-                    );
-                    return;
-                }
+    if let Ok(out) = output
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(first_line) = stdout.lines().next() {
+            let parts = crate::util::csv_fields(first_line);
+            if parts.len() >= 4 {
+                let name = parts[0];
+                let driver = parts[1];
+                let total = parts[2];
+                let free = parts[3];
+                println!(
+                    "   {:<30} {} (Driver {}) | VRAM: {} MiB free / {} MiB total",
+                    "NVIDIA GPU".bold(),
+                    name.cyan().bold(),
+                    driver,
+                    free.green().bold(),
+                    total
+                );
+                return;
             }
         }
     }
@@ -509,18 +508,18 @@ pub fn http_get_health(url: &str) -> Option<(bool, u128)> {
 }
 
 fn check_http_service(name: &str, url: &str, role: &str) {
-    if let Some((is_ok, elapsed)) = http_get_health(url) {
-        if is_ok {
-            println!(
-                "   {:<20} {:<6} [{}] - {} ({} ms)",
-                name.bold(),
-                ":9090",
-                role.dimmed(),
-                "ONLINE / HEALTHY".green().bold(),
-                elapsed
-            );
-            return;
-        }
+    if let Some((is_ok, elapsed)) = http_get_health(url)
+        && is_ok
+    {
+        println!(
+            "   {:<20} {:<6} [{}] - {} ({} ms)",
+            name.bold(),
+            ":9090",
+            role.dimmed(),
+            "ONLINE / HEALTHY".green().bold(),
+            elapsed
+        );
+        return;
     }
     println!(
         "   {:<20} {:<6} [{}] - {}",
