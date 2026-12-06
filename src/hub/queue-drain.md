@@ -117,7 +117,18 @@ file and prints the list entry, which holds only its hash (`role = "owner"` may 
 A client declares the server in `~/.config/stenio/hub-remote.toml` (or `/etc/stenio/`):
 
     url = "https://<server name>:<port>"
+    worker = "<worker id>"
     token_file = "~/.config/stenio/hub.token"
+
+`worker` is the id this machine speaks as when a verb needs one (`--worker` and
+`STENIO_HUB_WORKER` still win). `token = "…"` is not a key: the token lives in the file whose path
+`token_file` names, and that file must be mode 0600.
+
+`stenio hub doctor [--file <path>]` says, with the path and line, whether `url`, `worker` and
+`token_file` are present, absent or a typo (naming the right key), checks that the token file
+exists, is 0600 and is not empty without printing it, and makes one authenticated call. Exit 0
+ready; 3 missing, unreadable or unreachable; 4 the server rejected the credential (HTTP 401). Every
+problem carries a fish fix line.
 
 `STENIO_HUB_URL` with `STENIO_HUB_TOKEN_FILE` overrides the files; `STENIO_HUB_DB` still selects a
 local ledger. CLI, stdio MCP, hooks and the backlog writers then use the server. Unreachable or
