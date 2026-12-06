@@ -276,8 +276,9 @@ Configured by the `[frappe]` table of the app's `steniocheck.toml` (no project n
 
 ### Shared Work Ledger (`stenio hub`)
 
-The ledger is a local SQLite file written only by the engine (`$STENIO_HUB_DB`, else `$XDG_STATE_HOME/stenio/hub.db`; refused on network filesystems and synchronised folders). Exit codes: `0` done, `1` refused, `2` usage, `3` ledger unavailable.
+The ledger is a local SQLite file written only by the engine (`$STENIO_HUB_DB`, else `$XDG_STATE_HOME/stenio/hub.db`; refused on network filesystems and synchronised folders). Exit codes: `0` done, `1` refused, `2` usage, `3` ledger unavailable or `UNKNOWN`.
 
+- An audit answers three ways, never two: `PASS N items`, `FAIL N items`, or `UNKNOWN (nothing to verify)` with exit `3`. `hub audit` and `hub metrics` open the ledger read-only (`PRAGMA query_only`) and never create it: a path with no ledger is exit `3` naming the file that was not made. `hub status` prints `counted_from`, the table totals behind its counts, so a count of zero never reads as proof.
 - `stenio hub <command> [--json]`: `join`, `run start|show|close`, `claim`, `beat` (`--from-hook`), `release`, `status`, `event`, `handback`, `ask`/`answer`/`questions`, `backlog`, `quota refresh|put|show`, `audit`, `export`, `guide`. A claim without a row joins a run only by `--run`; `export --run` includes the joins and refusals of its members.
 - Claims are all-or-nothing with one fence per call, leases, and takeover. A row left to expire or handed back `failed` three times is refused until the owner runs `reset-attempts`. `backlog close` and `opportunity add` lock queue directories and refuse while another worker holds `backlog:<prefix>:write`.
 - `stenio hub receipt --row R --tree DIR -- CMD` records commit, tree fingerprint, exit, and output hash; `--stage S --verdict V` records a review stage; `--spec` pins the spec. `stenio hub closable` and `backlog close` refuse a stale, failed, or tree-changing receipt.
