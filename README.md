@@ -572,6 +572,7 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 | `MTU-BUDGET-PRECHECK` | `hostops mtu --need N --iface IF` |
 | `BLOCKLIST-DOMAIN-VERIFY` | `hostops domains --file LIST` |
 | `OPS-STATIC-PARITY-BUILD-AGE` | infrastructure audit and `hostops build-age --dir FE` |
+| `HERMES-RELEASE-TAG-DRIFT` | `hostops hermes-release-tag [--bin PATH]` |
 
 ---
 
