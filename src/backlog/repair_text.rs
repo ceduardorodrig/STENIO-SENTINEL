@@ -14,11 +14,11 @@ use clap::Parser;
 
 use super::close::rows_of;
 use super::integrity::cells;
+use super::merge::{Rewrite, RowOp, Snapshot};
 use super::{
     ARCHIVE_REL, BACKLOG_REL, extract_id, normalize_header, queue_index, registry,
     resolve_queue_dir,
 };
-use crate::opportunity::guarded_write;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -60,17 +60,18 @@ struct RepairArgs {
 /// The computed in-place change of one row.
 #[derive(Clone, Debug)]
 pub struct TextChange {
-    pub path: PathBuf,
-    pub before: String,
-    pub after: String,
+    /// The file as the plan read it, with its fingerprint.
+    pub snapshot: Snapshot,
     /// The Item cell as it was.
     pub old: String,
-    /// The Item cell as it will be written.
+    /// The Item cell as it will be.
     pub new: String,
     /// The whole row after the change.
     pub row: String,
     /// True when the row lives in `backlog-archive.md`.
     pub archived: bool,
+    /// The row's line before the change; the write refuses when it no longer reads so.
+    pub expect: String,
 }
 
 /// The rewritten row inside a buffer of lines.
@@ -79,6 +80,8 @@ struct RowRepair {
     old: String,
     new: String,
     row: String,
+    /// The row's line before the change.
+    expect: String,
 }
 
 /// A value that has to fit one Markdown cell: no separator, no newline, no runs of whitespace.
@@ -146,11 +149,13 @@ fn repair_lines(
     }
     row[item_col] = new.clone();
     let updated_row = format!("| {} |", row.join(" | "));
+    let expect = lines[at].clone();
     lines[at] = updated_row.clone();
     Ok(RowRepair {
         old,
         new,
         row: updated_row,
+        expect,
     })
 }
 
@@ -223,13 +228,12 @@ pub fn plan_repair(
     };
     let repair = repair_lines(&mut lines, &id, &q.prefix, text, by, date)?;
     Ok(TextChange {
-        path,
-        before,
-        after: lines.join("\n"),
+        snapshot: Snapshot::of(&path, before),
         old: repair.old,
         new: repair.new,
         row: repair.row,
         archived,
+        expect: repair.expect,
     })
 }
 
@@ -259,14 +263,21 @@ pub fn run_cli(argv: &[String]) -> i32 {
         a.dry_run,
         || {
             let change = plan_repair(&root, &queue, &a.id, &a.text, &by, &date)?;
-            if !a.dry_run && change.before != change.after {
-                guarded_write(&change.path, &change.before, &change.after)
-                    .map_err(|e| format!("cannot write {}: {e}", change.path.display()))?;
+            if !a.dry_run {
+                let op = RowOp::Replace {
+                    id: a.id.trim().to_uppercase(),
+                    expect: change.expect.clone(),
+                    new: change.row.clone(),
+                };
+                let merged = super::merge::commit(&change.snapshot, &Rewrite::rows(vec![op]))?;
+                if let Some(note) = merged.note() {
+                    println!("{note}");
+                }
             }
-            let files = if change.before != change.after {
-                vec![change.path.clone()]
-            } else {
+            let files = if a.dry_run {
                 Vec::new()
+            } else {
+                vec![change.snapshot.path.clone()]
             };
             Ok((
                 change,
@@ -292,7 +303,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
             println!(
                 "{verb} {} in {} ({place})",
                 a.id.trim().to_uppercase(),
-                change.path.display()
+                change.snapshot.path.display()
             );
             println!("  before: {}", change.old);
             println!("  after:  {}", change.new);
@@ -394,6 +405,18 @@ mod tests {
         dir
     }
 
+    /// The text the write merges into the file, computed the way every write does it.
+    fn written(change: &TextChange, id: &str) -> String {
+        let op = RowOp::Replace {
+            id: id.to_string(),
+            expect: change.expect.clone(),
+            new: change.row.clone(),
+        };
+        super::super::merge::prepare(&change.snapshot, &Rewrite::rows(vec![op]))
+            .map(|m| m.text)
+            .unwrap_or_default()
+    }
+
     #[test]
     fn rewrites_the_item_cell_and_keeps_id_and_state() {
         let dir = seeded("open");
@@ -406,20 +429,17 @@ mod tests {
             "2026-12-05",
         )
         .unwrap_or_else(|e| panic!("plan_repair failed: {e}"));
-        assert_eq!(change.path, dir.0.join("governance/backlog.md"));
+        assert_eq!(change.snapshot.path, dir.0.join("governance/backlog.md"));
         assert!(!change.archived);
         assert_eq!(change.old, "Texto em português");
         assert_eq!(
             change.row,
             "| **GB-575** | Translate the row text; 2026-12-05: text translated to English by hermes | `area.md` | 🟡 | open | test | — |"
         );
-        assert!(
-            change
-                .after
-                .contains("| **GB-576** | Untouched | `area.md` | 🔵 | blocked | test | — |")
-        );
-        assert!(!change.after.contains("português"));
-        assert_eq!(change.after.lines().count(), ACTIVE.lines().count());
+        let after = written(&change, "GB-575");
+        assert!(after.contains("| **GB-576** | Untouched | `area.md` | 🔵 | blocked | test | — |"));
+        assert!(!after.contains("português"));
+        assert_eq!(after.lines().count(), ACTIVE.lines().count());
     }
 
     #[test]
@@ -428,8 +448,12 @@ mod tests {
         let change = plan_repair(&dir.0, "GB", "GB-900", "Old text", "hermes", "2026-12-05")
             .unwrap_or_else(|e| panic!("plan_repair failed: {e}"));
         assert!(change.archived);
-        assert_eq!(change.path, dir.0.join("governance/backlog-archive.md"));
-        assert!(change.after.contains("| resolved | 2026-12-04 | — |"));
+        assert_eq!(
+            change.snapshot.path,
+            dir.0.join("governance/backlog-archive.md")
+        );
+        let after = written(&change, "GB-900");
+        assert!(after.contains("| resolved | 2026-12-04 | — |"));
         assert!(
             change
                 .new

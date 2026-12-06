@@ -1,6 +1,7 @@
 //! `stenio backlog note <ID> --note <text>`: strictly append-only note on an open row in
 //! `backlog.md` under `guard::guarded()` and `outside::refuse_changed()`, without touching
-//! `State` or `Acceptance`.
+//! `State` or `Acceptance`. The write is a row operation merged into the file read inside the
+//! lock, so a row another worker wrote in the meantime survives it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,8 @@ use clap::Parser;
 
 use super::close::{clean_note, rows_of};
 use super::integrity::cells;
+use super::merge::{Rewrite, RowOp, Snapshot};
 use super::{BACKLOG_REL, extract_id, registry, resolve_queue_dir};
-use crate::opportunity::guarded_write;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -38,13 +39,19 @@ struct NoteArgs {
     worker: Option<String>,
 }
 
-/// Computes the updated `backlog.md` content for `id`, returning `(path, before, after, updated_row)`.
-pub fn plan_note(
-    root: &Path,
-    id: &str,
-    note: &str,
-    date: &str,
-) -> Result<(PathBuf, String, String, String), String> {
+/// What a note appends: the row as a row operation, never a whole document to overwrite.
+#[derive(Clone, Debug)]
+pub struct NoteChange {
+    /// The file as the plan read it, with its fingerprint.
+    pub snapshot: Snapshot,
+    /// The row's line as the plan read it; the write refuses when it no longer reads so.
+    pub expect: String,
+    /// The row's line after the note.
+    pub row: String,
+}
+
+/// Computes the row operation that appends `note` to `id`; reads, writes nothing.
+pub fn plan_note(root: &Path, id: &str, note: &str, date: &str) -> Result<NoteChange, String> {
     let id = id.trim().to_uppercase();
     let note = clean_note(note);
     if note.is_empty() {
@@ -59,7 +66,7 @@ pub fn plan_note(
     let apath = dir.join(BACKLOG_REL);
     let before =
         fs::read_to_string(&apath).map_err(|e| format!("cannot read {}: {e}", apath.display()))?;
-    let mut lines: Vec<String> = before.split('\n').map(str::to_string).collect();
+    let lines: Vec<String> = before.split('\n').map(str::to_string).collect();
     let found = rows_of(&lines, &id, &q.prefix);
     let at = match found.as_slice() {
         [one] => *one,
@@ -99,9 +106,11 @@ pub fn plan_note(
     } else {
         format!("{existing}; {entry}")
     };
-    let updated_row = format!("| {} |", row.join(" | "));
-    lines[at] = updated_row.clone();
-    Ok((apath, before, lines.join("\n"), updated_row))
+    Ok(NoteChange {
+        snapshot: Snapshot::of(&apath, before),
+        expect: lines[at].clone(),
+        row: format!("| {} |", row.join(" | ")),
+    })
 }
 
 /// Entry point of `stenio backlog note`. Exit codes: 0 done, 1 refused, 2 usage, 3 ledger unavailable.
@@ -136,18 +145,25 @@ pub fn run_cli(argv: &[String]) -> i32 {
         a.worker.as_deref(),
         a.dry_run,
         || {
-            let (apath, before, after, row) = plan_note(&root, &id, &a.note, &date)?;
-            if !a.dry_run && before != after {
-                guarded_write(&apath, &before, &after)
-                    .map_err(|e| format!("cannot write {}: {e}", apath.display()))?;
+            let change = plan_note(&root, &id, &a.note, &date)?;
+            if !a.dry_run {
+                let op = RowOp::Replace {
+                    id: id.clone(),
+                    expect: change.expect.clone(),
+                    new: change.row.clone(),
+                };
+                let merged = super::merge::commit(&change.snapshot, &Rewrite::rows(vec![op]))?;
+                if let Some(note) = merged.note() {
+                    println!("{note}");
+                }
             }
-            let files = if before != after {
-                vec![apath.clone()]
-            } else {
+            let files = if a.dry_run {
                 Vec::new()
+            } else {
+                vec![change.snapshot.path.clone()]
             };
             Ok((
-                (apath, row),
+                change,
                 crate::hub::guard::Written {
                     rows: vec![id.clone()],
                     files,
@@ -156,10 +172,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         },
     );
     match res {
-        Ok((apath, row)) => {
+        Ok(change) => {
             let verb = if a.dry_run { "would update" } else { "updated" };
-            println!("{verb} {id} in {}", apath.display());
-            println!("  {row}");
+            println!("{verb} {id} in {}", change.snapshot.path.display());
+            println!("  {}", change.row);
             0
         }
         Err(e) => {
@@ -201,13 +217,16 @@ mod tests {
 | GB-999 | Initial description | `doc.md` | 🟡 | open | test | — |\n";
         fs::write(&backlog, initial).ok();
 
-        let (path, _before, after, updated) =
-            plan_note(&dir.0, "gb-999", "checked logs | ok.", "2026-12-03")
-                .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
-        assert_eq!(path, backlog);
-        assert!(updated.contains("Initial description; 2026-12-03: checked logs / ok"));
-        assert!(updated.contains("| open |"));
-        assert!(after.contains(&updated));
+        let change = plan_note(&dir.0, "gb-999", "checked logs | ok.", "2026-12-03")
+            .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
+        assert_eq!(change.snapshot.path, backlog);
+        assert!(
+            change
+                .row
+                .contains("Initial description; 2026-12-03: checked logs / ok")
+        );
+        assert!(change.row.contains("| open |"));
+        assert!(change.expect.contains("Initial description"));
     }
 
     #[test]
@@ -220,11 +239,10 @@ mod tests {
 | GB-998 | Task | `doc.md` | 🟡 | in progress | Must pass | — |\n";
         fs::write(&backlog, initial).ok();
 
-        let (_path, _before, _after, updated) =
-            plan_note(&dir.0, "GB-998", "first note", "2026-12-03")
-                .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
+        let change = plan_note(&dir.0, "GB-998", "first note", "2026-12-03")
+            .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
         assert_eq!(
-            updated,
+            change.row,
             "| GB-998 | Task | `doc.md` | 🟡 | in progress | Must pass | 2026-12-03: first note |"
         );
     }
