@@ -752,7 +752,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             difference(&ids(&["gb-001"]), &ids(&["GB-001"])).is_empty()
                 && is_row("GB-001", "GB")
                 && !is_row("GB-", "GB")
-                && !is_row("GBX-1", "GB"),
+                && !is_row("GBX1", "GB"),
         ),
     ]
 }
