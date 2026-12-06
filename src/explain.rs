@@ -312,6 +312,17 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
         remediation: "Route the workload through hl-infer (POST /v1/jobs for a VRAM lease, POST /v1/jobs/{id}/release when done) instead of claiming the device directly, or document the service as a consumer in mnemocine/services/hl-infer.md.",
     },
     RuleExplanation {
+        id: "HOMELAB-LLM-GATEWAY",
+        name: "LLM Call Outside the Centralized Gateway",
+        severity: "WARN",
+        tag: "homelab",
+        summary: "A compose service, systemd unit or shell script that names an external LLM provider endpoint (api.openai.com, api.anthropic.com, openrouter.ai, opencode.ai and peers), or consumes a model without being declared, must go through the declared gateway (hl-infer / stenio-hub). The only workloads allowed to name a provider are the gateways themselves.",
+        rationale: "The owner's paid provider quota is interactive use: automation must not spend it (governance/opencode-models.md, Golden Rule). Before this rule nothing stopped a service, a unit or a one-off script from calling a vendor with a copy of the key, so spend was decided by whichever agent wrote the file instead of by the gateway that arbitrates it. The rule mirrors HOMELAB-GPU-UNIFIED: one entry point, an allowlist in a data file, and no engine change to register a consumer. A declaration does not license a direct call — it only says the workload may consume the gateway.",
+        bad_example: "services:\n  rogue-worker:\n    image: rogue-worker:latest\n    environment:\n      - OPENAI_API_KEY=${ROGUE_KEY}\n      - LLM_URL=https://api.openai.com/v1/chat/completions",
+        good_example: "services:\n  steniobot:\n    image: steniobot:latest\n    environment:\n      - HL_INFER_URL=http://hl-infer:9095\n    # 'steniobot' is declared in mnemocine/network/llm-consumers.txt\n  hl-infer:\n    image: hl-infer:local   # the gateway: it owns the provider credential",
+        remediation: "Route the call through the declared gateway (hl-infer / stenio-hub) and keep the provider credential there. A workload that only consumes the gateway is declared with one line in mnemocine/network/llm-consumers.txt (a data edit, never an engine change); the engine falls back to a built-in list only when that file is missing.",
+    },
+    RuleExplanation {
         id: "HOMELAB-NAMING-SERVICE",
         name: "Service Missing hl- Prefix",
         severity: "WARN",
