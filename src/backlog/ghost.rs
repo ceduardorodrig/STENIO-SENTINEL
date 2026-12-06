@@ -18,10 +18,31 @@
 //! Class and date are read from the row itself (a `Classe:`/`Class:` field, a `[X]` marker or a
 //! `Classe` column; the oldest `YYYY-MM-DD` of the Origin cell). A row with no date has no age,
 //! and a row with no age is never closed: the detector cannot invent the proof it was asked for.
+//!
+//! # Two proofs of completion (GB-695)
+//!
+//! Existence was the only question this command asked, and on a queue written from a git
+//! repository it answered `no-object` for most rows: the object of a row is often a pull request
+//! or a commit, not a rule. Two deterministic detectors answer the question a human answers by
+//! reading `git log`:
+//!
+//! * `merged-on-main` — the repository's history proves the row's work landed. Three shapes count,
+//!   all local (`git merge-base --is-ancestor`, `git log`):
+//!   1. a pull request or commit the row cites as its fix (`fixed in`, `merged in`, `landed in`,
+//!      `shipped in`, `resolved by`, …) that is merged on `origin/main`;
+//!   2. a commit on `origin/main` whose subject ends with the row id (`… (GB-642)`) or whose body
+//!      closes it (`Closes GB-642`) — the provenance convention of this repository;
+//!   3. nothing else. A commit merely *mentioned* by a row (a version, an incident) is not proof.
+//! * `stale-file-ref` — the row cites `path:line` and every base that holds the parent directory
+//!   proves the file gone. A bare file name is not a locator and is never judged.
+//!
+//! Rule ids are matched against [`crate::registry::IDS`], the same list `stenio --explain`
+//! answers: a repository name (`STENIO-SENTINEL`) or a token (`HMAC-SHA256`, `TEXT-ONLY`) is not a
+//! rule, and a row that mentions one is not a row about a missing rule.
 
 use clap::Parser;
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -42,6 +63,10 @@ pub enum Kind {
     File,
     Service,
     Host,
+    /// A pull request cited as the row's fix.
+    Pull,
+    /// A commit cited as the row's fix, or naming the row.
+    Commit,
     None,
 }
 
@@ -53,6 +78,8 @@ impl Kind {
             Kind::File => "file",
             Kind::Service => "service",
             Kind::Host => "host",
+            Kind::Pull => "pull",
+            Kind::Commit => "commit",
             Kind::None => "none",
         }
     }
@@ -88,6 +115,10 @@ pub enum Verdict {
     Obsolete,
     /// Missing object, no class at all, age ≥ 7 days: the SLA's own definition.
     ObsoleteUnclassed,
+    /// The row's cited fix is merged on `origin/main`: work already shipped.
+    MergedOnMain,
+    /// The row cites `path:line` and the file is gone from every base that could hold it.
+    StaleFileRef,
     /// Present class (`R`/`D`/`J`/`O`/`S`), or too young, or no date to prove the age.
     Keep,
     /// No probe could answer; never closable.
@@ -103,6 +134,8 @@ impl Verdict {
             Verdict::Pending => "pending",
             Verdict::Obsolete => "obsolete",
             Verdict::ObsoleteUnclassed => "obsolete-unclassed",
+            Verdict::MergedOnMain => "merged-on-main",
+            Verdict::StaleFileRef => "stale-file-ref",
             Verdict::Keep => "keep",
             Verdict::Unproven => "unproven",
             Verdict::NoObject => "no-object",
@@ -110,7 +143,13 @@ impl Verdict {
     }
 
     pub fn closable(self) -> bool {
-        matches!(self, Verdict::Obsolete | Verdict::ObsoleteUnclassed)
+        matches!(
+            self,
+            Verdict::Obsolete
+                | Verdict::ObsoleteUnclassed
+                | Verdict::MergedOnMain
+                | Verdict::StaleFileRef
+        )
     }
 }
 
@@ -148,18 +187,58 @@ impl Finding {
 
     /// The exact command that closes this row, so the owner never has to assemble flags by hand.
     pub fn close_command(&self, root: &Path, today: &str) -> String {
+        let note = match self.verdict {
+            Verdict::MergedOnMain => format!("done: {} [{}]", self.proof, self.object),
+            Verdict::StaleFileRef => {
+                format!("obsolete: cited file missing [{}]", self.proof)
+            }
+            _ => format!(
+                "obsolete: {} ({}) proved absent [{}]; age {}d",
+                self.object,
+                self.kind.as_str(),
+                self.proof,
+                self.age_days
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "?".into())
+            ),
+        };
         format!(
-            "stenio backlog close {} --state discarded --date {today} \
-             --note \"obsolete: {} ({}) proved absent [{}]; age {}d\" --path {}",
+            "stenio backlog close {} --state discarded --date {today} --note \"{}\" --path {}",
             self.id,
-            self.object,
-            self.kind.as_str(),
-            self.proof.replace('"', "'"),
-            self.age_days
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| "?".into()),
+            note.replace('"', "'"),
             root.display()
         )
+    }
+}
+
+/// A git checkout the detectors may read: `origin/main` is the reference branch of the ghost.
+#[derive(Clone, Debug)]
+pub struct Repo {
+    pub root: PathBuf,
+    pub label: String,
+}
+
+impl Repo {
+    /// Opens `root` if it is (inside) a git checkout, naming it by the repository, not the
+    /// worktree: a ghost run from a linked worktree must still say `STENIO-SENTINEL`.
+    pub fn open(root: &Path) -> Option<Repo> {
+        let inside = git(root, &["rev-parse", "--is-inside-work-tree"])?;
+        if inside.trim() != "true" {
+            return None;
+        }
+        let top = git(root, &["rev-parse", "--show-toplevel"])?;
+        let top = PathBuf::from(top.trim());
+        let label = git(&top, &["config", "--get", "remote.origin.url"])
+            .map(|url| url.trim().trim_end_matches(".git").to_string())
+            .and_then(|url| {
+                url.rsplit(['/', ':'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| top.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| top.display().to_string());
+        Some(Repo { root: top, label })
     }
 }
 
@@ -172,6 +251,10 @@ pub struct Facts {
     /// Every `.rs` of the engine, concatenated once: a rule id or a flag literal is proved by
     /// one `contains`, not by 300 file reads.
     pub engine_text: Option<String>,
+    /// Git checkouts whose `origin/main` proves a row's fix landed.
+    pub repos: Vec<Repo>,
+    /// Row id → (commit on `origin/main`, checkout) that names it, read once per checkout.
+    pub named: BTreeMap<String, (String, String)>,
     /// True when the service list came from a live Docker/systemd probe (not a snapshot file).
     pub live: bool,
 }
@@ -186,13 +269,16 @@ struct FactsFile {
 
 impl Facts {
     /// Reads the live world: containers, units, host headings and the engine source.
-    pub fn gather(root: &Path, engine: Option<&Path>) -> Facts {
+    pub fn gather(root: &Path, engine: Option<&Path>, repos: &[PathBuf]) -> Facts {
         let engine_src = engine
             .map(Path::to_path_buf)
             .or_else(|| find_engine_src(root));
+        let repos = discover_repos(repos);
         let mut facts = Facts {
             engine_text: engine_src.as_deref().map(read_source),
             engine_src,
+            named: provenance_of(&repos),
+            repos,
             ..Facts::default()
         };
         facts.services.extend(docker_names());
@@ -214,9 +300,170 @@ impl Facts {
             hosts: parsed.hosts.into_iter().collect(),
             engine_src: None,
             engine_text: None,
+            repos: Vec::new(),
+            named: BTreeMap::new(),
             live: false,
         })
     }
+}
+
+/// The checkouts to judge: what `--repo` names, or the checkout holding the current directory.
+/// A vault is not a git repository, so the default keeps the command useful without flags when it
+/// is run from an engine checkout; when no checkout is found the detector says `unproven`.
+fn discover_repos(explicit: &[PathBuf]) -> Vec<Repo> {
+    if !explicit.is_empty() {
+        return explicit.iter().filter_map(|p| Repo::open(p)).collect();
+    }
+    match std::env::current_dir()
+        .ok()
+        .and_then(|cwd| Repo::open(&cwd))
+    {
+        Some(repo) => vec![repo],
+        None => Vec::new(),
+    }
+}
+
+/// The provenance index of every checkout, merged: a row named by a commit is done, and the
+/// first checkout that names it supplies the evidence.
+fn provenance_of(repos: &[Repo]) -> BTreeMap<String, (String, String)> {
+    let mut named = BTreeMap::new();
+    for repo in repos {
+        for (id, sha) in provenance_map(repo) {
+            named.entry(id).or_insert_with(|| (sha, repo.label.clone()));
+        }
+    }
+    named
+}
+
+/// Runs git in `root` and returns stdout only when the command succeeded. `None` is the detector's
+/// `unproven`: no checkout, no `origin/main`, no such object.
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn resolves(repo: &Repo, sha: &str) -> bool {
+    git(
+        &repo.root,
+        &["cat-file", "-e", &format!("{sha}^{{commit}}")],
+    )
+    .is_some()
+}
+
+/// The local ancestry check: the commit is reachable from `origin/main`, so its work shipped.
+fn on_main(repo: &Repo, sha: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo.root)
+        .args(["merge-base", "--is-ancestor", sha, "origin/main"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// The merge commit of pull request `n` on `origin/main`, if it is there.
+fn merged_pull(repo: &Repo, n: u32) -> Option<String> {
+    let needle = format!("Merge pull request #{n} ");
+    let log = git(
+        &repo.root,
+        &[
+            "log",
+            "origin/main",
+            "--merges",
+            "--fixed-strings",
+            &format!("--grep={needle}"),
+            "--format=%H",
+        ],
+    )?;
+    log.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .filter(|sha| on_main(repo, sha))
+        .map(str::to_string)
+}
+
+/// A commit on `origin/main` that carries a row id as its provenance, indexed once per run:
+/// `… (GB-642)` in the subject, or `Closes GB-642`/`Fixes GB-642`/`Resolved GB-642` in the body.
+fn provenance_map(repo: &Repo) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(log) = git(
+        &repo.root,
+        &["log", "origin/main", "--format=%H%x1f%s%x1f%b%x1e"],
+    ) else {
+        return map;
+    };
+    for record in log.split('\x1e') {
+        let mut fields = record.trim_start_matches(['\n', '\u{1f}']).split('\x1f');
+        let Some(sha) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let subject = fields.next().unwrap_or_default();
+        let body = fields.next().unwrap_or_default();
+        for id in subject_ids(subject) {
+            map.insert(id, sha.to_string());
+        }
+        for id in body_close_ids(body) {
+            map.entry(id).or_insert_with(|| sha.to_string());
+        }
+    }
+    map
+}
+
+/// The ids of the trailing parenthesised group of a commit subject: `(GB-311/312)` names both.
+fn subject_ids(subject: &str) -> Vec<String> {
+    let Some((_, tail)) = subject.rsplit_once('(') else {
+        return Vec::new();
+    };
+    let Some(group) = tail.strip_suffix(')') else {
+        return Vec::new();
+    };
+    group
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|token| queue_id(token))
+        .map(str::to_string)
+        .collect()
+}
+
+fn queue_id(token: &str) -> bool {
+    let Some((prefix, number)) = token.split_once('-') else {
+        return false;
+    };
+    prefix.len() == 2
+        && prefix.chars().all(|c| c.is_ascii_uppercase())
+        && number.len() == 3
+        && number.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The ids a commit body claims to close.
+fn body_close_ids(body: &str) -> Vec<String> {
+    [
+        "closes ",
+        "closed ",
+        "fixes ",
+        "fixed ",
+        "resolves ",
+        "resolved ",
+    ]
+    .iter()
+    .flat_map(|verb| {
+        body.match_indices(verb).filter_map(|(pos, _)| {
+            let tail = &body[pos + verb.len()..];
+            let token: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            queue_id(&token).then_some(token)
+        })
+    })
+    .collect()
 }
 
 /// Names of the containers this host knows, running or stopped (a stopped container still exists).
@@ -393,10 +640,28 @@ fn rule_like(token: &str) -> bool {
     })
 }
 
+/// A token is a rule only when the registry answers for it: the same list `stenio --explain`
+/// reads. A repository (`STENIO-SENTINEL`), an algorithm (`HMAC-SHA256`) and a flag (`TEXT-ONLY`)
+/// share the shape of a rule id and are not rules.
+fn rule_id(token: &str) -> bool {
+    crate::registry::IDS.contains(&token) || crate::explain::get_explanation(token).is_some()
+}
+
 fn rule_token(text: &str) -> Option<String> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-        .find(|t| rule_like(t))
+        .find(|t| rule_like(t) && rule_id(t))
         .map(str::to_string)
+}
+
+/// The rule a row asks to be built: `**Stenio: NO-SUCH-RULE.**`. It is deliberately *not* resolved
+/// against the registry — the row names the rule it wants — and it is never closable.
+fn proposed_rule(item: &str) -> Option<String> {
+    let start = item.find("Stenio: ")? + "Stenio: ".len();
+    let token: String = item[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    (rule_like(&token) && !rule_id(&token)).then_some(token)
 }
 
 /// A token is a path only when it ends in a known extension or in `/`. Prose is full of slashes
@@ -501,6 +766,9 @@ pub fn object_of(item: &str, origin: &str) -> (Kind, String) {
     if let Some(token) = rule_token(item) {
         return (Kind::Rule, token);
     }
+    if let Some(token) = proposed_rule(item) {
+        return (Kind::Rule, token);
+    }
     if let Some(token) = path_token(&full) {
         return (Kind::File, token);
     }
@@ -557,30 +825,21 @@ fn age_of(item: &str, origin: &str, today: chrono::NaiveDate) -> Option<i64> {
 fn probe(kind: Kind, object: &str, facts: &Facts, bases: &[PathBuf]) -> (Existence, String) {
     match kind {
         Kind::Rule => {
-            if crate::explain::get_explanation(object).is_some() {
+            if crate::registry::IDS.contains(&object) {
                 return (
                     Existence::Yes,
-                    format!(
-                        "rule {object} in the compiled catalogue (`stenio --explain {object}`)"
-                    ),
-                );
-            }
-            if let Some(src) = &facts.engine_src
-                && facts
-                    .engine_text
-                    .as_deref()
-                    .is_some_and(|t| t.contains(object))
-            {
-                return (
-                    Existence::Yes,
-                    format!("rule {object} cited in {}", src.display()),
+                    format!("rule {object} in the compiled registry (`stenio --explain {object}`)"),
                 );
             }
             (
                 Existence::No,
-                format!("no rule {object} in the catalogue or the engine source"),
+                format!("no rule {object} in the registry (`stenio --explain` does not answer)"),
             )
         }
+        Kind::Pull | Kind::Commit => (
+            Existence::Unproven,
+            "a reference is judged by its merge on origin/main".into(),
+        ),
         Kind::Command => {
             let Some(src) = &facts.engine_src else {
                 return (
@@ -711,9 +970,18 @@ pub fn decide(kind: Kind, exists: Existence, class: Option<char>, age: Option<i6
     if kind == Kind::None {
         return Verdict::NoObject;
     }
+    if matches!(kind, Kind::Pull | Kind::Commit) {
+        return match exists {
+            Existence::Yes => Verdict::Alive,
+            _ => Verdict::Unproven,
+        };
+    }
     match exists {
         Existence::Yes => Verdict::Alive,
         Existence::Unproven => Verdict::Unproven,
+        // A rule or a subcommand that is absent is what the row asks for: a request, never a
+        // ghost, whatever class the row carries (a class `X` request is still a request).
+        Existence::No if matches!(kind, Kind::Rule | Kind::Command) => Verdict::Pending,
         Existence::No => match class {
             Some('X') => {
                 if age.is_some_and(|a| a >= MIN_AGE_DAYS) {
@@ -722,16 +990,13 @@ pub fn decide(kind: Kind, exists: Existence, class: Option<char>, age: Option<i6
                     Verdict::Keep
                 }
             }
-            None => match kind {
-                Kind::Rule | Kind::Command => Verdict::Pending,
-                _ => {
-                    if age.is_some_and(|a| a >= MIN_AGE_DAYS) {
-                        Verdict::ObsoleteUnclassed
-                    } else {
-                        Verdict::Keep
-                    }
+            None => {
+                if age.is_some_and(|a| a >= MIN_AGE_DAYS) {
+                    Verdict::ObsoleteUnclassed
+                } else {
+                    Verdict::Keep
                 }
-            },
+            }
             Some(_) => Verdict::Keep,
         },
     }
@@ -753,11 +1018,12 @@ pub fn audit(
             continue;
         };
         let prefix = format!("{}-", queue.prefix);
-        let bases = vec![
+        let mut bases = vec![
             root.to_path_buf(),
             queue.dir.clone(),
             root.join("mnemocine"),
         ];
+        bases.extend(facts.repos.iter().map(|r| r.root.clone()));
         let mut columns: Option<Columns> = None;
         for (idx, line) in text.lines().enumerate() {
             let cells = split_row(line);
@@ -793,9 +1059,32 @@ pub fn audit(
                 .unwrap_or_default();
             let class = class_of(&cells, cols);
             let age = age_of(&item, &origin, today);
-            let (kind, object) = object_of(&item, &origin);
-            let (exists, proof) = probe(kind, &object, facts, &bases);
-            let verdict = decide(kind, exists, class, age);
+            let claim = format!("{item} {origin}");
+            let merged = if claims_still_open(&claim) {
+                None
+            } else {
+                merged_evidence(&id, &claim, &facts.repos, &facts.named)
+            };
+            let (kind, object, exists, proof, verdict) = if let Some((kind, object, proof)) = merged
+            {
+                (kind, object, Existence::Yes, proof, Verdict::MergedOnMain)
+            } else if age.is_some_and(|a| a >= MIN_AGE_DAYS)
+                && let Some(proof) = stale_file(&claim, &facts.repos)
+            {
+                let reserved = object_of(&item, &origin);
+                (
+                    reserved.0,
+                    reserved.1,
+                    Existence::No,
+                    proof,
+                    Verdict::StaleFileRef,
+                )
+            } else {
+                let (kind, object) = object_of(&item, &origin);
+                let (exists, proof) = probe(kind, &object, facts, &bases);
+                let verdict = decide(kind, exists, class, age);
+                (kind, object, exists, proof, verdict)
+            };
             findings.push(Finding {
                 id,
                 class,
@@ -812,6 +1101,246 @@ pub fn audit(
     findings
 }
 
+// ── Completion detectors: the fix is on main, the file is gone ─────────────────────────────
+
+/// A reference a row cites.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reference {
+    Commit(String),
+    Pull(u32),
+}
+
+/// The phrases that claim a reference as the fix. A row that only *measures* a commit (`at engine
+/// 5916da0`, `on Hub fcabe5c`) does not claim it, and is not closed by it.
+const FIX_MARKERS: [&str; 15] = [
+    "fixed in",
+    "fixed by",
+    "fixed on",
+    "fix in",
+    "fixed at",
+    "merged in",
+    "merged as",
+    "merged by",
+    "landed in",
+    "landed as",
+    "shipped in",
+    "resolved in",
+    "resolved by",
+    "closed by",
+    "done in",
+];
+
+fn is_sha(token: &str) -> bool {
+    let len = token.len();
+    (7..=40).contains(&len)
+        && token
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        && token.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The first reference in `text`, with the byte offset where it starts.
+fn first_reference(text: &str) -> Option<(Reference, usize)> {
+    for (pos, _) in text.char_indices() {
+        let rest = &text[pos..];
+        let previous = text[..pos].chars().next_back();
+        if previous.is_some_and(is_word_char) {
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("pull/") {
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                return Some((Reference::Pull(n), pos));
+            }
+        }
+        if let Some(after) = rest.strip_prefix("PR") {
+            let after = after.trim_start_matches([' ', '#']);
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty()
+                && let Ok(n) = digits.parse::<u32>()
+            {
+                return Some((Reference::Pull(n), pos));
+            }
+        }
+        let token: String = rest.chars().take_while(|c| is_word_char(*c)).collect();
+        if is_sha(&token) {
+            return Some((Reference::Commit(token), pos));
+        }
+    }
+    None
+}
+
+/// Words that may stand between the fix marker and the reference: `fixed in STENIO-SENTINEL PR
+/// #82` is the same claim as `fixed in PR #82`, while `merged in 5.8.1 (PR #76)` is a different
+/// row's release — the version is not a filler word.
+const REF_FILLERS: [&str; 8] = [
+    "the", "pr", "pull", "request", "commit", "merge", "head", "sha",
+];
+
+/// True when everything between the marker and the reference is the repository's own name or a
+/// filler word. Anything else (a version, another repository) disqualifies the claim.
+fn allowed_prefix(prefix: &str, repo: &Repo) -> bool {
+    let label = repo.label.to_lowercase();
+    let mut words = 0;
+    for word in prefix.split_whitespace() {
+        let clean = word.trim_matches(|c: char| !is_word_char(c)).to_lowercase();
+        if clean.is_empty() {
+            continue;
+        }
+        words += 1;
+        if clean != label && !REF_FILLERS.contains(&clean.as_str()) {
+            return false;
+        }
+    }
+    words <= 3
+}
+
+/// The reference a row claims as its fix, in this repository, if it claims one.
+fn cited_fix(text: &str, repo: &Repo) -> Option<Reference> {
+    let lowered = text.to_lowercase();
+    for marker in FIX_MARKERS {
+        for (pos, _) in lowered.match_indices(marker) {
+            let tail = &text[pos + marker.len()..];
+            let window = &tail[..tail.len().min(90)];
+            if let Some((reference, at)) = first_reference(window)
+                && allowed_prefix(&window[..at], repo)
+            {
+                return Some(reference);
+            }
+        }
+    }
+    None
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..9).unwrap_or(sha)
+}
+
+/// A row that says, in its own text, that the fix did not close it must not be closed by the
+/// history: `close-from-pr` can land one half and the row records the other half still missing.
+fn claims_still_open(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    [
+        "left this row open",
+        "left it open",
+        "remains open",
+        "still fails",
+        "does not exist yet",
+        "not fixed yet",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+}
+
+/// Looks for the row's fix on `origin/main`, most explicit proof first.
+fn merged_evidence(
+    id: &str,
+    text: &str,
+    repos: &[Repo],
+    named: &BTreeMap<String, (String, String)>,
+) -> Option<(Kind, String, String)> {
+    for repo in repos {
+        let Some(reference) = cited_fix(text, repo) else {
+            continue;
+        };
+        match reference {
+            Reference::Pull(n) => {
+                if let Some(sha) = merged_pull(repo, n) {
+                    return Some((
+                        Kind::Pull,
+                        format!("PR #{n}"),
+                        format!(
+                            "PR #{n} merged on origin/main as {} ({})",
+                            short(&sha),
+                            repo.label
+                        ),
+                    ));
+                }
+            }
+            Reference::Commit(sha) => {
+                if resolves(repo, &sha) && on_main(repo, &sha) {
+                    return Some((
+                        Kind::Commit,
+                        sha.clone(),
+                        format!(
+                            "commit {} is an ancestor of origin/main ({})",
+                            short(&sha),
+                            repo.label
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some((sha, label)) = named.get(id) {
+        return Some((
+            Kind::Commit,
+            sha.clone(),
+            format!("origin/main commit {} names {id} ({label})", short(sha)),
+        ));
+    }
+    None
+}
+
+/// `path:line` citations. A bare file name is not a locator: the path must carry a directory, or
+/// the same file name in a dozen checkouts would prove a dozen different rows dead.
+fn file_line_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '(' | ')' | '"' | ',' | ';' | '|' | '[' | ']')
+    }) {
+        let token = token.trim_matches(|c: char| matches!(c, '*' | '.' | '\''));
+        let Some((path, line)) = token.rsplit_once(':') else {
+            continue;
+        };
+        if path.contains('/')
+            && !path.starts_with('/')
+            && !path.starts_with("http")
+            && line.chars().all(|c| c.is_ascii_digit())
+            && !line.is_empty()
+            && path_like(path)
+        {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+/// The first `path:line` citation the repository itself proves deleted: the path is absent from
+/// `HEAD` and present in its history. A path no declared checkout ever tracked belongs to some
+/// other repository and is left `unproven` — the vault shares `scripts/` and `docs/` with half the
+/// fleet, so a missing file there proves nothing.
+fn stale_file(text: &str, repos: &[Repo]) -> Option<String> {
+    for citation in file_line_refs(text) {
+        let mut deleted = Vec::new();
+        for repo in repos {
+            if head_has(repo, &citation) {
+                return None;
+            }
+            if tracked_in_history(repo, &citation) {
+                deleted.push(format!("{}:{citation}", repo.label));
+            }
+        }
+        if !deleted.is_empty() {
+            return Some(format!("deleted from HEAD: {}", deleted.join(", ")));
+        }
+    }
+    None
+}
+
+fn head_has(repo: &Repo, path: &str) -> bool {
+    git(&repo.root, &["cat-file", "-e", &format!("HEAD:{path}")]).is_some()
+}
+
+fn tracked_in_history(repo: &Repo, path: &str) -> bool {
+    git(&repo.root, &["log", "HEAD", "--format=%H", "--", path])
+        .is_some_and(|log| !log.trim().is_empty())
+}
+
 // ── CLI ─────────────────────────────────────────────────────────────────────────────────────
 
 #[derive(Parser, Debug)]
@@ -821,9 +1350,12 @@ pub fn audit(
     after_help = "Verdicts: alive (object proved present) · pending (absent, but the row asks for \
                   it: a rule or subcommand to build) · obsolete (absent, class X, age >= 7d) · \
                   obsolete-unclassed (absent, no class, age >= 7d: the QUEUE-TRIAGE-SLA of GB-662) \
-                  · keep (class R/D/J/O/S, too young, or no date) · unproven · no-object.\n\
-                  Only obsolete and obsolete-unclassed are closable. The detector proposes: \
-                  --close-obsolete runs `stenio backlog close --state discarded` per row."
+                  · merged-on-main (the cited fix or a commit naming the row is on origin/main) · \
+                  stale-file-ref (a cited path:line is gone from the checkout's HEAD) · keep \
+                  (class R/D/J/O/S, too young, or no date) · unproven · no-object.\n\
+                  Only obsolete, obsolete-unclassed, merged-on-main and stale-file-ref are \
+                  closable. The detector proposes: --close-obsolete runs `stenio backlog close \
+                  --state discarded` per row, and --emit-tsv writes the list for a batch close."
 )]
 struct GhostArgs {
     #[arg(
@@ -862,6 +1394,18 @@ struct GhostArgs {
     facts: Option<PathBuf>,
     #[arg(long, help = "Engine source tree used to prove rules and subcommands")]
     engine: Option<PathBuf>,
+    #[arg(
+        long = "repo",
+        value_name = "PATH",
+        help = "Git checkout whose origin/main proves the rows (repeatable; default: the cwd)"
+    )]
+    repo: Vec<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Write the closable rows to a TSV a batch close can read"
+    )]
+    emit_tsv: Option<PathBuf>,
 }
 
 fn queue_prefixes(values: &[String]) -> Vec<String> {
@@ -901,13 +1445,21 @@ pub fn run_cli(argv: &[String]) -> i32 {
                 return 1;
             }
         },
-        None => Facts::gather(&root, args.engine.as_deref()),
+        None => Facts::gather(&root, args.engine.as_deref(), &args.repo),
     };
     let mut findings = audit(&root, &queue_prefixes(&args.queue), &facts, today);
+    let total_open = findings.len();
     if args.only_obsolete {
         findings.retain(|f| f.verdict.closable());
     }
     let closable: Vec<&Finding> = findings.iter().filter(|f| f.verdict.closable()).collect();
+
+    if let Some(path) = &args.emit_tsv
+        && let Err(e) = fs::write(path, tsv_document(&closable, &root, &today_text))
+    {
+        eprintln!("cannot write {}: {e}", path.display());
+        return 1;
+    }
 
     if args.json {
         for finding in &findings {
@@ -917,7 +1469,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
             }
         }
     } else {
-        print_table(&findings, findings.len());
+        print_table(&findings, total_open);
     }
 
     if args.close_obsolete {
@@ -970,7 +1522,27 @@ pub fn run_cli(argv: &[String]) -> i32 {
     0
 }
 
-fn print_table(findings: &[Finding], total: usize) {
+/// The operator's hand-off: one row per closable finding, no prose. Header always present, so a
+/// batch close never guesses the column order.
+fn tsv_document(findings: &[&Finding], root: &Path, today: &str) -> String {
+    let mut out = String::from("id\tclass\tevidence\tcommand-to-replay\n");
+    for f in findings {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            f.id,
+            f.class.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
+            tsv_field(&f.proof),
+            tsv_field(&f.close_command(root, today)),
+        ));
+    }
+    out
+}
+
+fn tsv_field(text: &str) -> String {
+    text.replace(['\t', '\n', '\r'], " ")
+}
+
+fn print_table(findings: &[Finding], total_open: usize) {
     println!(
         "id         object                             exists?   class     age  verdict proof"
     );
@@ -990,12 +1562,15 @@ fn print_table(findings: &[Finding], total: usize) {
     }
     let by = |v: Verdict| findings.iter().filter(|f| f.verdict == v).count();
     println!(
-        "\n{total} open row(s): alive {} · pending {} · obsolete {} + unclassed {} · keep {} · \
-         unproven {} · no-object {}",
+        "\n{} of {total_open} open row(s) shown: alive {} · pending {} · obsolete {} + unclassed \
+         {} · merged-on-main {} · stale-file-ref {} · keep {} · unproven {} · no-object {}",
+        findings.len(),
         by(Verdict::Alive),
         by(Verdict::Pending),
         by(Verdict::Obsolete),
         by(Verdict::ObsoleteUnclassed),
+        by(Verdict::MergedOnMain),
+        by(Verdict::StaleFileRef),
         by(Verdict::Keep),
         by(Verdict::Unproven),
         by(Verdict::NoObject),
@@ -1028,7 +1603,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             Existence::No,
             Some('R'),
             Some(30),
-            Verdict::Keep,
+            Verdict::Pending,
         ),
         (
             "rule absent, no class",
@@ -1137,6 +1712,12 @@ mod tests {
         format!("| **{id}** | {item} | [`doc.md`](doc.md) | 🟡 | open | Owner, {date} | — |")
     }
 
+    /// The same fixture, for tests that build rows with [`row`] and then edit the queue.
+    fn fixture_rows(name: &str, rows: &[String], services: &[&str]) -> PathBuf {
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        fixture(name, &refs, services)
+    }
+
     fn findings(name: &str, rows: &[String], services: &[&str]) -> Vec<Finding> {
         let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
         let root = fixture(name, &refs, services);
@@ -1197,7 +1778,7 @@ mod tests {
         assert_eq!(found[0].kind, Kind::Rule);
         assert_eq!(found[0].exists, Existence::No);
         assert_eq!(found[0].class, Some('R'));
-        assert_eq!(found[0].verdict, Verdict::Keep);
+        assert_eq!(found[0].verdict, Verdict::Pending);
         assert!(!found[0].verdict.closable());
     }
 
@@ -1330,5 +1911,270 @@ mod tests {
         let found = audit(&root, &[], &facts, today());
         assert_eq!(found[0].class, Some('D'));
         assert_eq!(found[0].verdict, Verdict::Keep);
+    }
+
+    // ── The completion detectors (GB-695) ──────────────────────────────────────────────────
+
+    fn git_run(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A throwaway checkout with a real `origin/main`, so the ancestry check is the real one.
+    fn git_repo(root: &Path) {
+        fs::create_dir_all(root.join("scripts")).expect("repo dir");
+        git_run(root, &["init", "-q", "-b", "main"]);
+        git_run(root, &["config", "user.email", "ghost@example.invalid"]);
+        git_run(root, &["config", "user.name", "Ghost Fixture"]);
+        git_run(root, &["config", "commit.gpgsign", "false"]);
+    }
+
+    fn commit_all(root: &Path, message: &str) -> String {
+        git_run(root, &["add", "-A"]);
+        git_run(root, &["commit", "-q", "-m", message]);
+        git_run(root, &["rev-parse", "HEAD"])
+    }
+
+    fn with_repo(root: &Path) -> Facts {
+        let mut facts = Facts::from_file(&root.join("facts.json")).expect("facts");
+        facts.repos = vec![Repo::open(&root.join("repo")).expect("fixture checkout")];
+        facts.named = provenance_of(&facts.repos);
+        facts
+    }
+
+    /// A row whose cited commit is an ancestor of `origin/main` closes with that commit as proof.
+    #[test]
+    fn cited_commit_on_main_is_closable() {
+        let root = fixture_rows(
+            "merged-commit",
+            &[row(
+                "GB-921",
+                "**Ship the counter.** Evidence: measured twice. Fixed in commit COMMIT_SHA.",
+                "2025-12-01",
+            )],
+            &[],
+        );
+        let repo = root.join("repo");
+        git_repo(&repo);
+        fs::write(repo.join("scripts/count.sh"), "#!/bin/sh\necho 1\n").expect("file");
+        let sha = commit_all(&repo, "feat(counter): count once");
+        git_run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let queue = fs::read_to_string(root.join("governance/backlog.md"))
+            .expect("queue")
+            .replace("COMMIT_SHA", &sha[..9]);
+        fs::write(root.join("governance/backlog.md"), queue).expect("queue");
+
+        let facts = with_repo(&root);
+        let found = audit(&root, &[], &facts, today());
+        assert_eq!(found[0].verdict, Verdict::MergedOnMain);
+        assert_eq!(found[0].kind, Kind::Commit);
+        assert!(found[0].verdict.closable());
+        assert!(
+            found[0].proof.contains(&sha[..9]),
+            "evidence carries the commit: {}",
+            found[0].proof
+        );
+    }
+
+    /// A commit on `origin/main` that names the row in its subject is the repository's own
+    /// provenance, and proves the row done without the row citing anything.
+    #[test]
+    fn commit_naming_the_row_is_closable() {
+        let root = fixture_rows(
+            "provenance",
+            &[row(
+                "GB-922",
+                "**One owner for the report.** Desired behaviour: no second writer.",
+                "2025-12-01",
+            )],
+            &[],
+        );
+        let repo = root.join("repo");
+        git_repo(&repo);
+        fs::write(repo.join("scripts/report.sh"), "#!/bin/sh\necho ok\n").expect("file");
+        commit_all(&repo, "fix(report): one writer (GB-922)");
+        git_run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let facts = with_repo(&root);
+        let found = audit(&root, &[], &facts, today());
+        assert_eq!(found[0].verdict, Verdict::MergedOnMain);
+        assert!(found[0].proof.contains("names GB-922"));
+    }
+
+    /// A row citing `path:line` for a file the checkout deleted closes as obsolete.
+    #[test]
+    fn deleted_file_citation_is_closable() {
+        let root = fixture_rows(
+            "stale-file",
+            &[row(
+                "GB-923",
+                "**Follow the script.** Evidence: scripts/gone.sh:12 printed the total.",
+                "2025-12-01",
+            )],
+            &[],
+        );
+        let repo = root.join("repo");
+        git_repo(&repo);
+        fs::write(repo.join("scripts/gone.sh"), "#!/bin/sh\nexit 0\n").expect("file");
+        commit_all(&repo, "feat: add the script");
+        fs::remove_file(repo.join("scripts/gone.sh")).expect("remove");
+        commit_all(&repo, "refactor: delete the script");
+        git_run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let facts = with_repo(&root);
+        let found = audit(&root, &[], &facts, today());
+        assert_eq!(found[0].verdict, Verdict::StaleFileRef);
+        assert!(found[0].verdict.closable());
+        assert!(found[0].proof.contains("scripts/gone.sh"));
+        assert!(found[0].proof.contains("deleted"));
+    }
+
+    /// The false positives of the old detector: a repository name and a token look like rule ids
+    /// and are not rules. Neither may be reported as an existing rule or close the row.
+    #[test]
+    fn repo_name_and_tokens_are_not_rule_ids() {
+        let found = findings(
+            "not-rules",
+            &[row(
+                "GB-924",
+                "**Hub release note.** Evidence: STENIO-SENTINEL signs with HMAC-SHA256 and the \
+                 TEXT-ONLY path is untouched; DOCKER-FORWARD is a label, not a rule.",
+                "2025-12-01",
+            )],
+            &[],
+        );
+        assert_ne!(found[0].kind, Kind::Rule, "no token became a rule");
+        for token in [
+            "STENIO-SENTINEL",
+            "HMAC-SHA256",
+            "TEXT-ONLY",
+            "DOCKER-FORWARD",
+        ] {
+            assert!(!crate::registry::IDS.contains(&token));
+            assert!(crate::explain::get_explanation(token).is_none());
+        }
+        assert!(!found[0].verdict.closable());
+        assert_ne!(found[0].verdict, Verdict::Alive);
+    }
+
+    /// A row about a rule that does exist is alive, and a live row is never closable.
+    #[test]
+    fn live_row_is_not_closable() {
+        let root = fixture_rows(
+            "live",
+            &[row(
+                "GB-925",
+                "**Rust panic.** Evidence: RUST-NO-UNWRAP fires on scripts/keep.sh:1.",
+                "2025-12-01",
+            )],
+            &[],
+        );
+        fs::create_dir_all(root.join("scripts")).expect("scripts dir");
+        fs::write(root.join("scripts/keep.sh"), "#!/bin/sh\nexit 0\n").expect("file");
+        let facts = Facts::from_file(&root.join("facts.json")).expect("facts");
+        let found = audit(&root, &[], &facts, today());
+        assert_eq!(found[0].kind, Kind::Rule);
+        assert_eq!(found[0].exists, Existence::Yes);
+        assert_eq!(found[0].verdict, Verdict::Alive);
+        assert!(!found[0].verdict.closable());
+    }
+
+    /// A row whose own text says the merged pull request left it open is not closed by history.
+    #[test]
+    fn note_saying_still_open_blocks_the_close() {
+        let root = fixture_rows(
+            "still-open-note",
+            &[row(
+                "GB-928",
+                "**Half shipped.** Evidence: close-from-pr for PR #82 left this row open; the \
+                 simulator does not exist yet.",
+                "2025-12-01",
+            )],
+            &[],
+        );
+        let repo = root.join("repo");
+        git_repo(&repo);
+        fs::write(repo.join("scripts/two.sh"), "#!/bin/sh\nexit 0\n").expect("file");
+        commit_all(&repo, "feat: the half fix (GB-928)");
+        git_run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let facts = with_repo(&root);
+        let found = audit(&root, &[], &facts, today());
+        assert_ne!(found[0].verdict, Verdict::MergedOnMain);
+        assert!(!found[0].verdict.closable());
+    }
+
+    /// `--emit-tsv` is the operator's contract: a header, one row per closable finding, and the
+    /// ids exactly equal to the closable set — no prose.
+    #[test]
+    fn emit_tsv_parses_and_lists_exactly_the_closable_rows() {
+        let root = fixture_rows(
+            "emit-tsv",
+            &[
+                row(
+                    "GB-926",
+                    "**Fixed upstream.** Evidence: fixed in commit COMMIT_SHA.",
+                    "2025-12-01",
+                ),
+                row(
+                    "GB-927",
+                    "**Still open.** Evidence: RUST-NO-UNWRAP is in the registry.",
+                    "2025-12-01",
+                ),
+            ],
+            &[],
+        );
+        let repo = root.join("repo");
+        git_repo(&repo);
+        fs::write(repo.join("scripts/one.sh"), "#!/bin/sh\nexit 0\n").expect("file");
+        let sha = commit_all(&repo, "feat: the fix");
+        git_run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let queue = fs::read_to_string(root.join("governance/backlog.md"))
+            .expect("queue")
+            .replace("COMMIT_SHA", &sha[..9]);
+        fs::write(root.join("governance/backlog.md"), queue).expect("queue");
+
+        let tsv = root.join("closes.tsv");
+        let code = run_cli(&[
+            "stenio backlog ghost".into(),
+            "--path".into(),
+            root.display().to_string(),
+            "--repo".into(),
+            repo.display().to_string(),
+            "--today".into(),
+            "2026-01-12".into(),
+            "--emit-tsv".into(),
+            tsv.display().to_string(),
+        ]);
+        assert_eq!(code, 0);
+        let text = fs::read_to_string(&tsv).expect("tsv");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("id\tclass\tevidence\tcommand-to-replay"));
+        let ids: Vec<&str> = lines
+            .map(|line| line.split('\t').next().unwrap_or_default())
+            .collect();
+        assert_eq!(ids, vec!["GB-926"], "only the closable row is emitted");
+        let evidence = text
+            .lines()
+            .nth(1)
+            .and_then(|l| l.split('\t').nth(2))
+            .unwrap_or_default();
+        assert!(evidence.contains(&sha[..9]));
+        let command = text
+            .lines()
+            .nth(1)
+            .and_then(|l| l.split('\t').nth(3))
+            .unwrap_or_default();
+        assert!(command.starts_with("stenio backlog close GB-926"));
     }
 }
