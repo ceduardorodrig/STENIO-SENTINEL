@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::backlog::merge::{self, Rewrite, RowOp, Snapshot};
 use crate::backlog::{self, artefact, queue_index::present_queues};
 use crate::engine::Violation;
 use crate::hub::{HubError, guard::Written};
@@ -244,17 +245,7 @@ fn build_row(id: &str, a: &AddRequest, link: &str) -> String {
 
 /// True for a table row of the queue `prefix`.
 fn is_row(line: &str, prefix: &str) -> bool {
-    line.starts_with(&format!("| **{prefix}-")) || line.starts_with(&format!("| {prefix}-"))
-}
-
-/// Inserts `row` after the last table row of the queue; None when there is no such row.
-fn insert_row(content: &str, prefix: &str, row: &str) -> Option<String> {
-    let lines: Vec<&str> = content.split('\n').collect();
-    let last = lines.iter().rposition(|l| is_row(l, prefix))?;
-    let mut out: Vec<&str> = lines[..=last].to_vec();
-    out.push(row);
-    out.extend_from_slice(&lines[last + 1..]);
-    Some(out.join("\n"))
+    merge::is_row(line, prefix)
 }
 
 /// Title of a row: the leading bold text of its item cell. A `GB` row must carry `Stenio:`.
@@ -505,13 +496,24 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
             files: vec![bpath],
         });
     }
-    let new = insert_row(&original, prefix, &row).ok_or_else(|| {
-        format!(
+    // A queue with no row of this prefix is not a queue this verb may create a row in; the check
+    // reads, it does not write.
+    if merge::append_row(&original, prefix, &row).is_none() {
+        return Err(format!(
             "no {prefix} row found in {}; nothing written",
             bpath.display()
-        )
-    })?;
-    guarded_write(&bpath, &original, &new)?;
+        ));
+    }
+    // Read at plan time, merged into the file read inside the lock: a row another worker added
+    // while this one was prepared survives the write.
+    let snapshot = Snapshot::of(&bpath, original.clone());
+    let rewrite = Rewrite::rows(vec![RowOp::Append {
+        prefix: format!("{prefix}-"),
+        new: row.clone(),
+    }]);
+    if let Some(note) = merge::commit(&snapshot, &rewrite)?.note() {
+        println!("{note}");
+    }
     let mut files = vec![bpath];
 
     if !backlog::queue_index::is_linked(prefix) {
@@ -793,10 +795,10 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         ),
         (
             "opportunity row inserted after last GB row".to_string(),
-            insert_row(table, "GB", "| NEW |").as_deref()
+            merge::append_row(table, "GB", "| NEW |").as_deref()
                 == Some("| ID |\n| **GB-001** | a |\n| **GB-002** | b |\n| NEW |\n\ntext\n")
-                && insert_row("no rows", "GB", "x").is_none()
-                && insert_row(table, "HB", "x").is_none(),
+                && merge::append_row("no rows", "GB", "x").is_none()
+                && merge::append_row(table, "HB", "x").is_none(),
         ),
         (
             "opportunity add links a document from the queue file (GB-520)".to_string(),
