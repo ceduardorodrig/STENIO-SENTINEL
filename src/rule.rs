@@ -46,6 +46,18 @@ pub enum Severity {
     Warning,
 }
 
+/// The class a rule id declares: the segment before the first `-` (`LANG`, `ARCH`, `SEC`, …).
+///
+/// Every rule id in `registry::IDS` carries one, so a consumer groups findings without parsing
+/// names, and the JSON of a finding states its class instead of `null` (GB-704). An id without a
+/// dash is its own class: never an empty string, which would read as "no class".
+pub fn class_of(rule_id: &str) -> &str {
+    match rule_id.split_once('-') {
+        Some((class, _)) if !class.is_empty() => class,
+        _ => rule_id,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Rule {
     pub id: String,

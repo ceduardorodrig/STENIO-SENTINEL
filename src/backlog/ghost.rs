@@ -903,21 +903,25 @@ pub fn run_cli(argv: &[String]) -> i32 {
         },
         None => Facts::gather(&root, args.engine.as_deref()),
     };
-    let mut findings = audit(&root, &queue_prefixes(&args.queue), &facts, today);
-    if args.only_obsolete {
-        findings.retain(|f| f.verdict.closable());
-    }
-    let closable: Vec<&Finding> = findings.iter().filter(|f| f.verdict.closable()).collect();
+    let audited = audit(&root, &queue_prefixes(&args.queue), &facts, today);
+    // GB-695: `--only-obsolete` filters what is printed, never what is counted. The footer is the
+    // queue's own census, and the shown subset is stated next to it, so an empty digest can no
+    // longer read as an empty queue.
+    let shown: Vec<&Finding> = audited
+        .iter()
+        .filter(|f| !args.only_obsolete || f.verdict.closable())
+        .collect();
+    let closable: Vec<&Finding> = audited.iter().filter(|f| f.verdict.closable()).collect();
 
     if args.json {
-        for finding in &findings {
+        for finding in &shown {
             let value = finding.to_json(&root, &today_text);
             if let Ok(line) = serde_json::to_string(&value) {
                 println!("{line}");
             }
         }
     } else {
-        print_table(&findings, findings.len());
+        print_table(&shown, &audited);
     }
 
     if args.close_obsolete {
@@ -970,11 +974,11 @@ pub fn run_cli(argv: &[String]) -> i32 {
     0
 }
 
-fn print_table(findings: &[Finding], total: usize) {
+fn print_table(shown: &[&Finding], audited: &[Finding]) {
     println!(
         "id         object                             exists?   class     age  verdict proof"
     );
-    for f in findings {
+    for f in shown {
         println!(
             "{:<10} {:<34} {:<9} {:<8} {:>4}  {:<6} {}",
             f.id,
@@ -988,7 +992,7 @@ fn print_table(findings: &[Finding], total: usize) {
             f.proof
         );
     }
-    let by = |v: Verdict| findings.iter().filter(|f| f.verdict == v).count();
+    let by = |v: Verdict| audited.iter().filter(|f| f.verdict == v).count();
     println!(
         "\n{total} open row(s): alive {} · pending {} · obsolete {} + unclassed {} · keep {} · \
          unproven {} · no-object {}",
@@ -999,7 +1003,9 @@ fn print_table(findings: &[Finding], total: usize) {
         by(Verdict::Keep),
         by(Verdict::Unproven),
         by(Verdict::NoObject),
+        total = audited.len(),
     );
+    println!("{} of {} shown", shown.len(), audited.len());
 }
 
 fn shorten(text: &str, width: usize) -> String {
