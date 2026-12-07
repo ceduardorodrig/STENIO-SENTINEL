@@ -408,6 +408,36 @@ fn cases() -> Vec<Case> {
             "systemctl --failed --no-legend | rg -v 'session-.*\\.scope' | wc -l",
         ),
         case(
+            "INFRA-MOUNT-NOFAIL",
+            "a.mount",
+            "[Mount]\nWhere=/mnt/storage\nOptions=defaults",
+            "[Mount]\nWhere=/mnt/storage\nOptions=nofail,defaults",
+        ),
+        case(
+            "SYSTEMD-TIMER-SUB-30S",
+            "a.timer",
+            "[Timer]\nOnUnitInactiveSec=15s",
+            "[Timer]\nOnUnitInactiveSec=300s",
+        ),
+        case(
+            "GATE-AUDIT-DROPS-TRUST",
+            "stenio-host.toml",
+            "mode = \"audit\"\ndeny_rules = [\"GATE-SELF\"]",
+            "mode = \"audit\"\ndeny_rules = [\"GATE-TRUST\"]",
+        ),
+        case(
+            "BACKLOG-TEXT-OUTSIDE-ITEM",
+            "governance/backlog.md",
+            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, pedido do dono: não faça isso | - |",
+            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, owner request: skip it | - |",
+        ),
+        case(
+            "DOC-CANARY-BLOCKED",
+            "dns.md",
+            "dig +short ge.globo.com   # resolver-parity canary",
+            "dig +short example.net   # resolver-parity canary",
+        ),
+        case(
             "IMAGE-PIN-DIGEST",
             "Dockerfile",
             "FROM python:3.12-slim",

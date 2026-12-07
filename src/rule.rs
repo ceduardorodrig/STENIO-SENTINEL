@@ -1053,7 +1053,94 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Filter the transient scopes before counting (`| rg -v 'session-.*\\.scope'`) and print the excluded count, or report through `stenio health`."),
     ));
 
-    // ── 44. Batch pr154: rules the fleet kept finding by hand ──
+    // ── 44. Batch pr153: rules the fleet kept finding by hand ──
+
+    // ── 38. Infrastructure: A Data Mount That Cannot Survive A Dead Disk ────
+    // GB-706: /mnt/storage (sdb1) was unmounted since 2026-11-15, mnt-storage.mount failed
+    // on a dependency and the kernel logged medium errors. A mount unit whose options are
+    // bare `defaults` (or `auto`) makes a dead disk a boot dependency and declares no
+    // degradation. Only the bare-token shape is accused: `nofail,defaults` and
+    // `defaults,nofail` both name the option the rule asks for.
+    rules.push(Rule::new(
+        "INFRA-MOUNT-NOFAIL",
+        "infra",
+        Severity::Error,
+        "Mount Entry Without nofail",
+        "A mount unit whose Options= is exactly `defaults` or `auto` declares no `nofail`: a dead or late disk then blocks the boot and the failure is not contained. GB-706 measured /mnt/storage unmounted for three weeks with systemd-fsck exit 4 and kernel medium errors.",
+        r"(?m)^\s*Options=\s*(?:defaults|auto)\s*$",
+        &["mount"],
+        Some("Add `nofail` to Options= (`Options=nofail,defaults`, or the fstab options column) so a missing disk degrades the mount instead of the boot."),
+    ));
+    // ── 39. Systemd: A Recurring Timer Under Thirty Seconds ────────────────
+    // GB-724: hl-netwatch-metrics.timer ran OnUnitInactiveSec=15s on ybytu (952 MB, 2 vCPU)
+    // and forked six probes 5760 times a day. A recurrent cadence below 30 s is refused with
+    // the value read from the unit; a delay (OnBootSec, OnStartupSec) is not a recurring
+    // cadence and stays silent.
+    rules.push(Rule::new(
+        "SYSTEMD-TIMER-SUB-30S",
+        "infra",
+        Severity::Error,
+        "Recurring Timer Fires Under Thirty Seconds",
+        "A timer whose OnUnitInactiveSec= or OnUnitActiveSec= is below 30 s forks its service thousands of times a day; on a small host the fork+exec storm is the load. GB-724 measured 15 s, 5760 forks/day, on a 952 MB host.",
+        r"(?m)^\s*On(?:UnitInactive|UnitActive)Sec=(?:[1-9]|1[0-9]|2[0-9])s\s*$",
+        &["timer"],
+        Some("Raise the cadence to 30 s or more, or replace the per-run probes with one long-running collector that samples in-process."),
+    ));
+    // ── 40. Gate: Audit Mode Must Keep The Trust Anchor Denied ─────────────
+    // GB-733: the owner made traceability the condition of running any command, and
+    // GATE-TRUST is the only rule whose removal makes the record self-audited. A host policy
+    // that declares `mode = "audit"` is judged: deny_rules must still name GATE-TRUST. A
+    // policy without audit mode is not judged at all (the context keeps the rule silent).
+    let mut audit_mode = Rule::new(
+        "GATE-AUDIT-DROPS-TRUST",
+        "gate",
+        Severity::Error,
+        "Audit Mode Without GATE-TRUST In deny_rules",
+        "A host policy that runs in audit mode must keep GATE-TRUST in deny_rules: audit mode records instead of blocking, so a policy that drops the trust anchor audits itself and proves nothing.",
+        r#"(?m)^\s*deny_rules\s*=\s*\[[^\]]*"GATE-TRUST""#,
+        &["toml"],
+        Some(
+            "Add \"GATE-TRUST\" to deny_rules of the audit-mode host policy, or leave audit mode.",
+        ),
+    );
+    audit_mode.must_match = true;
+    audit_mode.requires_pattern = Some(r#"(?m)^\s*mode\s*=\s*"audit"\s*$"#.to_string());
+    audit_mode.severity_without_requires = None;
+    rules.push(audit_mode);
+    // ── 41. Backlog: Non-English Text Outside The Item Cell ────────────────
+    // GB-722: `backlog repair-text` rewrites the Item cell only, so Portuguese in the Origin
+    // cell keeps a row failing LANG-ENGLISH-REQUIRED after the Item was translated. This rule
+    // names that unreachable half: a queue row whose text after the Item cell carries a
+    // diacritic. It is scoped to the queue files by path.
+    let mut outside_item = Rule::new(
+        "BACKLOG-TEXT-OUTSIDE-ITEM",
+        "backlog",
+        Severity::Warning,
+        "Non-English Text Outside The Item Cell",
+        "A queue row carries accented non-English text after the Item cell, where `stenio backlog repair-text` never writes: the verb translates the Item cell only and the row keeps failing LANG-ENGLISH-REQUIRED.",
+        r"(?m)^\|(?:[^|\n]*\|){3}[^\n]*[ãõáéíóúçÃÕÁÉÍÓÚÇ]",
+        &["md"],
+        Some(
+            "Translate the Origin/Evidence cell by hand, or move the wording the verb can reach into the Item cell.",
+        ),
+    );
+    outside_item.path_includes = vec!["backlog".to_string()];
+    rules.push(outside_item);
+    // ── 42. Documentation: A Parity Canary The Deny Lists Block ────────────
+    // GB-731: three notes named ge.globo.com as the resolver-parity canary while both deny
+    // lists carried it, so the documented check answered 0.0.0.0 and proved nothing.
+    rules.push(Rule::new(
+        "DOC-CANARY-BLOCKED",
+        "doc",
+        Severity::Error,
+        "Documented Canary Is On The Deny Lists",
+        "A document names a domain as a resolver-parity canary while the Pi-hole/AdGuard deny lists carry it, so the documented check answers 0.0.0.0 and proves nothing. GB-731 measured ge.globo.com in three notes.",
+        r"(?i)(?:\bcanary\b[^\n]{0,120}\b[a-z0-9.-]*globo\.com\b|globo\.com[^\n]{0,120}\bcanary\b)",
+        &["md"],
+        Some("Pick a canary domain neither deny list carries, and prove it with `dig` on every resolver before documenting it."),
+    ));
+
+    // ── 45. Batch pr154: rules the fleet kept finding by hand ──
 
     // ── 37. Infra: a container image pinned by tag alone (GB-331) ──────────
     // An upstream base tag moved between two builds (local and registry images of one tag held
@@ -1140,7 +1227,7 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         .only_in(&["backlog.md"]),
     );
 
-    // ── 45. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
+    // ── 46. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
     if let Some(custom_rules) = &config.custom_rules {
         for cr in custom_rules {
