@@ -339,6 +339,36 @@ fn cases() -> Vec<Case> {
                 "export DEPLOY_HOST=\"admin@node-a.example.net:22\"\nDEPLOY_TARGET=$1",
             )
         },
+        case(
+            "DOC-TRUNCATED-SUBSHELL",
+            "docs/guide.md",
+            concat!("Run `$(/mnt", "...t.sh acl)` first."),
+            "Run `$(/mnt/NVME_PCI/secrets/sops-decrypt.sh acl)` first.",
+        ),
+        case(
+            "INFRA-NFS-EXPORT-SHARED-RW",
+            "etc/exports",
+            "/mnt/BACKUP/configs-homelab 10.0.0.2(rw,sync) 10.0.0.3(rw,sync)",
+            "/mnt/BACKUP/configs-homelab/kuaray 10.0.0.3(rw,sync)",
+        ),
+        case(
+            "CONF-NO-PORTUGUESE-PROSE",
+            "etc/unbound/unbound.conf.d/a.conf",
+            concat!("# Servidor DNS interno ", "para a rede"),
+            "# Internal DNS server for the subnet",
+        ),
+        case(
+            "SH-SWALLOWED-STDERR-READ",
+            "scripts/harvest.sh",
+            "n=$(sqlite3 \"$db\" 'select count(*) from lessons' 2>/dev/null)",
+            "n=$(sqlite3 \"$db\" 'select count(*) from lessons')",
+        ),
+        case(
+            "SEC-NTFY-MUTED-PUBLISH",
+            "scripts/alert.sh",
+            "curl -s -d failed https://ntfy.sh/hl-alerts || true",
+            "curl -s --fail --max-time 10 -d failed https://ntfy.sh/hl-alerts",
+        ),
     ]
 }
 
