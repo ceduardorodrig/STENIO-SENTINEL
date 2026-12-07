@@ -2377,6 +2377,7 @@ fn main() -> Result<()> {
             eprintln!("refused: the gate audit is the host's and is not visible inside a sandbox.");
             std::process::exit(1)
         }
+        Some("gate-audit") => std::process::exit(hub::gate_audit::cli(&argv[2..])),
         Some("gate") => {
             let mut rest = vec!["stenio gate".to_string()];
             rest.extend_from_slice(&argv[2..]);

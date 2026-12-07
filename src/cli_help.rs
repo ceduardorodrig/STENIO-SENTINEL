@@ -14,6 +14,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     "frappe-cabal",
     "frappe-drift",
     "gate",
+    "gate-audit",
     "hostops",
     "hub",
     "language",
