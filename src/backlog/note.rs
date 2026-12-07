@@ -18,6 +18,7 @@ use clap::Parser;
 
 use super::close::rows_of;
 use super::integrity::cells;
+use super::merge::{Rewrite, RowOp, Snapshot};
 use super::{BACKLOG_REL, extract_id, header_index, registry, resolve_queue_dir};
 use crate::opportunity::guarded_write;
 
@@ -129,12 +130,31 @@ fn note_column(header: &[String], id: &str) -> Result<usize, String> {
 }
 
 /// Computes the updated `backlog.md` content for `id`, returning `(path, before, after, updated_row)`.
-pub fn plan_note(
-    root: &Path,
-    id: &str,
-    note: &str,
-    date: &str,
-) -> Result<(PathBuf, String, String, String), String> {
+/// What a note appends: the row as a row operation, never a whole document to overwrite.
+#[derive(Clone, Debug)]
+pub struct NoteChange {
+    /// The file as the plan read it, with its fingerprint.
+    pub snapshot: Snapshot,
+    /// The row's line as the plan read it; the write refuses when it no longer reads so.
+    pub expect: String,
+    /// The row's line after the note.
+    pub row: String,
+}
+
+#[cfg(test)]
+impl NoteChange {
+    /// The document as it reads once the note lands: the plan's text with its row replaced.
+    pub fn after(&self) -> String {
+        let mut text = self.snapshot.text.clone();
+        if let Some(at) = text.find(&self.expect) {
+            text.replace_range(at..at + self.expect.len(), &self.row);
+        }
+        text
+    }
+}
+
+/// Computes the row operation that appends `note` to `id`; reads, writes nothing.
+pub fn plan_note(root: &Path, id: &str, note: &str, date: &str) -> Result<NoteChange, String> {
     let id = id.trim().to_uppercase();
     // Verbatim: only the whitespace the shell adds around the argument is dropped. Interior
     // spacing, indentation, a trailing period and every `|` stay as written (GB-691).
@@ -151,7 +171,7 @@ pub fn plan_note(
     let apath = dir.join(BACKLOG_REL);
     let before =
         fs::read_to_string(&apath).map_err(|e| format!("cannot read {}: {e}", apath.display()))?;
-    let mut lines: Vec<String> = before.split('\n').map(str::to_string).collect();
+    let lines: Vec<String> = before.split('\n').map(str::to_string).collect();
     let found = rows_of(&lines, &id, &q.prefix);
     let at = match found.as_slice() {
         [one] => *one,
@@ -188,9 +208,11 @@ pub fn plan_note(
     } else {
         format!("{existing}; {entry}")
     };
-    let updated_row = format!("| {} |", row.join(" | "));
-    lines[at] = updated_row.clone();
-    Ok((apath, before, lines.join("\n"), updated_row))
+    Ok(NoteChange {
+        snapshot: Snapshot::of(&apath, before),
+        expect: lines[at].clone(),
+        row: format!("| {} |", row.join(" | ")),
+    })
 }
 
 /// The `D: D: ` duplicate starting at `at`, as `(start of the second copy, date)`.
@@ -450,18 +472,26 @@ pub fn run_cli(argv: &[String]) -> i32 {
         a.worker.as_deref(),
         a.dry_run,
         || {
-            let (apath, before, after, row) = plan_note(&root, &id, note, &date)?;
-            if !a.dry_run && before != after {
-                guarded_write(&apath, &before, &after)
-                    .map_err(|e| format!("cannot write {}: {e}", apath.display()))?;
+            let change = plan_note(&root, &id, note, &date)?;
+            let mut merged = Vec::new();
+            if !a.dry_run {
+                let op = RowOp::Replace {
+                    id: id.clone(),
+                    expect: change.expect.clone(),
+                    new: change.row.clone(),
+                };
+                let rewritten = super::merge::commit(&change.snapshot, &Rewrite::rows(vec![op]))?;
+                if let Some(note) = rewritten.note() {
+                    merged.push(note);
+                }
             }
-            let files = if before != after {
-                vec![apath.clone()]
-            } else {
+            let files = if a.dry_run {
                 Vec::new()
+            } else {
+                vec![change.snapshot.path.clone()]
             };
             Ok((
-                (apath, row),
+                (change, merged),
                 crate::hub::guard::Written {
                     rows: vec![id.clone()],
                     files,
@@ -470,10 +500,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
         },
     );
     match res {
-        Ok((apath, row)) => {
+        Ok((change, merged)) => {
             let verb = if a.dry_run { "would update" } else { "updated" };
-            println!("{verb} {id} in {}", apath.display());
-            println!("  {row}");
+            println!("{verb} {id} in {}", change.snapshot.path.display());
+            println!("  {}", change.row);
+            for line in merged {
+                println!("  {line}");
+            }
             0
         }
         Err(e) => {
@@ -515,9 +548,11 @@ mod tests {
 | GB-999 | Initial description | `doc.md` | 🟡 | open | test | — |\n";
         fs::write(&backlog, initial).ok();
 
-        let (path, _before, after, updated) =
-            plan_note(&dir.0, "gb-999", "checked logs | ok.", "2026-12-03")
-                .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
+        let change = plan_note(&dir.0, "gb-999", "checked logs | ok.", "2026-12-03")
+            .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
+        let path = change.snapshot.path.clone();
+        let updated = change.row.clone();
+        let after = change.after();
         assert_eq!(path, backlog);
         // The pipe survives as the escape a cell needs, and the trailing period stays.
         assert!(updated.contains("Initial description; 2026-12-03: checked logs \\| ok."));
@@ -546,8 +581,10 @@ mod tests {
         )
         .ok();
         let note = "rg -c \"a|b\" f || true; echo `x` 'q' C:\\tmp\\y 20% | tail -1";
-        let (_path, _before, after, row) = plan_note(&dir.0, "GB-997", note, "2026-12-06")
+        let change = plan_note(&dir.0, "GB-997", note, "2026-12-06")
             .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
+        let row = change.row.clone();
+        let after = change.after();
         // One row, one cell per column: an escaped pipe never splits the row.
         assert_eq!(cells(&row).len(), 7, "{row}");
         assert_eq!(appended_note(&after), format!("2026-12-06: {note}"));
@@ -559,8 +596,10 @@ mod tests {
 
         // A second note on the same row keeps both entries and one prefix each.
         fs::write(dir.0.join("governance/backlog.md"), &after).ok();
-        let (_p, _b, again, row) = plan_note(&dir.0, "GB-997", "probed", "2026-12-07")
+        let change = plan_note(&dir.0, "GB-997", "probed", "2026-12-07")
             .unwrap_or_else(|e| panic!("second plan_note failed: {e}"));
+        let row = change.row.clone();
+        let again = change.after();
         assert_eq!(cells(&row).len(), 7, "{row}");
         assert_eq!(
             appended_note(&again),
@@ -578,14 +617,14 @@ mod tests {
 | GB-997 | Task | `doc.md` | 🟡 | open | Must pass | — |\n",
         )
         .ok();
-        let (_p, _b, after, _row) = plan_note(&dir.0, "GB-997", "2026-12-06: probed", "2026-12-06")
+        let change = plan_note(&dir.0, "GB-997", "2026-12-06: probed", "2026-12-06")
             .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
-        assert_eq!(appended_note(&after), "2026-12-06: probed");
+        assert_eq!(appended_note(&change.after()), "2026-12-06: probed");
 
         // The date the note carries wins over --date: the text is never rewritten.
-        let (_p, _b, after, _row) = plan_note(&dir.0, "GB-997", "2026-12-05: probed", "2026-12-06")
+        let change = plan_note(&dir.0, "GB-997", "2026-12-05: probed", "2026-12-06")
             .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
-        assert_eq!(appended_note(&after), "2026-12-05: probed");
+        assert_eq!(appended_note(&change.after()), "2026-12-05: probed");
     }
 
     const DAMAGED: &str = "\
@@ -659,9 +698,9 @@ mod tests {
 | GB-998 | Task | `doc.md` | 🟡 | in progress | Must pass | — |\n";
         fs::write(&backlog, initial).ok();
 
-        let (_path, _before, _after, updated) =
-            plan_note(&dir.0, "GB-998", "first note", "2026-12-03")
-                .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
+        let updated = plan_note(&dir.0, "GB-998", "first note", "2026-12-03")
+            .unwrap_or_else(|e| panic!("plan_note failed: {e}"))
+            .row;
         assert_eq!(
             updated,
             "| GB-998 | Task | `doc.md` | 🟡 | in progress | Must pass | 2026-12-03: first note |"

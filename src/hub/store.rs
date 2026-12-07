@@ -369,6 +369,12 @@ impl Store {
         Self::open_with(path, Faults::default())
     }
 
+    /// A ledger that verifies owner grants against a signer file the caller names. A fixture
+    /// opens its own, so the signer file of the machine running the test never decides it.
+    pub fn open_trusting(path: &Path, trust: super::signers::Trust) -> HubResult<Self> {
+        Self::open_with_trust(path, Faults::default(), trust)
+    }
+
     /// Opens a ledger that must already exist, for a verb that only reports on it: `audit`,
     /// `verify` and `metrics`. A missing file is an error that names the path (exit 3) — never a
     /// fresh ledger, because an empty ledger reads as "nothing is wrong". `PRAGMA query_only`
@@ -394,6 +400,14 @@ impl Store {
     }
 
     pub fn open_with(path: &Path, faults: Faults) -> HubResult<Self> {
+        Self::open_with_trust(path, faults, super::signers::Trust::system())
+    }
+
+    pub fn open_with_trust(
+        path: &Path,
+        faults: Faults,
+        trust: super::signers::Trust,
+    ) -> HubResult<Self> {
         private_file(path)?;
         let conn = Connection::open_with_flags(
             path,
@@ -405,7 +419,6 @@ impl Store {
             retry_busy(|| conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())))?;
         }
         conn.pragma_update(None, "synchronous", "FULL")?;
-        let trust = super::signers::Trust::system();
         let mut store = Store {
             conn,
             faults,

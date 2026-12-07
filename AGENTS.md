@@ -152,6 +152,34 @@ parent). This lets the operational tooling live in a dedicated repository
 `src/tools.rs` carries **no Guardian anchors**, so the change is tamper-neutral
 (verified with `stenio --guardian`: 13 modules, zero tampering).
 
+## Docker socket proxy coverage (`INFRA-COMPOSE-SOCKET-PROXY*`, v5.9.0 — 2026-12-04)
+
+Nothing in the engine read a compose file for `POST` or for the port bind, so the fleet's
+Docker socket proxies were audited by hand for months and the leak in `GET /containers/{id}/json`
+went unseen (GB-323). Two rules now read the proxy's own compose, from the same
+`check_compose_file()` materialization point as the other `INFRA-COMPOSE-*` checks — so they
+also cover the NAS mirror (`audit_compose_dir()`):
+
+- **`INFRA-COMPOSE-SOCKET-PROXY`** (**ERROR**, WARN in the read-only mirror) — a service that
+  proxies the daemon (`docker-socket-proxy` image, or any service mounting
+  `/var/run/docker.sock` and declaring `POST`/`EXEC`/`CONTAINERS`/`GET`) must keep
+  `POST=0` and `EXEC=0`: tecnativa's `haproxy.cfg` denies every non-GET request unless
+  `env(POST)` is truthy, and `EXEC` is a shell inside any container. The published port must be
+  loopback (`127.0.0.0/8`, `::1`, `localhost`) or a tailnet address
+  (`100.64.0.0/10`, `*.ts.net`) — a wildcard (`0.0.0.0`, `::`, no host IP) or a LAN address is
+  a finding naming the bind. Under `network_mode: host` the image listens on `:2375` unless
+  `BIND_CONFIG` says otherwise, so a host-networked proxy without a loopback/tailnet
+  `BIND_CONFIG` is the wildcard.
+- **`INFRA-COMPOSE-SOCKET-PROXY-INSPECT`** (**WARN**) — `POST=0` makes the proxy read-only, not
+  safe: `GET /containers/{id}/json` is a read under `/containers` and returns `Config.Env`
+  (`BORG_PASSPHRASE` on psicopompo, `MYSQL_ROOT_PASSWORD` on kuaray). The warning fires when
+  `CONTAINERS=1`, `GET` is not `0`, and the bind is reachable from another machine. It is
+  silent on a loopback-only bind, when no port is published, when `GET=0`, or when the compose
+  declares the L7 guard in front with the label `homelab.socket-proxy.guard: <service>`.
+
+Exemptions are data, not code: the guard label is read from the compose like
+`homelab.restart-exempt` and `homelab.healthcheck`. No new dependency, no Guardian anchor.
+
 ## GPU unification coverage (`HOMELAB-GPU-UNIFIED`, v4.5.0 — 2026-10-12)
 
 The RTX 5050 is a single, scarce device arbitrated by the `hl-infer` gateway (ADR-020, no

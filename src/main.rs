@@ -28,6 +28,7 @@ mod engine;
 mod entrypoints;
 mod explain;
 mod frappe;
+mod frappe_cabal;
 mod frappe_drift;
 mod frappe_perm;
 mod frappe_whitelist;
@@ -109,7 +110,7 @@ use rule::{Rule, Severity};
     author = "Sumænimá Platform",
     version = env!("CARGO_PKG_VERSION"),
     about = "StenioSentinel — Universal Governance & Homelab Engine in Rust",
-    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n  backlog note      Append a dated note to an open row without changing State\n  backlog repair-text  Rewrite only the Item cell of one row, open or archived (GB-684)\n  backlog set-state Rewrite only the State cell of an open row (open, in-progress, blocked)\n  release-bump      Move Cargo.toml, Cargo.lock and the action default to one version; refuse a stale pin, commit, open the PR\n  preflight         Alias of --pre-release --static-only"
+    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n                    (--duplicates instead lists the open rows that cite the same artefact)\n  backlog note      Append a dated note to an open row without changing State\n  backlog repair-text  Rewrite only the Item cell of one row, open or archived (GB-684)\n  backlog set-state Rewrite only the State cell of an open row (open, in-progress, blocked)\n  release-bump      Move Cargo.toml, Cargo.lock and the action default to one version; refuse a stale pin, commit, open the PR\n  preflight         Alias of --pre-release --static-only"
 )]
 struct Args {
     #[arg(
@@ -729,6 +730,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(verify_release::self_test_cases())
         .chain(pre_release::self_test_cases())
         .chain(infra::compose_restart_cases())
+        .chain(infra::socket_proxy_cases())
         .chain(backlog::self_test_cases())
         .chain(backlog::close_from_pr::self_test_cases())
         .chain(backlog::outside::self_test_cases())
@@ -739,6 +741,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(hub::digest::self_test_cases())
         .chain(hub::dispatch::self_test_cases())
         .chain(verify_host::self_test_cases())
+        .chain(frappe_cabal::self_test_cases())
         .chain(frappe_drift::self_test_cases())
         .chain(secrets_guard::self_test_cases())
         .chain(secrets_suite::self_test_cases())
@@ -2336,6 +2339,7 @@ fn main() -> Result<()> {
         Some("language") => std::process::exit(docrules::english_debt::run_cli(&argv[2..])),
         Some("hostops") => std::process::exit(hostops::run_cli(&argv[2..])),
         Some("frappe-drift") => std::process::exit(frappe_drift::run_cli(&argv[1..])),
+        Some("frappe-cabal") => std::process::exit(frappe_cabal::run_cli(&argv[1..])),
         Some("secrets-guard") => {
             let mut rest = vec!["stenio secrets-guard".to_string()];
             rest.extend_from_slice(&argv[2..]);
