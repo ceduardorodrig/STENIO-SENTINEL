@@ -852,68 +852,6 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Rename directory to lowercase kebab-case (e.g. sumaenima-hub, stirps-petri)."),
     ));
 
-    // ── 36.1 Batch GB-740..771: five invariants that only a by-hand check found ──
-
-    // GB-756: a merge conflict cannot land as content.
-    rules.push(Rule::new(
-        "CODE-MERGE-CONFLICT-MARKERS",
-        "gov",
-        Severity::Error,
-        "Merge Conflict Marker Committed",
-        "A line of seven '<', '=' or '>' is a conflict marker: the file was added to the index with the unresolved conflict inside it, so the repository ships a document that renders garbage.",
-        r"(?m)^(<{7}|={7}|>{7})( |$)",
-        &["md", "rs", "ts", "tsx", "js", "py", "sh", "yml", "yaml", "toml", "json"],
-        Some("Resolve the conflict, delete the marker lines and both sides you did not keep, then stage the file again."),
-    ));
-
-    // GB-764 / GB-758 / GB-762: a temp path whose only uniqueness is the pid collides in a sandbox.
-    rules.push(Rule::new(
-        "RUST-PID-ONLY-TEMP-PATH",
-        "rust",
-        Severity::Warning,
-        "Temporary Path Unique Only By Process Id",
-        "A temp directory or file named from std::process::id() alone is unique per process only where a process has its own pid (GB-758/GB-762): in an agent sandbox every process reports pid 1, two runs share one path and one of them deletes the other's tree.",
-        r#"\.join\(format!\("[^"]*\{\}"\s*,\s*std::process::id\(\)\s*\)"#,
-        &["rs"],
-        Some("Add entropy that is not the pid (a counter, a nonce, the test's own label) or use a crate that creates the exclusive directory for you."),
-    ));
-
-    // GB-745: a release must fail naming the engine major that has no action track.
-    rules.push(Rule::new(
-        "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
-        "ci",
-        Severity::Error,
-        "Release Track Map Defaults Without Naming The Major",
-        "The release workflow maps the engine major to the action track; a default arm that exits silently makes a new major fail at 'Move major tag', after the binary is published and the number burnt (GB-745).",
-        r"(?m)^\s*\*\)\s*exit\s+[1-9]+\s*;;?\s*$",
-        &["yml", "yaml"],
-        Some("Name the missing major in the default arm: `*) echo \"no action track declared for $major\" >&2; exit 1 ;;`."),
-    ));
-
-    // GB-771: the deny list must not pre-deny a verb that needs no terminal.
-    rules.push(Rule::new(
-        "GATE-POLICY-DENIES-OWNER-FREE-VERB",
-        "gov",
-        Severity::Warning,
-        "Agent Deny List Refuses An Owner-Free Verb",
-        "`stenio backlog adopt` needs no terminal since PR #137 (README: it records a backlog_adopt event with --why); a GATE-SELF pattern on the bare command refuses an agent shell that changes nothing, and the pattern cannot be satisfied because it matches the command text before the process runs.",
-        r#""stenio backlog adopt !--help""#,
-        &["toml"],
-        Some("Deny only the acceptance of a changed file: `\"stenio backlog adopt --force !--help\"`."),
-    ));
-
-    // GB-763: counting systemctl --failed raw starts from a floor of dead session scopes.
-    rules.push(Rule::new(
-        "HOMELAB-FAILED-UNITS-RAW-COUNT",
-        "infra",
-        Severity::Warning,
-        "Failed Units Counted Without Excluding Session Scopes",
-        "A pipeline that counts `systemctl --failed` directly mixes dead ssh session-*.scope units with real failures: kuaray answers 42, of which 41 are session scopes, so the one real failure is invisible (GB-763).",
-        r"(?m)^[^\n]*systemctl\s+--failed(?:\s+-[-a-z=0-9]+)*\s*\|\s*(?:wc\s+-l|rg\s+-c)",
-        &["sh"],
-        Some("Filter the transient scopes before counting (`| rg -v 'session-.*\\.scope'`) and print the excluded count, or report through `stenio health`."),
-    ));
-
     // ── 37. Governance: Shell Redirection into a Protected Instruction File ──
     rules.push(Rule::new(
         "GATE-PROTECTED-SHELL-WRITE",
@@ -1057,91 +995,62 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
     ));
 
-    // ── 43. Batch pr153: rules the fleet kept finding by hand ──
+    // ── 43. Batch pr151: rules the fleet kept finding by hand ──
 
-    // ── 38. Infrastructure: A Data Mount That Cannot Survive A Dead Disk ────
-    // GB-706: /mnt/storage (sdb1) was unmounted since 2026-11-15, mnt-storage.mount failed
-    // on a dependency and the kernel logged medium errors. A mount unit whose options are
-    // bare `defaults` (or `auto`) makes a dead disk a boot dependency and declares no
-    // degradation. Only the bare-token shape is accused: `nofail,defaults` and
-    // `defaults,nofail` both name the option the rule asks for.
+    // GB-756: a merge conflict cannot land as content.
     rules.push(Rule::new(
-        "INFRA-MOUNT-NOFAIL",
-        "infra",
+        "CODE-MERGE-CONFLICT-MARKERS",
+        "gov",
         Severity::Error,
-        "Mount Entry Without nofail",
-        "A mount unit whose Options= is exactly `defaults` or `auto` declares no `nofail`: a dead or late disk then blocks the boot and the failure is not contained. GB-706 measured /mnt/storage unmounted for three weeks with systemd-fsck exit 4 and kernel medium errors.",
-        r"(?m)^\s*Options=\s*(?:defaults|auto)\s*$",
-        &["mount"],
-        Some("Add `nofail` to Options= (`Options=nofail,defaults`, or the fstab options column) so a missing disk degrades the mount instead of the boot."),
+        "Merge Conflict Marker Committed",
+        "A line of seven '<', '=' or '>' is a conflict marker: the file was added to the index with the unresolved conflict inside it, so the repository ships a document that renders garbage.",
+        r"(?m)^(<{7}|={7}|>{7})( |$)",
+        &["md", "rs", "ts", "tsx", "js", "py", "sh", "yml", "yaml", "toml", "json"],
+        Some("Resolve the conflict, delete the marker lines and both sides you did not keep, then stage the file again."),
     ));
-    // ── 39. Systemd: A Recurring Timer Under Thirty Seconds ────────────────
-    // GB-724: hl-netwatch-metrics.timer ran OnUnitInactiveSec=15s on ybytu (952 MB, 2 vCPU)
-    // and forked six probes 5760 times a day. A recurrent cadence below 30 s is refused with
-    // the value read from the unit; a delay (OnBootSec, OnStartupSec) is not a recurring
-    // cadence and stays silent.
+    // GB-764 / GB-758 / GB-762: a temp path whose only uniqueness is the pid collides in a sandbox.
     rules.push(Rule::new(
-        "SYSTEMD-TIMER-SUB-30S",
-        "infra",
-        Severity::Error,
-        "Recurring Timer Fires Under Thirty Seconds",
-        "A timer whose OnUnitInactiveSec= or OnUnitActiveSec= is below 30 s forks its service thousands of times a day; on a small host the fork+exec storm is the load. GB-724 measured 15 s, 5760 forks/day, on a 952 MB host.",
-        r"(?m)^\s*On(?:UnitInactive|UnitActive)Sec=(?:[1-9]|1[0-9]|2[0-9])s\s*$",
-        &["timer"],
-        Some("Raise the cadence to 30 s or more, or replace the per-run probes with one long-running collector that samples in-process."),
-    ));
-    // ── 40. Gate: Audit Mode Must Keep The Trust Anchor Denied ─────────────
-    // GB-733: the owner made traceability the condition of running any command, and
-    // GATE-TRUST is the only rule whose removal makes the record self-audited. A host policy
-    // that declares `mode = "audit"` is judged: deny_rules must still name GATE-TRUST. A
-    // policy without audit mode is not judged at all (the context keeps the rule silent).
-    let mut audit_mode = Rule::new(
-        "GATE-AUDIT-DROPS-TRUST",
-        "gate",
-        Severity::Error,
-        "Audit Mode Without GATE-TRUST In deny_rules",
-        "A host policy that runs in audit mode must keep GATE-TRUST in deny_rules: audit mode records instead of blocking, so a policy that drops the trust anchor audits itself and proves nothing.",
-        r#"(?m)^\s*deny_rules\s*=\s*\[[^\]]*"GATE-TRUST""#,
-        &["toml"],
-        Some(
-            "Add \"GATE-TRUST\" to deny_rules of the audit-mode host policy, or leave audit mode.",
-        ),
-    );
-    audit_mode.must_match = true;
-    audit_mode.requires_pattern = Some(r#"(?m)^\s*mode\s*=\s*"audit"\s*$"#.to_string());
-    audit_mode.severity_without_requires = None;
-    rules.push(audit_mode);
-    // ── 41. Backlog: Non-English Text Outside The Item Cell ────────────────
-    // GB-722: `backlog repair-text` rewrites the Item cell only, so Portuguese in the Origin
-    // cell keeps a row failing LANG-ENGLISH-REQUIRED after the Item was translated. This rule
-    // names that unreachable half: a queue row whose text after the Item cell carries a
-    // diacritic. It is scoped to the queue files by path.
-    let mut outside_item = Rule::new(
-        "BACKLOG-TEXT-OUTSIDE-ITEM",
-        "backlog",
+        "RUST-PID-ONLY-TEMP-PATH",
+        "rust",
         Severity::Warning,
-        "Non-English Text Outside The Item Cell",
-        "A queue row carries accented non-English text after the Item cell, where `stenio backlog repair-text` never writes: the verb translates the Item cell only and the row keeps failing LANG-ENGLISH-REQUIRED.",
-        r"(?m)^\|(?:[^|\n]*\|){3}[^\n]*[ãõáéíóúçÃÕÁÉÍÓÚÇ]",
-        &["md"],
-        Some(
-            "Translate the Origin/Evidence cell by hand, or move the wording the verb can reach into the Item cell.",
-        ),
-    );
-    outside_item.path_includes = vec!["backlog".to_string()];
-    rules.push(outside_item);
-    // ── 42. Documentation: A Parity Canary The Deny Lists Block ────────────
-    // GB-731: three notes named ge.globo.com as the resolver-parity canary while both deny
-    // lists carried it, so the documented check answered 0.0.0.0 and proved nothing.
+        "Temporary Path Unique Only By Process Id",
+        "A temp directory or file named from std::process::id() alone is unique per process only where a process has its own pid (GB-758/GB-762): in an agent sandbox every process reports pid 1, two runs share one path and one of them deletes the other's tree.",
+        r#"\.join\(format!\("[^"]*\{\}"\s*,\s*std::process::id\(\)\s*\)"#,
+        &["rs"],
+        Some("Add entropy that is not the pid (a counter, a nonce, the test's own label) or use a crate that creates the exclusive directory for you."),
+    ));
+    // GB-745: a release must fail naming the engine major that has no action track.
     rules.push(Rule::new(
-        "DOC-CANARY-BLOCKED",
-        "doc",
+        "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
+        "ci",
         Severity::Error,
-        "Documented Canary Is On The Deny Lists",
-        "A document names a domain as a resolver-parity canary while the Pi-hole/AdGuard deny lists carry it, so the documented check answers 0.0.0.0 and proves nothing. GB-731 measured ge.globo.com in three notes.",
-        r"(?i)(?:\bcanary\b[^\n]{0,120}\b[a-z0-9.-]*globo\.com\b|globo\.com[^\n]{0,120}\bcanary\b)",
-        &["md"],
-        Some("Pick a canary domain neither deny list carries, and prove it with `dig` on every resolver before documenting it."),
+        "Release Track Map Defaults Without Naming The Major",
+        "The release workflow maps the engine major to the action track; a default arm that exits silently makes a new major fail at 'Move major tag', after the binary is published and the number burnt (GB-745).",
+        r"(?m)^\s*\*\)\s*exit\s+[1-9]+\s*;;?\s*$",
+        &["yml", "yaml"],
+        Some("Name the missing major in the default arm: `*) echo \"no action track declared for $major\" >&2; exit 1 ;;`."),
+    ));
+    // GB-771: the deny list must not pre-deny a verb that needs no terminal.
+    rules.push(Rule::new(
+        "GATE-POLICY-DENIES-OWNER-FREE-VERB",
+        "gov",
+        Severity::Warning,
+        "Agent Deny List Refuses An Owner-Free Verb",
+        "`stenio backlog adopt` needs no terminal since PR #137 (README: it records a backlog_adopt event with --why); a GATE-SELF pattern on the bare command refuses an agent shell that changes nothing, and the pattern cannot be satisfied because it matches the command text before the process runs.",
+        r#""stenio backlog adopt !--help""#,
+        &["toml"],
+        Some("Deny only the acceptance of a changed file: `\"stenio backlog adopt --force !--help\"`."),
+    ));
+    // GB-763: counting systemctl --failed raw starts from a floor of dead session scopes.
+    rules.push(Rule::new(
+        "HOMELAB-FAILED-UNITS-RAW-COUNT",
+        "infra",
+        Severity::Warning,
+        "Failed Units Counted Without Excluding Session Scopes",
+        "A pipeline that counts `systemctl --failed` directly mixes dead ssh session-*.scope units with real failures: kuaray answers 42, of which 41 are session scopes, so the one real failure is invisible (GB-763).",
+        r"(?m)^[^\n]*systemctl\s+--failed(?:\s+-[-a-z=0-9]+)*\s*\|\s*(?:wc\s+-l|rg\s+-c)",
+        &["sh"],
+        Some("Filter the transient scopes before counting (`| rg -v 'session-.*\\.scope'`) and print the excluded count, or report through `stenio health`."),
     ));
 
     // ── 44. Batch pr154: rules the fleet kept finding by hand ──
