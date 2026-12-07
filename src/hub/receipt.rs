@@ -79,6 +79,190 @@ const QUEUE_FILES: [&str; 2] = ["backlog.md", "backlog-archive.md"];
 /// id from the list, and adding one inserts it. It is an index, not delivered content.
 const PENDING_KEY: &[u8] = b"pending:";
 
+/// What a receipt's command can prove about the row's acceptance (GB-776).
+///
+/// A citation once protected a false close. Five disproved closes carried `git log --grep=<id>`
+/// receipts, which exit 0 whether or not the acceptance holds, so `backlog reopen` refused all
+/// five: the check built to stop an arbitrary reopen was holding a wrong close shut. A command
+/// that only *looks up* a commit, a pull request or an id in prose can say where a claim was
+/// written and never that the acceptance is true. Only a command that *exercises* the acceptance —
+/// a test run, a probe of the live service, an `--explain`, a `gate` check — is a replay, and only
+/// a replay may refuse a reopen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// The command exercises the acceptance: it runs and can fail on it.
+    Replay,
+    /// The command only reads a reference: a commit, a pull request, an id in prose.
+    Citation,
+}
+
+impl Class {
+    /// The word stored with the receipt and printed in a record.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Replay => "replay",
+            Class::Citation => "citation",
+        }
+    }
+
+    /// The class a stored word names, `None` for anything else (an older engine's receipt).
+    pub fn named(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "replay" => Some(Class::Replay),
+            "citation" => Some(Class::Citation),
+            _ => None,
+        }
+    }
+
+    /// Whether this receipt may refuse a reopen: only a replay proves the acceptance holds.
+    pub fn blocks(self) -> bool {
+        matches!(self, Class::Replay)
+    }
+}
+
+/// Programs whose run is a lookup of something already written: history, a forge page, a file's
+/// text. `git log --grep`, `git show` and `gh pr view` all exit 0 for the wrong commit as readily
+/// as for the right one.
+const LOOKUPS: [&str; 18] = [
+    "git", "gh", "rg", "grep", "ag", "ack", "fd", "bat", "cat", "head", "tail", "sed", "awk", "jq",
+    "yq", "ls", "eza", "glow",
+];
+/// Programs that carry a test suite as an argument: `cargo test`, `npm test`, `go test ./...`.
+const RUNNERS: [&str; 9] = [
+    "cargo", "npm", "pnpm", "yarn", "bun", "go", "dotnet", "mvn", "mix",
+];
+/// Interpreters that carry the runner as an argument: `python -m pytest`, `node --test`.
+const INTERPRETERS: [&str; 8] = [
+    "python", "python3", "uv", "poetry", "pipenv", "ruby", "node", "bundle",
+];
+/// Programs that are a test suite on their own.
+const TESTERS: [&str; 12] = [
+    "pytest",
+    "py.test",
+    "tox",
+    "nox",
+    "jest",
+    "vitest",
+    "mocha",
+    "rspec",
+    "phpunit",
+    "bats",
+    "ctest",
+    "playwright",
+];
+/// A probe of the live acceptance: what it prints is the acceptance, not a note about it.
+const PROBES: [&str; 6] = ["curl", "xh", "http", "nc", "dig", "ping"];
+/// The `stenio` verbs and flags that run the engine's own checks against what is on disk.
+const EXERCISES: [&str; 13] = [
+    "gate",
+    "--gate",
+    "scan",
+    "--scan",
+    "diff",
+    "--diff",
+    "--explain",
+    "--self-test",
+    "verify",
+    "verify-host",
+    "verify-release",
+    "health",
+    "--health",
+];
+/// Programs that only add context to the command they wrap.
+const WRAPPERS: [&str; 6] = ["sudo", "env", "time", "nohup", "nice", "command"];
+
+/// True for `NAME=value` in front of a command, which adds nothing to what the command proves.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+/// True when the arguments name a test suite: `test`, `nextest`, `--test`, `-m pytest`,
+/// `test:unit`. A subcommand such as `build` or `run` does not.
+fn mentions_test(args: &[&str]) -> bool {
+    args.iter()
+        .any(|arg| arg.to_ascii_lowercase().contains("test"))
+}
+
+/// The class of one command, from its argv alone (GB-776).
+///
+/// The rule is positive: a command earns `replay` by being a test run, a probe, a `stenio` check
+/// or a `--explain`; everything else is a `citation`. The default is deliberate — blocking a
+/// reopen requires evidence that the command exercises the acceptance, and a script the engine
+/// cannot read (`bash scripts/check.sh`) is unprovable by its name, so it is a citation and never
+/// holds a close shut.
+pub fn classify(command: &[String]) -> Class {
+    let words: Vec<&str> = command
+        .iter()
+        .map(|word| word.trim())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        if !(is_assignment(word) || WRAPPERS.contains(word)) {
+            break;
+        }
+        at += 1;
+    }
+    let Some(program) = words.get(at) else {
+        return Class::Citation;
+    };
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let rest = words.get(at + 1..).unwrap_or_default();
+    if LOOKUPS.contains(&program) {
+        return Class::Citation;
+    }
+    if program == "stenio" {
+        return if rest.iter().any(|word| EXERCISES.contains(word)) {
+            Class::Replay
+        } else {
+            Class::Citation
+        };
+    }
+    if PROBES.contains(&program) || TESTERS.contains(&program) {
+        return Class::Replay;
+    }
+    if RUNNERS.contains(&program) || INTERPRETERS.contains(&program) {
+        return if mentions_test(rest) {
+            Class::Replay
+        } else {
+            Class::Citation
+        };
+    }
+    if ["make", "just", "task"].contains(&program) && mentions_test(rest) {
+        return Class::Replay;
+    }
+    Class::Citation
+}
+
+/// The command a receipt stored, as argv.
+pub fn command_of(receipt: &Value) -> Vec<String> {
+    receipt["command"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The class a stored receipt carries. A receipt recorded before the class existed is classified
+/// by its command here, so the citations already in the ledger read as citations instead of being
+/// trusted: the five closes GB-776 is about are exactly that case.
+pub fn class_of(receipt: &Value) -> Class {
+    receipt["class"]
+        .as_str()
+        .and_then(Class::named)
+        .unwrap_or_else(|| classify(&command_of(receipt)))
+}
+
 /// What a fingerprint left out, so the reader sees the tree it did not prove.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Excluded {
@@ -1084,6 +1268,23 @@ pub fn latest_of(store: &mut Store, row: &str) -> HubResult<Value> {
     Ok(json!({"ok": true, "receipt": receipt}))
 }
 
+/// The newest receipt of a row from the ledger this host reads, `None` when it holds none.
+/// A host without a ledger answers `None` instead of creating one: reading a proof must not
+/// write a store (GB-769: `backlog reopen` asks what a close claimed before re-running it).
+pub fn newest(row: &str) -> HubResult<Option<Value>> {
+    let name = row_name(row)?;
+    if let Some(server) = remote::declared()? {
+        let found = server.call("receipt_latest", json!({"row": name}))?;
+        return Ok(Some(found["receipt"].clone()).filter(|receipt| !receipt.is_null()));
+    }
+    let path = config::db_path()?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut store = Store::open(&path)?;
+    store.read(|conn| latest(conn, &name))
+}
+
 /// The newest blind review of a pull request, `null` when it has none.
 pub fn latest_pr(store: &mut Store, repo: &str, pr: u64) -> HubResult<Value> {
     let name = pr_resource(repo, pr);
@@ -1202,6 +1403,10 @@ pub fn run(book: &mut Ledger<'_>, worker: &str, row: &str, proof: &Proof<'_>) ->
 }
 
 fn finish(book: &mut Ledger<'_>, worker: &str, name: &str, payload: Value) -> HubResult<Value> {
+    let mut payload = payload;
+    // The class travels with the receipt: what its command can prove is decided once, where the
+    // command is recorded, and read back by `backlog close` and `backlog reopen` (GB-776).
+    payload["class"] = json!(classify(&command_of(&payload)).as_str());
     book.put(worker, name, &payload)?;
     let passed = if payload["stage"] == json!(PR_DIFF) {
         payload["verdict"] == json!("pass")
@@ -1758,12 +1963,16 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
     )
 }
 
-/// What `backlog close` reads from the ledger: the rows no receipt was found for, and the proof
-/// each other row carries, in the words the archive keeps.
+/// What `backlog close` reads from the ledger: the rows no receipt was found for, the proof
+/// each other row carries, in the words the archive keeps, and the rows whose receipt only cites
+/// a reference — those close as `provisional` (GB-776).
 #[derive(Debug, Default)]
 pub struct Gate {
     pub unverified: Vec<String>,
     pub proofs: std::collections::BTreeMap<String, String>,
+    /// Rows whose newest receipt is a citation: it names where a claim was written, not that the
+    /// acceptance holds.
+    pub cited: Vec<String>,
 }
 
 /// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
@@ -1794,6 +2003,9 @@ pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Gate
                 judge_in(batch, &receipt).map_err(|e| e.with("row", name.clone()))?;
                 if let Some(proof) = proof_of(&receipt) {
                     gate.proofs.insert(id.clone(), proof);
+                }
+                if class_of(&receipt) == Class::Citation {
+                    gate.cited.push(id.clone());
                 }
             }
             None => gate.unverified.push(id.clone()),
@@ -2488,5 +2700,61 @@ mod tests {
             .unwrap_or_default();
         assert!(refused.contains(&root.display().to_string()), "{refused}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_receipt_is_classified_by_what_its_command_can_prove() {
+        let class = |words: &[&str]| {
+            let command: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+            classify(&command)
+        };
+        // A citation looks a reference up and exits 0 whether the acceptance holds or not.
+        for command in [
+            vec!["git", "log", "--grep=GB-776", "--oneline"],
+            vec!["git", "show", "abc123"],
+            vec!["rg", "-n", "GB-776", "../backlog.md"],
+            vec!["gh", "pr", "view", "146"],
+            vec!["cat", "governance/doc.md"],
+            vec!["cargo", "build"],
+            vec!["bash", "scripts/check.sh"],
+            vec![],
+        ] {
+            assert_eq!(class(&command), Class::Citation, "{command:?}");
+        }
+        // A replay exercises the acceptance: it runs and can fail on it.
+        for command in [
+            vec!["cargo", "test", "--bin", "stenio"],
+            vec!["cargo", "nextest", "run"],
+            vec!["python", "-m", "pytest", "-q"],
+            vec!["node", "--test"],
+            vec!["make", "test"],
+            vec!["stenio", "--explain", "RUST-NO-UNWRAP"],
+            vec!["stenio", "gate", "--path", "/v"],
+            vec!["stenio", "backlog", "verify"],
+            vec!["curl", "-fsS", "localhost:8000/health"],
+            vec!["GB=1", "sudo", "cargo", "test"],
+            vec!["/usr/local/bin/pytest", "-k", "reopen"],
+        ] {
+            assert_eq!(class(&command), Class::Replay, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_stored_class_wins_and_an_old_receipt_is_classified_by_its_command() {
+        // A receipt recorded before the class existed: the five closes of GB-776 are this case.
+        let old = json!({"command": ["git", "log", "--grep=GB-132", "--oneline"]});
+        assert_eq!(class_of(&old), Class::Citation);
+        assert_eq!(
+            class_of(&json!({"command": ["cargo", "test"]})),
+            Class::Replay
+        );
+        // The stored word is the receipt's own judgement, and it is read back as written.
+        let stamped = json!({"command": ["git", "log", "--grep=GB-132"], "class": "replay"});
+        assert_eq!(class_of(&stamped), Class::Replay);
+        let stamped = json!({"command": ["cargo", "test"], "class": "citation"});
+        assert_eq!(class_of(&stamped), Class::Citation);
+        // A word no engine wrote names no class, so the command decides.
+        let unknown = json!({"command": ["cargo", "test"], "class": "maybe"});
+        assert_eq!(class_of(&unknown), Class::Replay);
     }
 }
