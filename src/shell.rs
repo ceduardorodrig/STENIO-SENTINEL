@@ -36,7 +36,17 @@ pub const CHAIN_ID: &str = "SH-SERIAL-CHAIN-NO-STOP";
 pub const CONVERGE_ID: &str = "SH-DEPLOY-CONVERGENCE";
 pub const BANNER_ID: &str = "DEPLOY-SUCCESS-AFTER-WARN";
 pub const NET_ID: &str = "INFRA-NET-NO-TIMEOUT";
-pub const IDS: [&str; 6] = [STDIN_ID, PIPE_ID, CHAIN_ID, CONVERGE_ID, BANNER_ID, NET_ID];
+/// GB-461: the last statement hides the failure of an earlier step.
+pub const MASK_ID: &str = "SH-CLEANUP-MASKS-FAILURE";
+pub const IDS: [&str; 7] = [
+    STDIN_ID,
+    PIPE_ID,
+    CHAIN_ID,
+    CONVERGE_ID,
+    BANNER_ID,
+    NET_ID,
+    MASK_ID,
+];
 
 /// Files under `root` (or `root` itself), without VCS, build and vendored trees.
 pub fn walk(root: &Path) -> impl Iterator<Item = PathBuf> {
@@ -696,6 +706,48 @@ pub fn unit_check(file: &str, content: &str) -> Vec<Violation> {
     out
 }
 
+/// GB-461: a script whose last statement is cleanup (`rm -f`, `true`, `exit 0`) reports success
+/// whatever the earlier step did, unless the script stops on the first failure. The homelab
+/// installer's remote `install_one` ended with `rm -f` and logged success after `sudo install` had
+/// failed, so the tool was never installed and the run said it was.
+fn mask_findings(file: &str, content: &str, lines: &[Line]) -> Vec<Violation> {
+    // `set -e`, `set -eu`, `set -euo pipefail`, `set -o errexit`: the first failure ends the script.
+    let stops = re!(r"(?im)^\s*set\s+(?:-[A-Za-z]*e[A-Za-z]*\b|-[A-Za-z]*o\s+errexit\b)");
+    // `cmd || exit 1` checks the failure where it happens: the cleanup below tells the truth.
+    let guarded = re!(r"\|\|\s*(?:exit|return)\b");
+    if hit(stops, content) || hit(guarded, content) {
+        return Vec::new();
+    }
+    // The last statement and only the last: cleanup, a bare success, or an explicit `exit 0`.
+    let cleanup = re!(r"^(?:rm\s+-[A-Za-z]*[rRfF][A-Za-z]*\s+\S|true\s*$|exit\s+0\b|:\s*$)");
+    // A step that can fail and whose failure the caller needs to see.
+    let step = re!(
+        r"\b(?:install|cp|mv|rsync|mkdir|chmod|chown|ln|tar|systemctl|apt-get|apt|dnf|pacman|cargo|make|curl|xh|wget|useradd|pip|npm)\b"
+    );
+    let Some(last) = lines.last() else {
+        return Vec::new();
+    };
+    if !hit(cleanup, &last.text) {
+        return Vec::new();
+    }
+    let earlier = &lines[..lines.len() - 1];
+    if !earlier.iter().any(|l| hit(step, &l.text)) {
+        return Vec::new();
+    }
+    vec![violation(
+        MASK_ID,
+        "Cleanup Hides The Failure Of An Earlier Step",
+        Severity::Warning,
+        file,
+        last,
+        &format!(
+            "the script ends with `{}`, which exits 0 whatever the step above did, and no `set -e` stops it on the first failure",
+            last.text.chars().take(80).collect::<String>()
+        ),
+        "Start the script with `set -euo pipefail`, or check the step (`install ... || exit 1`) before the cleanup line.",
+    )]
+}
+
 /// All shell rules over one script.
 pub fn check(file: &str, content: &str) -> Vec<Violation> {
     let lines = logical_lines(content);
@@ -705,6 +757,7 @@ pub fn check(file: &str, content: &str) -> Vec<Violation> {
     out.extend(converge_findings(file, &lines));
     out.extend(banner_findings(file, &lines));
     out.extend(net_findings(file, content, &lines));
+    out.extend(mask_findings(file, content, &lines));
     out
 }
 
@@ -1020,6 +1073,27 @@ const CASES: &[(&str, &str, &str, &str, bool)] = &[
         "warn \"ssh refused\"; ssh -o BatchMode=yes host 'true'\n",
         NET_ID,
         true,
+    ),
+    (
+        "cleanup masks a failed install",
+        "scripts/install_one.sh",
+        "#!/usr/bin/env bash\nsudo install -m 0755 \"$tool\" /usr/local/bin/tool\necho \"installed $tool\"\nmkdir -p /tmp/x\nrm -f /tmp/install_one.sh\n",
+        MASK_ID,
+        true,
+    ),
+    (
+        "set -e stops before the cleanup lie",
+        "scripts/install_one.sh",
+        "#!/usr/bin/env bash\nset -euo pipefail\nsudo install -m 0755 \"$tool\" /usr/local/bin/tool\nrm -f /tmp/install_one.sh\n",
+        MASK_ID,
+        false,
+    ),
+    (
+        "exit 1 on failure passes",
+        "scripts/install_one.sh",
+        "#!/usr/bin/env bash\ninstall -m 0755 \"$tool\" /usr/local/bin/tool || exit 1\nrm -f /tmp/install_one.sh\n",
+        MASK_ID,
+        false,
     ),
 ];
 
