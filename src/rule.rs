@@ -155,6 +155,27 @@ impl Rule {
         self
     }
 
+    /// Limits the rule to files whose path contains one of these fragments (e.g. `Dockerfile`).
+    pub fn only_in(mut self, fragments: &[&str]) -> Self {
+        self.path_includes = fragments.iter().map(|f| f.to_string()).collect();
+        self
+    }
+
+    /// Inverts the rule: the file must contain the pattern, and is reported at line 1 when it
+    /// does not. `must_match` was reachable only from `steniocheck.toml` custom rules before.
+    pub fn must_contain(mut self) -> Self {
+        self.must_match = true;
+        self
+    }
+
+    /// Reports only inside a file that also matches `context`; elsewhere the rule is silent.
+    /// (Different from `with_context`, which keeps a weaker severity outside the context.)
+    pub fn only_within(mut self, context: &str) -> Self {
+        self.requires_pattern = Some(context.to_string());
+        self.severity_without_requires = None;
+        self
+    }
+
     #[allow(dead_code)]
     pub fn with_fix(mut self, fix: &str) -> Self {
         self.fix_replacement = Some(fix.to_string());
@@ -813,7 +834,96 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Rename directory to lowercase kebab-case (e.g. sumaenima-hub, stirps-petri)."),
     ));
 
-    // ── 37. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
+    // ── 37. Infra: a container image pinned by tag alone (GB-331) ──────────
+    // An upstream base tag moved between two builds (local and registry images of one tag held
+    // different framework versions) and a third-party stack image moved under its tag before a
+    // production deploy. A pull that must be reproducible names a digest; the em dash here is
+    // the end of the line, so `image:tag@sha256:…` and `FROM scratch` stay silent.
+    rules.push(
+        Rule::new(
+            "IMAGE-PIN-DIGEST",
+            "infra",
+            Severity::Error,
+            "Container Image Pinned by Tag Without a Digest",
+            "A published tag can be re-pointed at any time. An image named by tag alone gives two builds of the same commit two different runtimes.",
+            r"(?m)^\s*FROM\s+(?:--platform=\S+\s+)?[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+\s*(?:[Aa][Ss]\s+\w+)?\s*$",
+            &["", "dockerfile", "prod"],
+            Some("Name the digest: FROM image:tag@sha256:<64 hex>; `docker buildx imagetools inspect image:tag` prints it."),
+        )
+        .only_in(&["Dockerfile"]),
+    );
+
+    // ── 38. Infra: a docker socket proxy with POST enabled (GB-323) ────────
+    // Three of five socket proxies ran with POST and CONTAINERS enabled and no authentication —
+    // root over the docker socket, reachable from the tailnet. The rule judges a file that
+    // actually runs the proxy, so a read-only proxy and an unrelated compose stay silent.
+    rules.push(
+        Rule::new(
+            "SOCKET-PROXY-POST",
+            "infra",
+            Severity::Error,
+            "Docker Socket Proxy Allows POST",
+            "A socket proxy with POST=1 hands root-equivalent control of the host to anything that can reach it; it is a write path to every container and volume.",
+            r#"(?m)^\s*POST\s*[:=]\s*["']?(?:1|true)\s*$"#,
+            &["yml", "yaml", "env"],
+            Some("Keep the proxy read-only: POST: 0 and CONTAINERS: 0. A verb enabled for a named consumer is a declared exception, not a default."),
+        )
+        .only_within("docker-socket-proxy"),
+    );
+
+    // ── 39. Governance: a repository copy of a built-in rule (GB-382) ──────
+    // The GOV-LOG-EN custom rule is a copy in ten repository files in three versions, so a fix
+    // in one repository never reaches the others. The built-in rule is the one definition.
+    rules.push(
+        Rule::new(
+            "CONF-CUSTOM-RULE-COPIES-BUILTIN",
+            "gov",
+            Severity::Error,
+            "Custom Rule Re-declares a Built-in Rule Id",
+            "A steniocheck.toml that declares an id the engine already ships is a drifting copy: it overrides the built-in rule in that repository and nowhere else.",
+            r#"(?m)^\s*id\s*=\s*"GOV-LOG-EN"\s*$"#,
+            &["toml"],
+            Some("Delete the [[rule]] block: GOV-LOG-EN ships with the engine. Change the built-in rule once, in the engine."),
+        )
+        .only_in(&["steniocheck.toml"]),
+    );
+
+    // ── 40. Governance: the OpenCode guard ignores the patch tool (GB-359) ─
+    // The plugin's tool switch lists write and edit only, so a config clobber made through
+    // `patch` never reaches the clobber guard. The file must name the tool it judges.
+    rules.push(
+        Rule::new(
+            "HOOK-PATCH-UNGUARDED",
+            "gov",
+            Severity::Error,
+            "Guard Plugin Does Not Judge the Patch Tool",
+            "A guard that lists the tools it judges and omits one of them fails open for that tool: the edit lands and no hook sees it.",
+            r"\bpatch\b",
+            &["ts"],
+            Some("Pass every file of a patch to the clobber guard before it is written."),
+        )
+        .only_in(&["rust-tools-guard"])
+        .must_contain(),
+    );
+
+    // ── 41. Governance: a queue row that leaves its directory (GB-344) ─────
+    // A published queue row pointed at ../agents/ and the vault scan said nothing, while the
+    // published copy reported three errors. A published queue is self-contained or it is red.
+    rules.push(
+        Rule::new(
+            "PUBLISHED-REF-OUTSIDE-TREE",
+            "gov",
+            Severity::Error,
+            "Queue Row Links Outside Its Directory",
+            "A queue row whose link starts with ../ resolves only in the tree it was written in; the published copy ships a broken reference.",
+            r"(?m)^\|\s*[*`]*\*\*[A-Z]{2}-\d+\*\*[*`]*\s*\|.*\]\(\.\./",
+            &["md"],
+            Some("Link inside the queue directory, or move the note with it. A published queue is self-contained."),
+        )
+        .only_in(&["backlog.md"]),
+    );
+
+    // ── 42. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
     if let Some(custom_rules) = &config.custom_rules {
         for cr in custom_rules {

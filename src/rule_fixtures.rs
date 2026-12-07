@@ -295,6 +295,41 @@ fn cases() -> Vec<Case> {
             "text",
             "",
         ),
+        // GB-331: a base image named by tag alone, against the digest-pinned form.
+        case(
+            "IMAGE-PIN-DIGEST",
+            "Dockerfile",
+            "FROM python:3.12-slim",
+            "FROM python:3.12-slim@sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        ),
+        // GB-323: the same proxy compose with POST enabled and held read-only.
+        case(
+            "SOCKET-PROXY-POST",
+            "stack/docker-compose.yml",
+            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 1",
+            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 0",
+        ),
+        // GB-382: a repository copy of the built-in GOV-LOG-EN rule, against its own id.
+        case(
+            "CONF-CUSTOM-RULE-COPIES-BUILTIN",
+            "steniocheck.toml",
+            "[[custom_rules]]\nid = \"GOV-LOG-EN\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
+            "[[custom_rules]]\nid = \"GOV-LOG-PT\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
+        ),
+        // GB-359: a guard plugin whose tool list never names the patch tool.
+        case(
+            "HOOK-PATCH-UNGUARDED",
+            "plugin/rust-tools-guard.ts",
+            "const judged = [\"write\", \"edit\"];",
+            "const judged = [\"write\", \"edit\", \"patch\"];",
+        ),
+        // GB-344: a queue row that links outside its own directory.
+        case(
+            "PUBLISHED-REF-OUTSIDE-TREE",
+            "queue/backlog.md",
+            "| **GB-1** | move the note | [agent](../agents/a.md) |",
+            "| **GB-1** | move the note | [note](note.md) |",
+        ),
         Case {
             config: "[topology]\nbackend_nodes = [\"node-a\"]\n",
             ..case(
