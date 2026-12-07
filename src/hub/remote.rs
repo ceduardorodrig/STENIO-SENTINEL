@@ -29,6 +29,9 @@ pub const HOOK_TIMEOUT_SECS: u64 = 4;
 struct Declaration {
     url: String,
     token_file: String,
+    /// The worker this machine speaks as; `--worker` and `STENIO_HUB_WORKER` still win.
+    #[serde(default)]
+    worker: Option<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -37,6 +40,7 @@ struct Declaration {
 pub struct Remote {
     url: String,
     token_file: PathBuf,
+    worker: Option<String>,
     timeout: Duration,
 }
 
@@ -81,10 +85,16 @@ fn checked_url(url: &str) -> HubResult<String> {
     )))
 }
 
-fn build(url: &str, token_file: &str, timeout: Option<u64>) -> HubResult<Remote> {
+fn build(
+    url: &str,
+    token_file: &str,
+    worker: Option<String>,
+    timeout: Option<u64>,
+) -> HubResult<Remote> {
     Ok(Remote {
         url: checked_url(url)?,
         token_file: expand(token_file)?,
+        worker: worker.filter(|w| !w.trim().is_empty()),
         timeout: Duration::from_secs(timeout.unwrap_or(TIMEOUT_SECS).clamp(1, 120)),
     })
 }
@@ -113,7 +123,7 @@ fn parse_at(text: &str, read: &Path, wanted: &Path) -> HubResult<Remote> {
     }
     let d: Declaration = toml::from_str(text)
         .map_err(|e| HubError::Store(format!("invalid {}: {e}", read.display())))?;
-    build(&d.url, &d.token_file, d.timeout_secs)
+    build(&d.url, &d.token_file, d.worker, d.timeout_secs)
 }
 
 /// The declared server, if any: `STENIO_HUB_URL`, else nothing when `STENIO_HUB_DB` names a
@@ -122,7 +132,7 @@ pub fn declared() -> HubResult<Option<Remote>> {
     if let Some(url) = var(URL_ENV) {
         let token = var(TOKEN_FILE_ENV)
             .ok_or_else(|| HubError::Store(format!("{URL_ENV} is set without {TOKEN_FILE_ENV}")))?;
-        return build(&url, &token, None).map(Some);
+        return build(&url, &token, None, None).map(Some);
     }
     if var(DB_ENV).is_some() {
         return Ok(None);
@@ -304,6 +314,7 @@ pub fn operate(server: &Remote, op: &str, mut args: Map<String, Value>) -> HubRe
     ];
     if needs_worker.contains(&op) && !args.contains_key("worker") {
         let worker = config::worker_or_env(None)
+            .or_else(|| server.worker.clone())
             .ok_or_else(|| HubError::Usage("missing argument 'worker'".to_string()))?;
         args.insert("worker".to_string(), json!(worker));
     }
@@ -369,6 +380,19 @@ mod tests {
         assert!(checked_url("http://127.0.0.1:8797").is_ok());
         assert!(checked_url("http://127.0.0.1.example").is_err());
         assert!(checked_url("http://h.example").is_err());
+    }
+
+    #[test]
+    fn a_declared_worker_is_accepted() {
+        let parsed = toml::from_str::<Declaration>(
+            "url = \"http://127.0.0.1:8797\"\nworker = \"w-1\"\ntoken_file = \"t\"\n",
+        );
+        assert!(
+            parsed
+                .as_ref()
+                .is_ok_and(|d| d.worker.as_deref() == Some("w-1")),
+            "{parsed:?}"
+        );
     }
 
     #[test]

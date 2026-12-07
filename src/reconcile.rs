@@ -583,26 +583,91 @@ pub fn parse_docker_names(stdout: &str) -> Vec<Entity> {
 }
 
 pub fn parse_systemd_units(stdout: &str) -> Vec<Entity> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let line = line.trim_end();
-        if line.trim().is_empty() {
+    // Two shapes arrive here, because two selectors feed the same parser:
+    //   "<unit>\t<fragment-path>"   — a per-unit `systemctl show --value` loop
+    //   "Id=<unit>\nFragmentPath=<path>\nActiveState=<state>"  — one bulk
+    //                                 `systemctl show` for every unit
+    // The bulk form prints key=value blocks separated by a blank line, keeps the
+    // `\x2d` escape of a generated unit name (as `list-units` prints it — it is
+    // part of the identity, never a byte to decode), may print an empty
+    // FragmentPath, and may report ActiveState: `--state=active '*'` also admits
+    // a unit still `activating`, which `list-units --state=active` omits. A block
+    // with a state other than `active` is therefore dropped; a block that reports
+    // no state at all (tab form, older systemd) is kept.
+    let mut out: Vec<Entity> = Vec::new();
+    let mut block = SystemdBlock::default();
+    for raw in stdout.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(entity) = take_systemd_block(&mut block) {
+                out.push(entity);
+            }
             continue;
         }
-        let mut parts = line.splitn(2, '\t');
-        let name = parts.next().unwrap_or("").trim();
-        if name.is_empty() {
+        if line.contains('\t') {
+            // Tab form: "<unit>\t<path>" on one line.
+            if let Some(entity) = take_systemd_block(&mut block) {
+                out.push(entity);
+            }
+            let mut parts = line.splitn(2, '\t');
+            let name = parts.next().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            let path = parts.next().unwrap_or("").trim();
+            out.push(systemd_entity(name, path));
             continue;
         }
-        let path = parts.next().unwrap_or("").trim();
-        let unit = name.strip_suffix(".service").unwrap_or(name).to_string();
-        let operator = path.starts_with("/etc/systemd/") || path.contains("/.config/systemd/");
-        out.push(Entity {
-            name: unit,
-            operator,
-        });
+        match trimmed.split_once('=') {
+            Some(("Id", value)) => {
+                if let Some(entity) = take_systemd_block(&mut block) {
+                    out.push(entity);
+                }
+                block.id = Some(value.to_string());
+            }
+            Some(("FragmentPath", value)) => block.path = Some(value.to_string()),
+            Some(("ActiveState", value)) => block.state = Some(value.to_string()),
+            // Any other property is not needed: the selector asks for three.
+            _ => {}
+        }
+    }
+    if let Some(entity) = take_systemd_block(&mut block) {
+        out.push(entity);
     }
     out
+}
+
+/// The three properties one bulk `systemctl show` block carries.
+#[derive(Default)]
+struct SystemdBlock {
+    id: Option<String>,
+    path: Option<String>,
+    state: Option<String>,
+}
+
+/// Emits the block that just ended, clearing it either way.
+fn take_systemd_block(block: &mut SystemdBlock) -> Option<Entity> {
+    let id = block.id.take();
+    let path = block.path.take();
+    let state = block.state.take();
+    let id = id?;
+    if state.is_some_and(|s| s != "active") {
+        return None;
+    }
+    Some(systemd_entity(&id, &path.unwrap_or_default()))
+}
+
+/// One systemd unit: the `.service` suffix is dropped and the fragment path
+/// decides whether the operator owns it (base-OS units stay visible for
+/// staleness but are hidden from drift).
+fn systemd_entity(name: &str, path: &str) -> Entity {
+    let unit = name.strip_suffix(".service").unwrap_or(name).to_string();
+    let operator = path.starts_with("/etc/systemd/") || path.contains("/.config/systemd/");
+    Entity {
+        name: unit,
+        operator,
+    }
 }
 
 pub fn parse_ss_processes(stdout: &str) -> Vec<Entity> {
@@ -1462,6 +1527,66 @@ mod tests {
         assert_eq!(units[0].name, "hl-infer");
         assert!(units[0].operator);
         assert!(!units[1].operator);
+    }
+
+    #[test]
+    fn systemd_units_bulk_key_value_form_matches_tab_form() {
+        // Two shapes leave this parser, because two commands feed it:
+        //   "<unit>\t<path>"                  — the per-unit `systemctl show --value` loop
+        //   "Id=<unit>\nFragmentPath=<path>"  — the bulk `systemctl show` invocation
+        // The bulk form prints key=value blocks separated by a blank line, and on
+        // systemd 254+ a generated unit name keeps its `\x2d` escape for a literal
+        // `-` (`systemctl-escape`), exactly as `list-units` does. Both shapes must
+        // therefore yield the SAME entities: same names, same operator flag.
+        let tab = "hl-infer.service\t/etc/systemd/system/hl-infer.service\n\
+                   systemd-fsck@dev-disk-by\\x2dlabel-UEFI.service\t/usr/lib/systemd/system/systemd-fsck@.service\n\
+                   dbus.service\t/usr/lib/systemd/system/dbus.service\n";
+        let bulk = "Id=hl-infer.service\nFragmentPath=/etc/systemd/system/hl-infer.service\n\n\
+                    Id=systemd-fsck@dev-disk-by\\x2dlabel-UEFI.service\nFragmentPath=/usr/lib/systemd/system/systemd-fsck@.service\n\n\
+                    Id=dbus.service\nFragmentPath=/usr/lib/systemd/system/dbus.service\n\n";
+        let a = parse_systemd_units(tab);
+        let b = parse_systemd_units(bulk);
+        assert_eq!(a.len(), 3, "tab form: {a:?}");
+        assert_eq!(b.len(), 3, "bulk form: {b:?}");
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.name, y.name);
+            assert_eq!(x.operator, y.operator);
+        }
+        // `\x2d` is part of the identity — decoded, the name would stop matching
+        // the catalogue and the entity would read as REALITY-UNDECLARED.
+        assert_eq!(b[1].name, "systemd-fsck@dev-disk-by\\x2dlabel-UEFI");
+        assert!(!b[1].operator);
+    }
+
+    #[test]
+    fn systemd_units_bulk_form_keeps_empty_path_and_last_block() {
+        // A unit with no fragment (generated, transient) still exists; the last
+        // block arrives without a trailing blank line and must not be dropped.
+        let bulk = "Id=a.service\nFragmentPath=/etc/systemd/system/a.service\n\n\
+                    Id=generated.service\nFragmentPath=\n\n\
+                    Id=last.service\nFragmentPath=/usr/lib/systemd/system/last.service\n";
+        let units = parse_systemd_units(bulk);
+        assert_eq!(units.len(), 3, "got {units:?}");
+        assert_eq!(units[1].name, "generated");
+        assert!(!units[1].operator);
+        assert_eq!(units[2].name, "last");
+        assert!(!units[2].operator);
+    }
+
+    #[test]
+    fn systemd_units_bulk_form_drops_units_that_are_not_active() {
+        // `systemctl show --state=active '*'` also admits a unit still
+        // `activating` — seen on ybyra: `user@0.service` mid-login, absent from
+        // `list-units --state=active`. The one-fork selector therefore reports
+        // ActiveState, and the parser keeps the set `list-units` prints: active
+        // only. A block without ActiveState (tab form, older systemd) is kept.
+        let bulk = "Id=active.service\nFragmentPath=/etc/systemd/system/active.service\nActiveState=active\n\n\
+                    Id=starting.service\nFragmentPath=/etc/systemd/system/starting.service\nActiveState=activating\n\n\
+                    Id=old.service\nFragmentPath=\nActiveState=inactive\n";
+        let units = parse_systemd_units(bulk);
+        assert_eq!(units.len(), 1, "got {units:?}");
+        assert_eq!(units[0].name, "active");
+        assert!(units[0].operator);
     }
 
     #[test]

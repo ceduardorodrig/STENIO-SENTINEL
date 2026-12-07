@@ -279,8 +279,28 @@ fn a_row_closes_only_on_a_receipt_and_a_hand_move_is_found() {
     ]);
     assert_ne!(code, 0);
     assert!(text.contains("outside"), "{text}");
-    // Only the owner accepts a change.
-    assert_ne!(home.said(&["backlog", "adopt", "--path", &root]).0, 0);
+    // Accepting a change is an audited action, not an owner's terminal: it needs a reason, and
+    // with one it lands here, in a process with no terminal at all.
+    let (code, text) = home.said(&["backlog", "adopt", "--path", &root]);
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("--why"), "{text}");
+    let (code, text) = home.said(&[
+        "backlog",
+        "adopt",
+        "--path",
+        &root,
+        "--why",
+        "AT3 hand-moved the row; accepted",
+        "--worker",
+        &worker,
+    ]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = home.said(&["backlog", "verify", "--path", &root, "--json"]);
+    assert_eq!(code, 0, "{text}");
+    let report: serde_json::Value = serde_json::from_str(text.trim()).expect("json");
+    let adopted = &report["adopts"][0];
+    assert_eq!(adopted["why"], "AT3 hand-moved the row; accepted");
+    assert_eq!(adopted["worker"], worker.as_str());
 }
 
 #[test]

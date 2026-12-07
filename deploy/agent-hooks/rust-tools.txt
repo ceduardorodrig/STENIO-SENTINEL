@@ -1,0 +1,17 @@
+# Canonical blocked-command list for every agent harness (rule 0).
+#
+# Single source of truth: the Rust-tools guard reads it, and
+# sync-opencode-permissions.sh generates the OpenCode deny rules from it.
+# Format: <command>=<replacement shown to the agent>
+# Edit here, then run: scripts/agent-hooks/sync-opencode-permissions.sh
+ls=eza --icons --group-directories-first
+cat=bat --paging=never --style=plain
+find=fd
+grep=rg
+sed=sd
+diff=delta
+du=dust
+df=duf
+ps=procs
+top=btm
+htop=btm

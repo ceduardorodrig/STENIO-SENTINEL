@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backlog::{self, audit_backlog};
 use crate::baseline::Whitelist;
+use crate::build_paths;
 use crate::config::SteniocheckConfig;
 use crate::cv::audit_curriculum_vitae;
 use crate::doc::audit_documentation;
@@ -111,6 +112,17 @@ fn run_frappe(req: &Request, config: &SteniocheckConfig) -> Result<Vec<Violation
     let mut violations = frappe::audit(&req.path, &fc)?;
     violations.extend(docrules::language_findings(&req.path));
     Ok(violations)
+}
+
+/// Keeps the findings that name a file the base revision changed. `--diff` judges what changed;
+/// pre-existing findings elsewhere must not turn a one-line edit into a blocked turn.
+fn retain_changed(found: &mut Vec<Violation>, repo: &Path, changed: &[PathBuf]) {
+    found.retain(|v| {
+        changed.iter().any(|c| {
+            let name = c.strip_prefix(repo).unwrap_or(c);
+            Path::new(&v.file_path).ends_with(name)
+        })
+    });
 }
 
 pub fn run(req: &Request) -> Result<Outcome, String> {
@@ -344,7 +356,9 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
                                     // The mirror holds the real composes, so it must be
                                     // governed by the vault's data file, not the fallback.
                                     let gpu_consumers = infra::load_gpu_consumers(&req.path);
-                                    let mirror_report = audit_compose_dir(mirror, &gpu_consumers);
+                                    let llm_consumers = infra::load_llm_consumers(&req.path);
+                                    let mirror_report =
+                                        audit_compose_dir(mirror, &gpu_consumers, &llm_consumers);
                                     infra.total_files_scanned += mirror_report.total_files_scanned;
                                     infra.violations.extend(mirror_report.violations);
                                     infra.messages.extend(mirror_report.messages);
@@ -565,18 +579,27 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         let mut found = shell::audit(repo);
         found.extend(lockparity::audit(repo));
         if let Some(base) = diff_target {
-            let changed = match gitfiles::changed(repo, base) {
-                Ok(files) => files,
-                Err(e) => return Err(e),
-            };
-            found.retain(|v| {
-                changed.iter().any(|c| {
-                    let name = c.strip_prefix(repo).unwrap_or(c);
-                    Path::new(&v.file_path).ends_with(name)
-                })
-            });
+            let changed = gitfiles::changed(repo, base)?;
+            retain_changed(&mut found, repo, &changed);
         }
         report.violations.extend(found);
+    }
+
+    // ── Build paths (BUILD-PATH-EXISTS, GB-193) ────────────────────────────
+    // A COPY/ADD source, a compose build declaration and a relative bind mount are resolved
+    // against the tree the build would read; the build is the only other place that notices a
+    // path was renamed or deleted, and it notices during a release.
+    let mut build_messages = Vec::new();
+    let should_audit_build = (is_hub_active || is_homelab_active)
+        && (tag_lower.as_deref() == Some("infra") || tag_lower.is_none())
+        && only_rule.is_none_or(|s| s.eq_ignore_ascii_case(build_paths::RULE_ID));
+    if should_audit_build {
+        let found = build_paths::audit(&req.path);
+        report.total_files_scanned += found.total_files_scanned;
+        build_messages = found.messages;
+        let mut found_violations = found.violations;
+        selectors::retain_tag(&mut found_violations, tag_lower.as_deref(), &all_rules);
+        report.violations.extend(found_violations);
     }
 
     // ── CI workflow rules (CI-STEP-STENIO-PARITY GB-262, CI-RUST-COMPILE-ON-DEPENDENCY-PR GB-272, CI-RULE-SCOPE-NEVER-INVOKED GB-283)
@@ -692,6 +715,11 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         .retain(|v| selectors::wanted(v, only_rule));
     report.recount();
 
+    // GB-036: the duplication pass is not a gate-only lens. `--path <dir>` used to answer
+    // "0 ARCH-DRY-DUPLICATION" on the very tree where `--gate --path <dir>` found dozens, so the
+    // same tree had two verdicts. A directory is scanned for duplication in both modes; a single
+    // file keeps the fast path (a DRY pass over one file costs more than the whole scan of it).
+    let dry_target_is_directory = req.path.is_dir();
     if req.gate {
         let integrity = guardian::audit_stenio_integrity(&guardian_src);
         for alert in integrity.tamper_alerts {
@@ -706,7 +734,16 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
                 suggestion: Some("Restore the engine sources and rebuild.".to_string()),
             });
         }
-        let (found, _, _) = dry::scan_dry_directory(&req.path, 6, &dry_whitelist);
+    }
+    if req.gate || dry_target_is_directory {
+        let (mut found, _, _) = dry::scan_dry_directory(&req.path, 6, &dry_whitelist);
+        // `--diff` judges what changed: pre-existing duplication elsewhere must not turn a
+        // one-line edit into a blocked turn. The gate has no diff and judges the whole tree.
+        if let Some(base) = diff_target {
+            let repo = dependabot::repo_root(&req.path, &scan_target);
+            let changed = gitfiles::changed(repo, base)?;
+            retain_changed(&mut found, repo, &changed);
+        }
         report.violations.extend(found);
     }
     report.violations.extend(diagnostics);
@@ -752,6 +789,11 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
             is_homelab_active && !homelab_messages.is_empty(),
             "Mnemocine Homelab Subsystem (Infrastructure)",
             homelab_messages,
+        ),
+        (
+            should_audit_build && !build_messages.is_empty(),
+            "Build Path Subsystem (Dockerfile & Compose)",
+            build_messages,
         ),
         (
             is_vault_active && !vault_messages.is_empty(),
