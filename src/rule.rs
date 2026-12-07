@@ -898,7 +898,6 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Scope the broad rule to the targets it owns (`up{job!~\"a|b\"} == 0`) or delete it and keep the per-job rules."),
     ));
 
-
     // ── 42. GB-577..613 batch: five deterministic shapes the fleet kept finding by hand ──
 
     // GB-607: a documented command substitution cut by the output redaction layer names a path
@@ -977,7 +976,6 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         &["sh", "bash"],
         Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
     ));
-
 
     // ── 43. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
