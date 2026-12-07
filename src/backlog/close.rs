@@ -17,10 +17,12 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 
 use super::integrity::cells;
-use super::merge::{Fingerprint, Rewrite, RowOp};
+use super::merge::{Fingerprint, Rewrite, RowOp, Snapshot};
 use super::{
-    ARCHIVE_REL, BACKLOG_REL, CLOSED_STATES, Queue, extract_id, normalize_header, remove_pending,
+    ARCHIVE_REL, BACKLOG_REL, CLOSED_STATES, Queue, audit_queue, extract_id, normalize_header,
+    registry, remove_pending, resolve_queue_dir,
 };
+use crate::opportunity::guarded_write;
 
 /// One row to close.
 #[derive(Clone, Debug)]
@@ -30,6 +32,8 @@ pub struct CloseItem {
     pub state: String,
     /// How it was resolved (or why it was discarded).
     pub note: String,
+    /// Who proved it, when the ledger says: the reviewer and the hand-back it reviewed.
+    pub proof: Option<String>,
 }
 
 /// A computed file change: the row operations, never a document to overwrite.
@@ -46,6 +50,18 @@ pub struct Change {
     pub fingerprint: Fingerprint,
 }
 
+/// One queue as the plan read it, with the row operations the write must merge.
+struct QueueFiles {
+    queue: Queue,
+    dir: PathBuf,
+    active: Snapshot,
+    active_lines: Vec<String>,
+    archive: Snapshot,
+    archive_lines: Vec<String>,
+    remove: Vec<RowOp>,
+    append: Vec<RowOp>,
+}
+
 /// What [`plan`] computed.
 #[derive(Debug)]
 pub struct Plan {
@@ -59,9 +75,6 @@ pub struct Plan {
     pub checks: Vec<String>,
     queues: Vec<(Queue, PathBuf)>,
 }
-
-// The plan reports the shared shape: rows, changes, warnings, queues and checks.
-super::queue_plan!(Plan);
 
 /// A header-led id table: header names and the line index of its last row.
 struct IdTable {
@@ -135,6 +148,13 @@ fn archive_row(
             .cloned()
     };
     let note = clean_note(&item.note);
+    let proof = item
+        .proof
+        .as_deref()
+        .map(clean_note)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(" Proof: {p}."))
+        .unwrap_or_default();
     let origin = from(&["origin", "origem"]).unwrap_or_default();
     let out: Vec<String> = archive_header
         .iter()
@@ -145,12 +165,12 @@ fn archive_row(
                 for open in ["Status: open.", "Status: in progress.", "Status: blocked."] {
                     text = text.replace(open, "Status: closed.");
                 }
-                let recurrence = from(&["recurrence", "recorrência", "recorrencia"]);
-                if let Some(rec) = recurrence.filter(|rec| rec.chars().any(|c| c.is_ascii_digit()))
-                {
-                    text = format!("{text} Recurrence: {rec}.");
+                if let Some(rec) = from(&["recurrence", "recorrência", "recorrencia"]) {
+                    if rec.chars().any(|c| c.is_ascii_digit()) {
+                        text = format!("{text} Recurrence: {rec}.");
+                    }
                 }
-                format!("{text} Closed {date} ({}): {note}.", item.state)
+                format!("{text} Closed {date} ({}): {note}.{proof}", item.state)
             }
             "ref" => from(&["ref"]).unwrap_or_default(),
             "sev" | "severity" | "severidade" => {
@@ -187,17 +207,31 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
         return Err(format!("--date '{date}' is not YYYY-MM-DD"));
     }
+    // One spelling per row: `GB-1`, `gb-001` and `GB-001` name the same row of the queue.
+    let items: Vec<CloseItem> = items
+        .iter()
+        .map(|item| {
+            super::ids::canonical(&item.id)
+                .map(|id| CloseItem {
+                    id,
+                    state: item.state.clone(),
+                    note: item.note.clone(),
+                    proof: item.proof.clone(),
+                })
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<_, String>>()?;
     let mut seen = BTreeSet::new();
     // GB-673: a discarded note names the row that absorbs it; that id is resolved before anything
     // is planned, so a mother that closed, vanished or cannot absorb refuses the whole batch.
-    let checks = super::mother::check(root, items)?;
+    let checks = super::mother::check(root, &items)?;
     // One entry per queue: what it read, and the row operations the write will merge.
-    let mut files: BTreeMap<String, super::QueueFiles> = BTreeMap::new();
+    let mut files: BTreeMap<String, QueueFiles> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
 
-    for item in items {
-        let id = item.id.trim().to_uppercase();
+    for item in &items {
+        let id = item.id.clone();
         if !seen.insert(id.clone()) {
             return Err(format!("{id} is listed twice"));
         }
@@ -210,22 +244,55 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
         if clean_note(&item.note).is_empty() {
             return Err(format!("{id}: a closing note is mandatory"));
         }
-        let f = super::files_for(root, &mut files, &id)?;
-        let prefix = f.read.queue.prefix.clone();
-        let active = &mut f.read.active_lines;
-        let archive = &mut f.read.archive_lines;
+        let q = registry()
+            .into_iter()
+            .find(|q| extract_id(&id, &q.prefix).is_some())
+            .ok_or_else(|| format!("{id}: no queue has this prefix (backlog-queues.toml)"))?;
+        if !files.contains_key(&q.prefix) {
+            let dir = resolve_queue_dir(root, &q).ok_or_else(|| {
+                format!("{id}: queue {} not found under {}", q.name, root.display())
+            })?;
+            let active = Snapshot::read(&dir.join(BACKLOG_REL))?;
+            let archive = Snapshot::read(&dir.join(ARCHIVE_REL))?;
+            files.insert(
+                q.prefix.clone(),
+                QueueFiles {
+                    active_lines: active.text.split('\n').map(str::to_string).collect(),
+                    archive_lines: archive.text.split('\n').map(str::to_string).collect(),
+                    active,
+                    archive,
+                    remove: Vec::new(),
+                    append: Vec::new(),
+                    queue: q.clone(),
+                    dir,
+                },
+            );
+        }
+        let Some(f) = files.get_mut(&q.prefix) else {
+            return Err(format!("{id}: queue not loaded"));
+        };
+        let active = &mut f.active_lines;
+        let archive = &mut f.archive_lines;
 
-        let archived = rows_of(archive, &id, &prefix);
+        let archived = rows_of(archive, &id, &q.prefix);
         if let Some(i) = archived.first() {
             return Err(format!(
                 "{id} is already in {ARCHIVE_REL} (line {}); nothing written",
                 i + 1
             ));
         }
-        let found = rows_of(active, &id, &prefix);
+        let found = rows_of(active, &id, &q.prefix);
         let at = match found.as_slice() {
             [one] => *one,
-            [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
+            [] => {
+                let active_text = active.join("\n");
+                let archive_text = archive.join("\n");
+                return Err(super::ids::absent(
+                    &id,
+                    BACKLOG_REL,
+                    &[&active_text, &archive_text],
+                ));
+            }
             many => {
                 let lines: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
                 return Err(format!(
@@ -237,14 +304,22 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
         };
         // The header that governs this row is the nearest one above it.
         let active_header = super::governing_header(active.as_slice(), at, id.as_str())?;
-        let row = super::row_cells(active, at, &active_header, &id)?;
+        let row = cells(&active[at]);
+        if row.len() != active_header.len() {
+            return Err(format!(
+                "{id}: line {} has {} cells, the header has {} (an unescaped '|'?); fix the row first; nothing written",
+                at + 1,
+                row.len(),
+                active_header.len()
+            ));
+        }
         let table = id_table(archive)
             .ok_or_else(|| format!("{id}: {ARCHIVE_REL} has no '| ID |' table; nothing written"))?;
         let new_row = archive_row(&table.header, &active_header, &row, item, date);
         archive.insert(table.last + 1, new_row.clone());
         let expect = active.remove(at);
         f.append.push(RowOp::Append {
-            prefix: prefix.clone(),
+            prefix: q.prefix.clone(),
             new: new_row.clone(),
         });
         f.remove.push(RowOp::Remove {
@@ -271,38 +346,36 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     let mut handled = BTreeSet::new();
     let mut queues = Vec::new();
     for f in files.into_values() {
-        let apath = f.read.dir.join(BACKLOG_REL);
-        let hpath = f.read.dir.join(ARCHIVE_REL);
+        let apath = f.dir.join(BACKLOG_REL);
+        let hpath = f.dir.join(ARCHIVE_REL);
         // The queue files may carry their own `pending:` frontmatter: take the closed ids off it
         // in the same write, and only those the plan saw there.
         let queued = |text: &str| super::merge::present_pending(text, &ids);
         archives.push(Change {
             path: hpath.clone(),
-            after: remove_pending(&f.read.archive_lines.join("\n"), &ids)
-                .unwrap_or_else(|| f.read.archive_lines.join("\n")),
-            before: f.read.archive.text.clone(),
-            fingerprint: f.read.archive.fingerprint.clone(),
+            after: remove_pending(&f.archive_lines.join("\n"), &ids)
+                .unwrap_or_else(|| f.archive_lines.join("\n")),
+            before: f.archive.text.clone(),
+            fingerprint: f.archive.fingerprint.clone(),
             rewrite: Rewrite {
                 rows: f.append,
-                drop_pending: queued(&f.read.archive.text),
-                add_pending: Vec::new(),
+                drop_pending: queued(&f.archive.text),
             },
         });
         actives.push(Change {
             path: apath.clone(),
-            after: remove_pending(&f.read.active_lines.join("\n"), &ids)
-                .unwrap_or_else(|| f.read.active_lines.join("\n")),
-            before: f.read.active.text.clone(),
-            fingerprint: f.read.active.fingerprint.clone(),
+            after: remove_pending(&f.active_lines.join("\n"), &ids)
+                .unwrap_or_else(|| f.active_lines.join("\n")),
+            before: f.active.text.clone(),
+            fingerprint: f.active.fingerprint.clone(),
             rewrite: Rewrite {
                 rows: f.remove,
-                drop_pending: queued(&f.read.active.text),
-                add_pending: Vec::new(),
+                drop_pending: queued(&f.active.text),
             },
         });
         handled.insert(apath);
         handled.insert(hpath);
-        queues.push((f.read.queue, f.read.dir));
+        queues.push((f.queue, f.dir));
     }
     let mut candidates = documents(root);
     for (_, dir) in &queues {
@@ -351,7 +424,41 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
 /// every file untouched and a row another worker wrote is kept; on a write failure the files
 /// already written are restored.
 pub fn apply(plan: &Plan) -> Result<Vec<String>, String> {
-    super::merge::write_plan(&plan.changes)
+    let mut prepared = Vec::new();
+    for c in &plan.changes {
+        let snapshot = Snapshot {
+            path: c.path.clone(),
+            text: c.before.clone(),
+            fingerprint: c.fingerprint.clone(),
+        };
+        prepared.push(super::merge::prepare(&snapshot, &c.rewrite)?);
+    }
+    let mut notes = Vec::new();
+    for (n, merged) in prepared.iter().enumerate() {
+        if merged.unchanged() {
+            continue;
+        }
+        if let Err(e) = guarded_write(&merged.path, &merged.fresh, &merged.text) {
+            let mut left = Vec::new();
+            for done in prepared[..n].iter().rev() {
+                if done.unchanged() {
+                    continue;
+                }
+                if guarded_write(&done.path, &done.text, &done.fresh).is_err() {
+                    left.push(done.path.display().to_string());
+                }
+            }
+            return Err(if left.is_empty() {
+                format!("{e}; earlier writes were restored")
+            } else {
+                format!("{e}; could NOT restore: {}", left.join(", "))
+            });
+        }
+        if let Some(note) = merged.note() {
+            notes.push(note);
+        }
+    }
+    Ok(notes)
 }
 
 #[derive(Parser, Debug)]
@@ -398,8 +505,6 @@ struct CloseArgs {
     worker: Option<String>,
 }
 
-super::queue_args!(CloseArgs);
-
 /// Parses the batch file format of `--file`.
 pub fn parse_batch(text: &str, default_state: &str) -> Result<Vec<CloseItem>, String> {
     let mut out = Vec::new();
@@ -422,6 +527,7 @@ pub fn parse_batch(text: &str, default_state: &str) -> Result<Vec<CloseItem>, St
             id: id.to_string(),
             state: state.to_string(),
             note: note.to_string(),
+            proof: None,
         });
     }
     Ok(out)
@@ -443,9 +549,17 @@ fn collect_items(a: &CloseArgs) -> Result<Vec<CloseItem>, String> {
             id: id.clone(),
             state: a.state.clone(),
             note: note.clone(),
+            proof: None,
         }));
     }
-    Ok(items)
+    items
+        .into_iter()
+        .map(|item| {
+            super::ids::canonical(&item.id)
+                .map(|id| CloseItem { id, ..item })
+                .map_err(|e| e.to_string())
+        })
+        .collect()
 }
 
 /// GB-475: a row is resolved only on a receipt; one without it may be discarded (and is reported
@@ -477,49 +591,127 @@ pub fn proven(
 
 /// Entry point of `stenio backlog close`. Exit codes: 0 done, 1 refused, 2 usage, 3 ledger unavailable.
 pub fn run_cli(argv: &[String]) -> i32 {
-    run(argv).unwrap_or_else(|code| code)
-}
-
-/// The verb itself: `Err(code)` is the exit code a refusal returns.
-fn run(argv: &[String]) -> Result<i32, i32> {
-    let (a, root, date, items, prefixes) = super::head(argv, collect_items, |i| i.id.clone())?;
+    let a = match CloseArgs::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => return crate::util::usage_exit(&e),
+    };
+    let root = crate::opportunity::vault_root(a.path.as_deref());
+    let date = a
+        .date
+        .clone()
+        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+    let mut items = match collect_items(&a) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let mut prefixes: Vec<String> = items
+        .iter()
+        .filter_map(|i| i.id.split_once('-'))
+        .map(|(prefix, _)| prefix.trim().to_uppercase())
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
     // GB-354: a recorded proof that the tree has left behind does not close a row.
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-    let unverified = match crate::hub::receipt::refuse_invalid(&ids) {
+    let gate = match crate::hub::receipt::refuse_invalid(&ids) {
         Ok(found) => found.unwrap_or_default(),
         Err(e) => {
             eprintln!("{e}");
-            return Err(e.exit_code());
+            return e.exit_code();
         }
     };
+    // The archive names who proved the row and the hand-back it reviewed, read from the ledger and
+    // never from the note the caller wrote.
+    for item in &mut items {
+        item.proof = gate.proofs.get(&item.id).cloned();
+    }
+    let unverified = gate.unverified;
+    // A queue another worker holds is said first.
+    if let Err(e) = crate::hub::guard::guarded(&root, &prefixes, a.worker.as_deref(), true, || {
+        Ok(((), crate::hub::guard::Written::default()))
+    }) {
+        eprintln!("{}", crate::hub::guard::failure_text(&e));
+        return e.exit_code();
+    }
     if let Err(why) = proven(&items, &unverified, a.without_receipt, || {
         crate::gate::confirm_owner("UNVERIFIED")
     }) {
         eprintln!("{why}");
-        return Err(1);
+        return 1;
     }
     for id in &unverified {
         println!("unverified {id}: no replay receipt, the note is the only proof");
     }
-    if let Some(code) = super::refuse_outside(&root, &prefixes) {
-        return Err(code);
+    if let Err(e) = super::outside::refuse_changed(&root, &prefixes) {
+        eprintln!("{e}");
+        return e.exit_code();
     }
     // Planned and applied under one lock, so no other writer changes a file in between.
-    let (p, notes) = super::commit(
-        &root,
-        &prefixes,
-        a.worker.as_deref(),
-        a.dry_run,
-        || plan(&root, &items, &date),
-        apply,
-    )?;
+    let written =
+        crate::hub::guard::guarded(&root, &prefixes, a.worker.as_deref(), a.dry_run, || {
+            let p = plan(&root, &items, &date)?;
+            let notes = if a.dry_run { Vec::new() } else { apply(&p)? };
+            let changed = crate::hub::guard::Written {
+                rows: p.rows.iter().map(|(id, _)| id.clone()).collect(),
+                files: p
+                    .changes
+                    .iter()
+                    .filter(|c| c.before != c.after)
+                    .map(|c| c.path.clone())
+                    .collect(),
+            };
+            Ok(((p, notes), changed))
+        });
+    let (p, notes) = match written {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", crate::hub::guard::failure_text(&e));
+            return e.exit_code();
+        }
+    };
     let verb = if a.dry_run { "would close" } else { "closed" };
-    let open = super::print_report(&root, verb, a.dry_run, &notes, &p, |_| Vec::new());
+    for note in &notes {
+        println!("{note}");
+    }
+    for line in &p.checks {
+        println!("check {line}");
+    }
+    for (id, row) in &p.rows {
+        println!("{verb} {id}");
+        if a.dry_run {
+            println!("  {row}");
+        }
+    }
+    for c in p.changes.iter().filter(|c| c.before != c.after) {
+        let how = if a.dry_run { "would write" } else { "wrote" };
+        println!("{how} {}", c.path.display());
+    }
+    for w in &p.warnings {
+        println!("warning: {w}");
+    }
     if !a.dry_run {
+        let mut open = 0usize;
+        for (q, dir) in &p.queues {
+            let report = audit_queue(&root, dir, q);
+            for v in report
+                .violations
+                .iter()
+                .filter(|v| p.rows.iter().any(|(id, _)| v.snippet == *id))
+            {
+                open += 1;
+                println!(
+                    "audit: [{}] {}:{} {}",
+                    v.rule_id, v.file_path, v.line_number, v.message
+                );
+            }
+        }
         println!(
             "{} row(s) moved; {open} audit finding(s) on them",
             p.rows.len()
         );
     }
-    Ok(0)
+    0
 }

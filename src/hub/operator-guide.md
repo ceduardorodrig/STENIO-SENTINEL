@@ -157,6 +157,23 @@ archive refuses with `outside_engine` and names `stenio backlog adopt --why "<wh
 records the acceptance and then accepts it. The closing note cites the merge commit and the archive
 row carries the date.
 
+**A row handed back as `done` is final for a claim, never for its proof.** Once a hand-back exists a
+new `claim` refuses `row_final` — including for the worker that handed it back — so a missing, stale
+or failed receipt could not be replaced, and a row finished days earlier stayed open with no
+sanctioned way out (GB-496, GB-510, GB-522, GB-523, handed back 2026-11-30). Such a row is under
+review: any worker records the receipt with no claim at all, and the ledger — never the caller —
+writes who proved it and what it reviewed:
+
+    stenio hub receipt --worker <reviewer> --row <ID> --tree <dir> -- <command>
+
+The stored receipt carries `reviewer: <id>` and `reviews: {worker, fence, handed_back}`, naming the
+hand-back it reviews, and `backlog close` (and `close-from-pr`) append `Proof: proved by <reviewer>
+on the hand-back of <worker> (fence <n>)` to the archive row, so the closure names both. Holding the
+row is still the only way to prove one's own work: a receipt with no hand-back before it stays
+`not_holder`. A hand-back still open after `[review] max_unclosed_secs` (default 48 h) is reported by
+`hub status` as `review_overdue`, the same field a drift report reads, so a review nobody finished
+names itself instead of waiting for ever.
+
 **A queue file written outside the engine is accepted by the engine, with a record.** A hand edit
 leaves the file ahead of the hash the ledger recorded, and every close in that queue then refuses
 `outside_engine`. `stenio backlog adopt --why "<who changed it and why it is accepted>" --path <root>
@@ -259,6 +276,7 @@ client token is the one declared in `~/.config/stenio/hub-remote.toml`. The ledg
 | New attempts for a row | `stenio hub reset-attempts --row <ID> --reason "<why>"` |
 | Lift a quota gate | `stenio hub quota override --account <a> --for 4h --reason "<why>"` |
 | Lift one gate rule for a while | `stenio gate override --rule GATE-... --for 1h --reason "<why>"` |
+| Read where the rows and the record disagree | `stenio backlog drift --json` |
 | Consent to a harness hook, permission modes, gate and permission files, secrets, passwords, 2FA, money, legal text, reboots, deleting data | Their own screens; ask, do not prepare a workaround. |
 
 **Signed grants** (off until the owner enrolls a signer; `stenio hub grant signers` says whether
