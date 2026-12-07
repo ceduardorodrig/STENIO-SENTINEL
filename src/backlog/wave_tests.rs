@@ -669,18 +669,20 @@ fn note_reads_the_short_and_padded_spellings_as_one_row() {
     let padded = Vault::new("idcanon-note-padded", &active, "", "GB-001");
     let one = super::note::plan_note(short.root(), "gb-1", "checked", "2026-12-06");
     let two = super::note::plan_note(padded.root(), "GB-001", "checked", "2026-12-06");
-    let Ok((_, short_before, short_after, short_row)) = one else {
+    let Ok(short_change) = one else {
         panic!("plan_note refused GB-1");
     };
-    let Ok((_, padded_before, padded_after, padded_row)) = two else {
+    let Ok(padded_change) = two else {
         panic!("plan_note refused GB-001");
     };
-    assert_eq!(
-        (&short_before, &short_after, &short_row),
-        (&padded_before, &padded_after, &padded_row)
+    assert_eq!(short_change.after(), padded_change.after());
+    assert_eq!(short_change.row, padded_change.row);
+    assert!(short_change.row.contains("GB-001"), "{}", short_change.row);
+    assert!(
+        short_change.row.contains("2026-12-06: checked"),
+        "{}",
+        short_change.row
     );
-    assert!(short_row.contains("GB-001"), "{short_row}");
-    assert!(short_row.contains("2026-12-06: checked"), "{short_row}");
 }
 
 #[test]
@@ -696,7 +698,7 @@ fn set_state_reads_the_short_and_padded_spellings_as_one_row() {
     let Ok(padded_change) = two else {
         panic!("plan_set_state refused GB-001");
     };
-    assert_eq!(short_change.after, padded_change.after);
+    assert_eq!(short_change.new, padded_change.new);
     assert!(short_change.row.contains("GB-001"), "{}", short_change.row);
     assert!(
         short_change.row.contains("| blocked |"),
