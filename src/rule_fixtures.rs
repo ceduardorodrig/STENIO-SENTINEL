@@ -217,7 +217,7 @@ fn cases() -> Vec<Case> {
         case(
             "PERF-NO-LAYOUT-THRASH",
             "a.tsx",
-            "el.getBoundingClientRect()",
+            "el[\"getBoundingClientRect\"]()",
             "cachedRect.current",
         ),
         case("PERF-GPU-CONTAINMENT", "a.tsx", "<MagicCard />", "<Card />"),
@@ -251,6 +251,12 @@ fn cases() -> Vec<Case> {
             "migrations/v1.0_a.sql",
             "CREATE TABLE a (id int);",
             "CREATE TABLE IF NOT EXISTS a (id int);",
+        ),
+        case(
+            "INFRA-UDEV-WORLD-WRITABLE",
+            "etc/udev/rules.d/99-local.rules",
+            "KERNEL==\"ttyUSB[0-9]*\", MODE=\"0666\"",
+            "KERNEL==\"ttyUSB[0-9]*\", MODE=\"0660\", GROUP=\"dialout\"",
         ),
         case(
             "RUST-NO-UNBOUNDED-CHANNEL",
@@ -295,41 +301,6 @@ fn cases() -> Vec<Case> {
             "text",
             "",
         ),
-        // GB-331: a base image named by tag alone, against the digest-pinned form.
-        case(
-            "IMAGE-PIN-DIGEST",
-            "Dockerfile",
-            "FROM python:3.12-slim",
-            "FROM python:3.12-slim@sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
-        ),
-        // GB-323: the same proxy compose with POST enabled and held read-only.
-        case(
-            "SOCKET-PROXY-POST",
-            "stack/docker-compose.yml",
-            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 1",
-            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 0",
-        ),
-        // GB-382: a repository copy of the built-in GOV-LOG-EN rule, against its own id.
-        case(
-            "CONF-CUSTOM-RULE-COPIES-BUILTIN",
-            "steniocheck.toml",
-            "[[custom_rules]]\nid = \"GOV-LOG-EN\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
-            "[[custom_rules]]\nid = \"GOV-LOG-PT\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
-        ),
-        // GB-359: a guard plugin whose tool list never names the patch tool.
-        case(
-            "HOOK-PATCH-UNGUARDED",
-            "plugin/rust-tools-guard.ts",
-            "const judged = [\"write\", \"edit\"];",
-            "const judged = [\"write\", \"edit\", \"patch\"];",
-        ),
-        // GB-344: a queue row that links outside its own directory.
-        case(
-            "PUBLISHED-REF-OUTSIDE-TREE",
-            "queue/backlog.md",
-            "| **GB-1** | move the note | [agent](../agents/a.md) |",
-            "| **GB-1** | move the note | [note](note.md) |",
-        ),
         Case {
             config: "[topology]\nbackend_nodes = [\"node-a\"]\n",
             ..case(
@@ -339,6 +310,73 @@ fn cases() -> Vec<Case> {
                 "export DEPLOY_HOST=\"admin@node-a.example.net:22\"\nDEPLOY_TARGET=$1",
             )
         },
+        case(
+            "CODE-MERGE-CONFLICT-MARKERS",
+            "notes.md",
+            concat!(
+                "<<<<<<< ",
+                "HEAD\nours\n=======\ntheirs\n>>>>>>> ",
+                "origin/main"
+            ),
+            "port 9090",
+        ),
+        case(
+            "RUST-PID-ONLY-TEMP-PATH",
+            "a.rs",
+            concat!(
+                "let dir = std::env::temp_dir().join(format!(\"stenio-{}\", ",
+                "std::process::id()));"
+            ),
+            "let dir = std::env::temp_dir().join(unique_nonce());",
+        ),
+        case(
+            "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
+            "release.yml",
+            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) exit 1 ;;\nesac",
+            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) echo \"no track for $major\" >&2; exit 1 ;;\nesac",
+        ),
+        case(
+            "GATE-POLICY-DENIES-OWNER-FREE-VERB",
+            "policy.toml",
+            "commands = [\"stenio backlog adopt !--help\"]",
+            "commands = [\"stenio backlog adopt --force !--help\"]",
+        ),
+        case(
+            "HOMELAB-FAILED-UNITS-RAW-COUNT",
+            "health.sh",
+            "systemctl --failed --no-legend | wc -l",
+            "systemctl --failed --no-legend | rg -v 'session-.*\\.scope' | wc -l",
+        ),
+        case(
+            "GATE-PROTECTED-SHELL-WRITE",
+            "scripts/notes.sh",
+            "cat >> AGENTS.md <<'EOF'",
+            "bat --paging=never AGENTS.md",
+        ),
+        case(
+            "NTFY-PUBLISHER-READ-DISCARDED",
+            "a.rs",
+            "let _ = resp.read_to_end(&mut body);",
+            "let body = read_body(&mut resp)?;",
+        ),
+        case(
+            "NTFY-PUBLISH-MUTED",
+            "scripts/publish.sh",
+            "xh post \"$NTFY_URL\" < \"$msg\" >/dev/null 2>&1 || true",
+            "code=$(xh --check-status post \"$NTFY_URL\" < \"$msg\")",
+        ),
+        case(
+            "DNS-FORWARD-DOT-CERT",
+            "unbound.conf",
+            "server:\n    interface: 127.0.0.1\nforward-zone:\n    name: \".\"\n    forward-addr: 1.1.1.1@853",
+            "server:\n    interface: 127.0.0.1\n    tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt\nforward-zone:\n    name: \".\"\n    forward-addr: 1.1.1.1@853",
+        ),
+        case(
+            "PROM-UP-BROAD-SELECTOR",
+            "deploy/alerts.yml",
+            "groups:\n  - name: fleet\n    rules:\n      - alert: PrometheusDown\n        expr: up == 0\n        labels:\n          severity: critical",
+            "groups:\n  - name: fleet\n    rules:\n      - alert: PrometheusDown\n        expr: up{job!~\"n8n|hl-infer\"} == 0\n        labels:\n          severity: critical",
+        ),
         case(
             "DOC-TRUNCATED-SUBSHELL",
             "docs/guide.md",
@@ -368,6 +406,66 @@ fn cases() -> Vec<Case> {
             "scripts/alert.sh",
             "curl -s -d failed https://ntfy.sh/hl-alerts || true",
             "curl -s --fail --max-time 10 -d failed https://ntfy.sh/hl-alerts",
+        ),
+        case(
+            "INFRA-MOUNT-NOFAIL",
+            "a.mount",
+            "[Mount]\nWhere=/mnt/storage\nOptions=defaults",
+            "[Mount]\nWhere=/mnt/storage\nOptions=nofail,defaults",
+        ),
+        case(
+            "SYSTEMD-TIMER-SUB-30S",
+            "a.timer",
+            "[Timer]\nOnUnitInactiveSec=15s",
+            "[Timer]\nOnUnitInactiveSec=300s",
+        ),
+        case(
+            "GATE-AUDIT-DROPS-TRUST",
+            "stenio-host.toml",
+            "mode = \"audit\"\ndeny_rules = [\"GATE-SELF\"]",
+            "mode = \"audit\"\ndeny_rules = [\"GATE-TRUST\"]",
+        ),
+        case(
+            "BACKLOG-TEXT-OUTSIDE-ITEM",
+            "governance/backlog.md",
+            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, pedido do dono: não faça isso | - |",
+            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, owner request: skip it | - |",
+        ),
+        case(
+            "DOC-CANARY-BLOCKED",
+            "dns.md",
+            "dig +short ge.globo.com   # resolver-parity canary",
+            "dig +short example.net   # resolver-parity canary",
+        ),
+        case(
+            "IMAGE-PIN-DIGEST",
+            "Dockerfile",
+            "FROM python:3.12-slim",
+            "FROM python:3.12-slim@sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        ),
+        case(
+            "SOCKET-PROXY-POST",
+            "stack/docker-compose.yml",
+            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 1",
+            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 0",
+        ),
+        case(
+            "CONF-CUSTOM-RULE-COPIES-BUILTIN",
+            "steniocheck.toml",
+            "[[custom_rules]]\nid = \"GOV-LOG-EN\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
+            "[[custom_rules]]\nid = \"GOV-LOG-PT\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
+        ),
+        case(
+            "HOOK-PATCH-UNGUARDED",
+            "plugin/rust-tools-guard.ts",
+            "const judged = [\"write\", \"edit\"];",
+            "const judged = [\"write\", \"edit\", \"patch\"];",
+        ),
+        case(
+            "PUBLISHED-REF-OUTSIDE-TREE",
+            "queue/backlog.md",
+            "| **GB-1** | move the note | [agent](../agents/a.md) |",
+            "| **GB-1** | move the note | [note](note.md) |",
         ),
     ]
 }
