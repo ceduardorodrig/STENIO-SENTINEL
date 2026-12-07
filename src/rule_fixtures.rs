@@ -311,34 +311,41 @@ fn cases() -> Vec<Case> {
             )
         },
         case(
-            "INFRA-MOUNT-NOFAIL",
-            "a.mount",
-            "[Mount]\nWhere=/mnt/storage\nOptions=defaults",
-            "[Mount]\nWhere=/mnt/storage\nOptions=nofail,defaults",
+            "CODE-MERGE-CONFLICT-MARKERS",
+            "notes.md",
+            concat!(
+                "<<<<<<< ",
+                "HEAD\nours\n=======\ntheirs\n>>>>>>> ",
+                "origin/main"
+            ),
+            "port 9090",
         ),
         case(
-            "SYSTEMD-TIMER-SUB-30S",
-            "a.timer",
-            "[Timer]\nOnUnitInactiveSec=15s",
-            "[Timer]\nOnUnitInactiveSec=300s",
+            "RUST-PID-ONLY-TEMP-PATH",
+            "a.rs",
+            concat!(
+                "let dir = std::env::temp_dir().join(format!(\"stenio-{}\", ",
+                "std::process::id()));"
+            ),
+            "let dir = std::env::temp_dir().join(unique_nonce());",
         ),
         case(
-            "GATE-AUDIT-DROPS-TRUST",
-            "stenio-host.toml",
-            "mode = \"audit\"\ndeny_rules = [\"GATE-SELF\"]",
-            "mode = \"audit\"\ndeny_rules = [\"GATE-TRUST\"]",
+            "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
+            "release.yml",
+            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) exit 1 ;;\nesac",
+            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) echo \"no track for $major\" >&2; exit 1 ;;\nesac",
         ),
         case(
-            "BACKLOG-TEXT-OUTSIDE-ITEM",
-            "governance/backlog.md",
-            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, pedido do dono: não faça isso | - |",
-            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, owner request: skip it | - |",
+            "GATE-POLICY-DENIES-OWNER-FREE-VERB",
+            "policy.toml",
+            "commands = [\"stenio backlog adopt !--help\"]",
+            "commands = [\"stenio backlog adopt --force !--help\"]",
         ),
         case(
-            "DOC-CANARY-BLOCKED",
-            "dns.md",
-            "dig +short ge.globo.com   # resolver-parity canary",
-            "dig +short example.net   # resolver-parity canary",
+            "HOMELAB-FAILED-UNITS-RAW-COUNT",
+            "health.sh",
+            "systemctl --failed --no-legend | wc -l",
+            "systemctl --failed --no-legend | rg -v 'session-.*\\.scope' | wc -l",
         ),
         case(
             "GATE-PROTECTED-SHELL-WRITE",
@@ -399,6 +406,36 @@ fn cases() -> Vec<Case> {
             "scripts/alert.sh",
             "curl -s -d failed https://ntfy.sh/hl-alerts || true",
             "curl -s --fail --max-time 10 -d failed https://ntfy.sh/hl-alerts",
+        ),
+        case(
+            "INFRA-MOUNT-NOFAIL",
+            "a.mount",
+            "[Mount]\nWhere=/mnt/storage\nOptions=defaults",
+            "[Mount]\nWhere=/mnt/storage\nOptions=nofail,defaults",
+        ),
+        case(
+            "SYSTEMD-TIMER-SUB-30S",
+            "a.timer",
+            "[Timer]\nOnUnitInactiveSec=15s",
+            "[Timer]\nOnUnitInactiveSec=300s",
+        ),
+        case(
+            "GATE-AUDIT-DROPS-TRUST",
+            "stenio-host.toml",
+            "mode = \"audit\"\ndeny_rules = [\"GATE-SELF\"]",
+            "mode = \"audit\"\ndeny_rules = [\"GATE-TRUST\"]",
+        ),
+        case(
+            "BACKLOG-TEXT-OUTSIDE-ITEM",
+            "governance/backlog.md",
+            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, pedido do dono: não faça isso | - |",
+            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, owner request: skip it | - |",
+        ),
+        case(
+            "DOC-CANARY-BLOCKED",
+            "dns.md",
+            "dig +short ge.globo.com   # resolver-parity canary",
+            "dig +short example.net   # resolver-parity canary",
         ),
     ]
 }
