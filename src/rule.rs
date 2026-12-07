@@ -625,13 +625,15 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
     ));
 
     // ── 22. Frontend & GPU: Prohibition of Layout Thrashing in Events ──────
+    // GB-467: the same geometry read written as bracket notation (`el["getBoundingClientRect"]()`)
+    // is the same forced reflow; matching only the dot form left a silent way through.
     rules.push(Rule::new(
         "PERF-NO-LAYOUT-THRASH",
         "frontend",
         Severity::Warning,
         "Layout Thrashing in Event Handlers",
-        "Synchronous geometry queries (getBoundingClientRect / offset*) in mouse handlers trigger forced synchronous reflows at 1000Hz.",
-        r"\.getBoundingClientRect\(\)",
+        "Synchronous geometry queries (getBoundingClientRect / offset*) in mouse handlers trigger forced synchronous reflows at 1000Hz. Matched in dot and bracket notation (GB-467).",
+        r#"(?:\.getBoundingClientRect\s*\(|\[\s*["']getBoundingClientRect["']\s*\]\s*\()"#,
         &["ts", "tsx"],
         Some("Cache client rects in a useRef on onMouseEnter or buffer coordinates and process on requestAnimationFrame ticks."),
     ));
@@ -728,6 +730,25 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
                 .unwrap_or_default(),
         ),
     );
+
+    // ── 29.1 Host: udev rule that grants write access to everyone (GB-427) ──
+    // A MODE whose other-write bit is set (`0666`, `0777`, `666`) lets any local user write the
+    // device node. Rules shipped by a package are excluded: the package owns its own mode, and
+    // rewriting it in the mirror changes nothing on the device.
+    let mut udev = Rule::new(
+        "INFRA-UDEV-WORLD-WRITABLE",
+        "infra",
+        Severity::Error,
+        "udev Rule World-Writable Device Mode",
+        "A udev rule outside the package directories grants the other (world) write bit through MODE, so every local user can write the device node (GB-427).",
+        r#"(?im)\bMODE\s*(?::|\+=|=)\s*"?0?[0-7]{2}[67]\b"?"#,
+        &["rules"],
+        Some(
+            "Grant the group, not everyone: `MODE=\"0660\", GROUP=\"plugdev\"`; a mode shipped by a package belongs to the package.",
+        ),
+    );
+    udev.path_excludes = vec!["lib/udev/rules.d/".to_string()];
+    rules.push(udev);
 
     // ── 30. Rust: Prohibition of Unbounded Asynchronous Channels ───────────
     rules.push(Rule::new(
@@ -1024,6 +1045,47 @@ fn declares_doctype(folder: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod udev_and_layout_tests {
+    use super::*;
+
+    /// GB-427: the rule refuses a world-writable mode and never judges a rule a package ships.
+    #[test]
+    fn a_package_udev_rule_is_out_of_scope() {
+        let rules = get_rules_from_config(&SteniocheckConfig::default());
+        let Some(udev) = rules.iter().find(|r| r.id == "INFRA-UDEV-WORLD-WRITABLE") else {
+            panic!("INFRA-UDEV-WORLD-WRITABLE is not in the rule set");
+        };
+        assert!(udev.covers_path("etc/udev/rules.d/99-local.rules"));
+        assert!(udev.covers_path("/mnt/mirror/kavure/etc/udev/rules.d/50-x.rules"));
+        assert!(!udev.covers_path("usr/lib/udev/rules.d/60-persistent-input.rules"));
+        let Ok(re) = regex::Regex::new(&udev.pattern) else {
+            panic!("pattern does not compile");
+        };
+        assert!(re.is_match("KERNEL==\"ttyUSB[0-9]*\", MODE=\"0666\""));
+        assert!(re.is_match("MODE=\"0777\""));
+        assert!(re.is_match("MODE=0666"));
+        assert!(!re.is_match("KERNEL==\"ttyUSB[0-9]*\", MODE=\"0660\""));
+        assert!(!re.is_match("MODE=\"0644\""));
+    }
+
+    /// GB-467: bracket notation is the same forced reflow as the dot form.
+    #[test]
+    fn layout_thrash_matches_both_notations() {
+        let rules = get_rules_from_config(&SteniocheckConfig::default());
+        let Some(layout) = rules.iter().find(|r| r.id == "PERF-NO-LAYOUT-THRASH") else {
+            panic!("PERF-NO-LAYOUT-THRASH is not in the rule set");
+        };
+        let Ok(re) = regex::Regex::new(&layout.pattern) else {
+            panic!("pattern does not compile");
+        };
+        assert!(re.is_match("const r = el.getBoundingClientRect();"));
+        assert!(re.is_match("const r = el[\"getBoundingClientRect\"]();"));
+        assert!(re.is_match("const r = el[ 'getBoundingClientRect' ]()"));
+        assert!(!re.is_match("const r = cachedRect.current;"));
+    }
 }
 
 #[cfg(test)]
