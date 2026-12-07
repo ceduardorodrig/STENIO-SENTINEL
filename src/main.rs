@@ -8,6 +8,7 @@ mod acl;
 mod backlog;
 mod baseline;
 mod build_paths;
+mod catalogue;
 mod ci;
 mod clean;
 mod cli_help;
@@ -106,7 +107,7 @@ use rule::{Rule, Severity};
     author = "Sumænimá Platform",
     version = env!("CARGO_PKG_VERSION"),
     about = "StenioSentinel — Universal Governance & Homelab Engine in Rust",
-    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n                    (--duplicates instead lists the open rows that cite the same artefact)\n  backlog note      Append a dated note to an open row without changing State\n  backlog repair-text  Rewrite only the Item cell of one row, open or archived (GB-684)\n  backlog set-state Rewrite only the State cell of an open row (open, in-progress, blocked)\n  release-bump      Move Cargo.toml, Cargo.lock and the action default to one version; refuse a stale pin, commit, open the PR\n  preflight         Alias of --pre-release --static-only"
+    after_help = "Subcommands:\n  opportunity add   Log a missing rule as a formatted GB backlog row (backlog-method.md section 9)\n                    e.g. stenio opportunity add --title <RULE> --evidence <...> --desired <...>\n                         --acceptance <...> --origin <agent, harness> [--dry-run]\n  hub               Shared work ledger: claims, hand-backs, owner questions, quota (stenio hub guide)\n  run               Start a harness in an unprivileged sandbox (stenio run --help; stenio run probe)\n  sentinel          Read-only discovery of hosts and checkouts, hardcoded topology; exit 3 lists what was not observed\n  sweep             Red runs, red PR checks, alerts without a PR and conflicting lockfile PRs across the gh account and every org (needs gh)\n  compare-engines   Old vs new engine over the owners' repos with each repo's CI scope; lists new ERROR lines (needs gh)\n  backlog          Alias of --backlog (stenio backlog --next-id GB)\n  backlog close     Move rows to the archive and drop their ids from every pending: list\n  backlog close-from-pr  Close the rows a merged pull request cites, only with a valid receipt\n  backlog ghost     Prove the object of every open row still exists; propose the obsolete ones\n                    (--duplicates instead lists the open rows that cite the same artefact)\n  backlog note      Append a dated note to an open row without changing State\n  backlog repair-text  Rewrite only the Item cell of one row, open or archived (GB-684)\n  backlog reopen    Move a disproved close back to backlog.md; the archive keeps Closed and Reopened\n  backlog set-state Rewrite only the State cell of an open row (open, in-progress, blocked)\n  release-bump      Move Cargo.toml, Cargo.lock and the action default to one version; refuse a stale pin, commit, open the PR\n  preflight         Alias of --pre-release --static-only"
 )]
 struct Args {
     #[arg(
@@ -433,7 +434,8 @@ set -euo pipefail
 
 if command -v stenio >/dev/null 2>&1; then
     echo "🛡️  [StenioSentinel] Auditing staged files..."
-    exec stenio --diff staged --strict
+    stenio --diff staged --strict
+    exec stenio catalogue --staged
 else
     echo "⚠️  [StenioSentinel] 'stenio' binary not found in PATH. Skipping verification."
 fi
@@ -733,6 +735,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(backlog::drift::self_test_cases())
         .chain(backlog::ghost::self_test_cases())
         .chain(backlog::repair_text::self_test_cases())
+        .chain(backlog::reopen::self_test_cases())
         .chain(hub::exclusions::self_test_cases())
         .chain(hub::merge::self_test_cases())
         .chain(hub::digest::self_test_cases())
@@ -2294,6 +2297,13 @@ fn main() -> Result<()> {
         std::process::exit(backlog::set_state::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("reopen")
+    {
+        let mut rest = vec!["stenio backlog reopen".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::reopen::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
         && argv.get(2).map(String::as_str) == Some("ghost")
     {
         let mut rest = vec!["stenio backlog ghost".to_string()];
@@ -2338,6 +2348,7 @@ fn main() -> Result<()> {
         Some("acl") => std::process::exit(acl::run_cli(&argv[1..])),
         Some("binary-parity") => std::process::exit(parity::run_binary_parity(&argv[1..])),
         Some("drift") => std::process::exit(parity::run_drift(&argv[1..])),
+        Some("catalogue") => std::process::exit(catalogue::run_cli(&argv[2..])),
         Some("verify-release") => std::process::exit(verify_release::run_cli(&argv[1..])),
         Some("verify-host") => std::process::exit(verify_host::run_cli(&argv[1..])),
         Some("language") => std::process::exit(docrules::english_debt::run_cli(&argv[2..])),

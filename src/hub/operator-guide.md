@@ -197,6 +197,29 @@ in the report; `in-progress` is written as `in progress`. A closed state is refu
 `stenio backlog close --state` accepts only `resolved` or `discarded`, and refuses any other value
 before touching a row. `backlog note` remains append-only and never touches State.
 
+**A close disproved by a re-run proof is undone by a verb, with the evidence.** The archive is
+history, not a verdict: when the command a close cited no longer holds (or never did), the row
+comes back with the fact that it was closed and reopened kept in the archive:
+
+    stenio backlog reopen <ID>... --why "<the probe and its output>" [--file batch.tsv] [--dry-run]
+
+It moves the row from `backlog-archive.md` to `backlog.md` with its text intact, restores
+`State: open`, and returns the id to the `pending:` list of the document its `Ref` names. The
+archived row keeps its closing date and gains `Reopened <date>: <why>`; its id cell becomes a
+`(reopened)` tombstone, so the id lives in exactly one live row and `DOC-BACKLOG-DRIFT` stays
+silent. `--why` is mandatory. A close whose proof still holds is refused naming the passing
+command: the receipt's command is re-run on the current tree and an exit 0 means the close stands.
+Only a **replay** receipt can do that. A receipt is classified by what its command can prove, and
+the class is stored with it: `replay` when the command exercises the acceptance (a test run, a
+probe, a `--explain`, a `gate` check), `citation` when it only looks a reference up (`git log
+--grep`, `git show`, `gh pr view`, `rg` for an id in prose). A citation exits 0 whether or not the
+acceptance holds, so it never blocks a reopen: the row comes back and the record states `citation
+receipt: <command> proved nothing about the acceptance`. A close that lands on a citation is
+written `[provisional: citation receipt]`, and `stenio backlog drift` counts those closes apart
+from the proven ones (`GB-776`). The write is guarded like every engine write (one `backlog_write`,
+so `verify` answers `same`) and records one `backlog_reopen` event with the worker, the date, the
+command, its class, its exit and the tail of its output.
+
 **Blind diff review (Goldfish, GB-522).** An ordinary pull request can also carry a review receipt
 from a reviewer that sees only the diff:
 

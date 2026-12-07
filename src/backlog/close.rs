@@ -22,7 +22,6 @@ use super::{
     ARCHIVE_REL, BACKLOG_REL, CLOSED_STATES, Queue, audit_queue, extract_id, normalize_header,
     registry, remove_pending, resolve_queue_dir,
 };
-use crate::opportunity::guarded_write;
 
 /// One row to close.
 #[derive(Clone, Debug)]
@@ -34,7 +33,14 @@ pub struct CloseItem {
     pub note: String,
     /// Who proved it, when the ledger says: the reviewer and the hand-back it reviewed.
     pub proof: Option<String>,
+    /// The newest receipt of this row only cites a reference, so the close is `provisional`
+    /// (GB-776): the acceptance was never exercised, and the archive must not read as proven.
+    pub provisional: bool,
 }
+
+/// What a close appends when its receipt only cited a reference (GB-776). `backlog drift` counts
+/// the closes that carry it apart from the proven ones.
+pub const PROVISIONAL: &str = "[provisional: citation receipt]";
 
 /// A computed file change: the row operations, never a document to overwrite.
 #[derive(Clone, Debug)]
@@ -148,6 +154,13 @@ fn archive_row(
             .cloned()
     };
     let note = clean_note(&item.note);
+    // A close the ledger only let through on a citation says so in the row itself: the drift
+    // report reads this marker back and counts those closes apart from the proven ones (GB-776).
+    let marker = if item.provisional {
+        format!(" {PROVISIONAL}")
+    } else {
+        String::new()
+    };
     let proof = item
         .proof
         .as_deref()
@@ -170,7 +183,10 @@ fn archive_row(
                         text = format!("{text} Recurrence: {rec}.");
                     }
                 }
-                format!("{text} Closed {date} ({}): {note}.{proof}", item.state)
+                format!(
+                    "{text} Closed {date} ({}): {note}.{proof}{marker}",
+                    item.state
+                )
             }
             "ref" => from(&["ref"]).unwrap_or_default(),
             "sev" | "severity" | "severidade" => {
@@ -217,6 +233,7 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
                     state: item.state.clone(),
                     note: item.note.clone(),
                     proof: item.proof.clone(),
+                    provisional: item.provisional,
                 })
                 .map_err(|e| e.to_string())
         })
@@ -360,6 +377,7 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
             rewrite: Rewrite {
                 rows: f.append,
                 drop_pending: queued(&f.archive.text),
+                add_pending: Vec::new(),
             },
         });
         actives.push(Change {
@@ -371,6 +389,7 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
             rewrite: Rewrite {
                 rows: f.remove,
                 drop_pending: queued(&f.active.text),
+                add_pending: Vec::new(),
             },
         });
         handled.insert(apath);
@@ -422,43 +441,9 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
 
 /// Writes the plan. Every rewrite is merged into the file read on disk first, so a refusal leaves
 /// every file untouched and a row another worker wrote is kept; on a write failure the files
-/// already written are restored.
+/// already written are restored (`merge::write_plan` — one implementation for close and reopen).
 pub fn apply(plan: &Plan) -> Result<Vec<String>, String> {
-    let mut prepared = Vec::new();
-    for c in &plan.changes {
-        let snapshot = Snapshot {
-            path: c.path.clone(),
-            text: c.before.clone(),
-            fingerprint: c.fingerprint.clone(),
-        };
-        prepared.push(super::merge::prepare(&snapshot, &c.rewrite)?);
-    }
-    let mut notes = Vec::new();
-    for (n, merged) in prepared.iter().enumerate() {
-        if merged.unchanged() {
-            continue;
-        }
-        if let Err(e) = guarded_write(&merged.path, &merged.fresh, &merged.text) {
-            let mut left = Vec::new();
-            for done in prepared[..n].iter().rev() {
-                if done.unchanged() {
-                    continue;
-                }
-                if guarded_write(&done.path, &done.text, &done.fresh).is_err() {
-                    left.push(done.path.display().to_string());
-                }
-            }
-            return Err(if left.is_empty() {
-                format!("{e}; earlier writes were restored")
-            } else {
-                format!("{e}; could NOT restore: {}", left.join(", "))
-            });
-        }
-        if let Some(note) = merged.note() {
-            notes.push(note);
-        }
-    }
-    Ok(notes)
+    super::merge::write_plan(&plan.changes)
 }
 
 #[derive(Parser, Debug)]
@@ -528,6 +513,7 @@ pub fn parse_batch(text: &str, default_state: &str) -> Result<Vec<CloseItem>, St
             state: state.to_string(),
             note: note.to_string(),
             proof: None,
+            provisional: false,
         });
     }
     Ok(out)
@@ -550,6 +536,7 @@ fn collect_items(a: &CloseArgs) -> Result<Vec<CloseItem>, String> {
             state: a.state.clone(),
             note: note.clone(),
             proof: None,
+            provisional: false,
         }));
     }
     items
@@ -624,10 +611,14 @@ pub fn run_cli(argv: &[String]) -> i32 {
         }
     };
     // The archive names who proved the row and the hand-back it reviewed, read from the ledger and
-    // never from the note the caller wrote.
+    // never from the note the caller wrote. A row whose receipt only cites a reference closes as
+    // `provisional` (GB-776): the archive and the drift count both say the acceptance was not
+    // exercised, instead of reading as proven.
     for item in &mut items {
         item.proof = gate.proofs.get(&item.id).cloned();
+        item.provisional = gate.cited.contains(&item.id);
     }
+    let cited = gate.cited;
     let unverified = gate.unverified;
     // A queue another worker holds is said first.
     if let Err(e) = crate::hub::guard::guarded(&root, &prefixes, a.worker.as_deref(), true, || {
@@ -644,6 +635,12 @@ pub fn run_cli(argv: &[String]) -> i32 {
     }
     for id in &unverified {
         println!("unverified {id}: no replay receipt, the note is the only proof");
+    }
+    for id in &cited {
+        println!(
+            "provisional {id}: the receipt cites a reference; it proves nothing about the \
+             acceptance, and the row is recorded as provisional"
+        );
     }
     if let Err(e) = super::outside::refuse_changed(&root, &prefixes) {
         eprintln!("{e}");
@@ -714,4 +711,76 @@ pub fn run_cli(argv: &[String]) -> i32 {
         );
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(header: &[&str]) -> Vec<String> {
+        header.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn row() -> Vec<String> {
+        names(&[
+            "**GB-001**",
+            "the row",
+            "[d](doc.md)",
+            "🟡",
+            "open",
+            "2026-11-01",
+            "—",
+        ])
+    }
+
+    fn item(provisional: bool) -> CloseItem {
+        CloseItem {
+            id: "GB-001".to_string(),
+            state: "resolved".to_string(),
+            note: "the probe exits 1".to_string(),
+            proof: None,
+            provisional,
+        }
+    }
+
+    #[test]
+    fn a_close_on_a_citation_is_recorded_provisional() {
+        let archive_header = names(&["id", "item", "ref", "sev", "state", "closed", "recurred-by"]);
+        let active_header = names(&["id", "item", "ref", "sev", "state", "origin", "recurrence"]);
+        let proven = archive_row(
+            &archive_header,
+            &active_header,
+            &row(),
+            &item(false),
+            "2026-12-07",
+        );
+        assert!(
+            proven.contains("Closed 2026-12-07 (resolved): the probe exits 1."),
+            "{proven}"
+        );
+        assert!(
+            !proven.contains(PROVISIONAL),
+            "a replay close is proven: {proven}"
+        );
+
+        let cited = archive_row(
+            &archive_header,
+            &active_header,
+            &row(),
+            &item(true),
+            "2026-12-07",
+        );
+        assert!(
+            cited.contains(
+                "Closed 2026-12-07 (resolved): the probe exits 1. [provisional: citation receipt]"
+            ),
+            "a citation close is provisional: {cited}"
+        );
+        // The marker rides inside the Item cell: the row keeps the archive's column count.
+        assert_eq!(
+            cited.matches('|').count(),
+            proven.matches('|').count(),
+            "{cited}"
+        );
+    }
 }

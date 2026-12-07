@@ -18,9 +18,9 @@ use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
 
-use super::close::rows_of;
+use super::close::{Change, rows_of};
 use super::integrity::cells;
-use super::{extract_id, normalize_header, remove_pending};
+use super::{add_pending, extract_id, normalize_header, remove_pending};
 
 /// How many concurrent movements one report line names before it says "and N more".
 const NAMED: usize = 4;
@@ -154,6 +154,8 @@ pub struct Rewrite {
     pub rows: Vec<RowOp>,
     /// Ids the plan saw on this document's `pending:` list and took off it.
     pub drop_pending: Vec<String>,
+    /// Ids the plan returns to this document's `pending:` list (a reopen, GB-769).
+    pub add_pending: Vec<String>,
 }
 
 impl Rewrite {
@@ -167,6 +169,13 @@ impl Rewrite {
     pub fn drop_pending(ids: Vec<String>) -> Self {
         Self {
             drop_pending: ids,
+            ..Self::default()
+        }
+    }
+
+    pub fn add_pending(ids: Vec<String>) -> Self {
+        Self {
+            add_pending: ids,
             ..Self::default()
         }
     }
@@ -392,6 +401,12 @@ fn append_at(lines: &[String], prefix: &str) -> Option<usize> {
     Some(header + if separator { 2 } else { 1 })
 }
 
+/// The line a new row of `prefix` would be inserted at, so a plan can read the header that
+/// governs it before the write appends it.
+pub fn insert_point(lines: &[String], prefix: &str) -> Option<usize> {
+    append_at(lines, prefix)
+}
+
 /// True for a Markdown table separator row (`|---|---|`).
 fn is_separator(line: &str) -> bool {
     line.trim_start().starts_with('|')
@@ -416,32 +431,31 @@ impl Table {
         self.lines.join("\n")
     }
 
+    /// The line index of `id`, refusing when the row no longer reads `expect`.
+    fn exact(&self, id: &str, expect: &str, path: &Path) -> Result<usize, String> {
+        let at = locate(&self.lines, id, path)?;
+        if self.lines[at] != expect {
+            return Err(format!(
+                "row_moved: {id} changed in {} between the plan and the write (line {}): {}; \
+                 nothing written — re-read the queue and retry",
+                path.display(),
+                at + 1,
+                cell_delta(expect, &self.lines[at], &governing_header(&self.text(), id))
+            ));
+        }
+        Ok(at)
+    }
+
     /// Applies one row operation to the lines read at write time.
     fn apply(&mut self, op: &RowOp, path: &Path) -> Result<(), String> {
         match op {
             RowOp::Replace { id, expect, new } => {
-                let at = locate(&self.lines, id, path)?;
-                if self.lines[at] != *expect {
-                    return Err(format!(
-                        "row_moved: {id} changed in {} between the plan and the write (line {}): {}; nothing written — re-read the queue and retry",
-                        path.display(),
-                        at + 1,
-                        cell_delta(expect, &self.lines[at], &governing_header(&self.text(), id))
-                    ));
-                }
+                let at = self.exact(id, expect, path)?;
                 self.lines[at] = new.clone();
                 Ok(())
             }
             RowOp::Remove { id, expect } => {
-                let at = locate(&self.lines, id, path)?;
-                if self.lines[at] != *expect {
-                    return Err(format!(
-                        "row_moved: {id} changed in {} between the plan and the write (line {}): {}; nothing written — re-read the queue and retry",
-                        path.display(),
-                        at + 1,
-                        cell_delta(expect, &self.lines[at], &governing_header(&self.text(), id))
-                    ));
-                }
+                let at = self.exact(id, expect, path)?;
                 self.lines.remove(at);
                 Ok(())
             }
@@ -486,6 +500,15 @@ fn rewrite_text(snapshot: &Snapshot, rewrite: &Rewrite, fresh: &str) -> Result<S
             }
         }
     }
+    for id in &rewrite.add_pending {
+        let Some(after) = add_pending(&text, id) else {
+            return Err(format!(
+                "doc_moved: {} has no inline `pending:` frontmatter to receive {id}; nothing written — add the id to that document by hand and retry",
+                path.display()
+            ));
+        };
+        text = after;
+    }
     Ok(text)
 }
 
@@ -520,6 +543,61 @@ pub fn commit(snapshot: &Snapshot, rewrite: &Rewrite) -> Result<Merged, String> 
         crate::opportunity::guarded_write(&merged.path, &merged.fresh, &merged.text)?;
     }
     Ok(merged)
+}
+
+/// A file the plan expects to become `rewrite`, as the plan read it. The text is computed the
+/// same way the write will compute it, so a plan that cannot be merged refuses before any write.
+pub fn planned(snapshot: Snapshot, rewrite: Rewrite) -> Result<Change, String> {
+    let after = prepare(&snapshot, &rewrite)?.text;
+    Ok(Change {
+        path: snapshot.path,
+        before: snapshot.text,
+        after,
+        rewrite,
+        fingerprint: snapshot.fingerprint,
+    })
+}
+
+/// Writes every change of a plan, each merged into the file found on disk at write time, so a
+/// row another worker wrote is kept and a row the plan touches refuses by name when it moved.
+/// A refusal writes nothing; a write that fails restores the files already written.
+pub fn write_plan(changes: &[Change]) -> Result<Vec<String>, String> {
+    let mut prepared = Vec::new();
+    for c in changes {
+        let snapshot = Snapshot {
+            path: c.path.clone(),
+            text: c.before.clone(),
+            fingerprint: c.fingerprint.clone(),
+        };
+        prepared.push(prepare(&snapshot, &c.rewrite)?);
+    }
+    let mut notes = Vec::new();
+    for (n, merged) in prepared.iter().enumerate() {
+        if merged.unchanged() {
+            continue;
+        }
+        if let Err(e) = crate::opportunity::guarded_write(&merged.path, &merged.fresh, &merged.text)
+        {
+            let mut left = Vec::new();
+            for done in prepared[..n].iter().rev() {
+                if done.unchanged() {
+                    continue;
+                }
+                if crate::opportunity::guarded_write(&done.path, &done.text, &done.fresh).is_err() {
+                    left.push(done.path.display().to_string());
+                }
+            }
+            return Err(if left.is_empty() {
+                format!("{e}; earlier writes were restored")
+            } else {
+                format!("{e}; could NOT restore: {}", left.join(", "))
+            });
+        }
+        if let Some(note) = merged.note() {
+            notes.push(note);
+        }
+    }
+    Ok(notes)
 }
 
 #[cfg(test)]

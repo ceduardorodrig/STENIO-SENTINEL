@@ -902,7 +902,88 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Pick a canary domain neither deny list carries, and prove it with `dig` on every resolver before documenting it."),
     ));
 
-    // ── 43. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
+
+    // ── 43. GB-577..613 batch: five deterministic shapes the fleet kept finding by hand ──
+
+    // GB-607: a documented command substitution cut by the output redaction layer names a path
+    // that no longer exists on disk, so a verifier reads the fix as unapplied.
+    rules.push(Rule::new(
+        "DOC-TRUNCATED-SUBSHELL",
+        "doc",
+        Severity::Error,
+        "Truncated Command Substitution in a Document",
+        "A command substitution carrying an ellipsis is a path the redaction layer cut: the documented command is not the one on disk.",
+        r"\$\([^)\n]*\.\.\.",
+        &["md"],
+        Some("Write the full path inside $(...), read the file with --raw when the output is redacted, and re-verify that it resolves."),
+    ));
+
+    // GB-599: a backup tree exported rw to two or more clients lets any host rewrite the restore
+    // source; each per-host subdirectory must be rw to exactly one client.
+    let mut shared_export = Rule::new(
+        "INFRA-NFS-EXPORT-SHARED-RW",
+        "infra",
+        Severity::Error,
+        "Shared Backup Export Opens Write To Several Clients",
+        "An /etc/exports line grants rw on a backup tree to two or more clients, so any of them can rewrite the restore source.",
+        r"^\s*/mnt/BACKUP\S*\s+(?:\S+\(rw[^)]*\)\s*){2,}",
+        &[""],
+        Some(
+            "Export each per-host backup subdirectory rw to exactly one client and keep the shared trees ro.",
+        ),
+    );
+    shared_export.path_includes = vec!["etc/exports".to_string()];
+    rules.push(shared_export);
+
+    // GB-587: Portuguese prose in a managed host config (a comment or a unit Description) is the
+    // drift the vault gate never sees, because it judges the vault and not /etc.
+    let mut conf_portuguese = Rule::new(
+        "CONF-NO-PORTUGUESE-PROSE",
+        "gov",
+        Severity::Error,
+        "Portuguese Prose in a Managed Host Configuration",
+        "A comment or unit Description in a managed config surface is Portuguese; the fleet reads English (governance/language-policy.md).",
+        r"(?i)^\s*(?:#|Description\s*=).*\b(?:não|nao|configuração|configuracao|arquivo|caminho|servidor|serviço|servico|porta|habilitar|desabilitar|permitir|bloqueado|sempre|quando|depois|antes|através|atras|está|esta|para|uma)\b",
+        &["conf", "service"],
+        Some(
+            "Translate the comment or Description into English; the evidence lives in the unit or drop-in, not in a chat message.",
+        ),
+    );
+    conf_portuguese.path_includes = vec![
+        "/etc/".to_string(),
+        "etc/systemd/".to_string(),
+        "etc/unbound/".to_string(),
+        "etc/config-backup".to_string(),
+    ];
+    rules.push(conf_portuguese);
+
+    // GB-597: a data-source read with stderr silenced turns a failed read into an empty answer,
+    // and the count of zero is reported as fact.
+    rules.push(Rule::new(
+        "SH-SWALLOWED-STDERR-READ",
+        "infra",
+        Severity::Warning,
+        "Data-Source Read Silenced, Empty Read Is Not an Answer",
+        "A command substitution on sqlite3, jq, ssh, fd or cat discards stderr, so a failed read and an empty result are indistinguishable.",
+        r"\$\([^\n]*\b(?:sqlite3|jq|ssh|fd|cat)\b[^\n]*2>\s*/dev/null",
+        &["sh", "bash"],
+        Some("Let stderr through, or test -n \"$var\" before the value feeds a count or a decision."),
+    ));
+
+    // GB-579: an ntfy publish that mutes its own failure tells the timer the alert was delivered.
+    rules.push(Rule::new(
+        "SEC-NTFY-MUTED-PUBLISH",
+        "sec",
+        Severity::Error,
+        "Ntfy Publish Silences Its Own Failure",
+        "A curl/xh publish to ntfy ends in || true, || :, or 2>/dev/null, so a failed delivery is reported as success to the timer.",
+        r"(?i)\b(?:curl|xh)\b[^|\n]*\bntfy\b[^|\n]*(?:\|\|\s*(?:true|:)|2>\s*/dev/null)",
+        &["sh", "bash"],
+        Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
+    ));
+
+
+    // ── 44. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
     if let Some(custom_rules) = &config.custom_rules {
         for cr in custom_rules {
