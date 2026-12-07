@@ -53,7 +53,8 @@ use super::{normalize_header, split_row};
 /// The SLA of GB-662: a row younger than this is never called obsolete.
 pub const MIN_AGE_DAYS: i64 = 7;
 
-const RULE_CLASSES: [char; 6] = ['J', 'X', 'O', 'D', 'R', 'S'];
+/// The letters a row may carry; `backlog ghost` reads them and the intake gate writes one.
+pub(crate) const RULE_CLASSES: [char; 6] = ['J', 'X', 'O', 'D', 'R', 'S'];
 const TOPOLOGY: &str = "mnemocine/network/service-topology.md";
 
 /// What kind of object a row is about.
@@ -790,7 +791,10 @@ pub fn object_of(item: &str, origin: &str) -> (Kind, String) {
     (Kind::None, String::new())
 }
 
-fn dates_in(text: &str) -> Vec<chrono::NaiveDate> {
+/// Every `YYYY-MM-DD` of `text`, in order. Shared with the intake gate, which counts the dated
+/// occurrences of a failure pattern (`backlog::pattern_ref`) with the same reader the age of a
+/// row is measured by.
+pub(crate) fn dates_in(text: &str) -> Vec<chrono::NaiveDate> {
     let mut out = Vec::new();
     let bytes: Vec<char> = text.chars().collect();
     let mut i = 0;

@@ -5,11 +5,18 @@
 //! correctly formatted row after the last `GB-` row of `governance/backlog.md` (read, insert one
 //! line, guarded write; refused when the file changed in between; no `.bak`), adds the id to the
 //! `pending:` list of the referenced document and runs the backlog audit.
+//!
+//! The intake gate (2026-12-06): a row enters the queue only with a class — `D` a live defect
+//! with a failing reproduction, `R` a rule that does not exist yet, `O` an owner decision, `S`
+//! ergonomics of the tooling — and with its opening date stamped into `Origin`. An `R` needs a
+//! pattern of `governance/failure-patterns.md` with three dated occurrences, counted from the
+//! file. A drifted archive refuses the add exactly like it refuses the close.
 
 use clap::Parser;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backlog::merge::{self, Rewrite, RowOp, Snapshot};
@@ -66,6 +73,55 @@ pub fn check_format(display: &str, row: &str, id: &str, line: usize) -> Vec<Viol
     }]
 }
 
+/// Why a row exists. The letter is written into the row (`[D]`) so `backlog ghost` can read it
+/// and so no row is ever `class: null` again; it also decides how the row may be closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// `D` — something is broken now and a reproduction fails.
+    Defect,
+    /// `R` — a rule that does not exist yet; needs a pattern with three dated occurrences.
+    Rule,
+    /// `O` — a decision only the owner can take.
+    Owner,
+    /// `S` — ergonomics of the tooling.
+    Ergonomics,
+}
+
+impl Class {
+    /// The letter written into the row and read by `backlog ghost`.
+    pub fn letter(self) -> char {
+        match self {
+            Class::Defect => 'D',
+            Class::Rule => 'R',
+            Class::Owner => 'O',
+            Class::Ergonomics => 'S',
+        }
+    }
+
+    /// The meaning of every class, in one sentence, for every refusal and every help text.
+    pub fn meanings() -> &'static str {
+        "D (a live defect with a failing reproduction), R (a rule that does not exist yet), \
+         O (an owner decision), S (ergonomics of the tooling)"
+    }
+}
+
+impl FromStr for Class {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "D" => Ok(Class::Defect),
+            "R" => Ok(Class::Rule),
+            "O" => Ok(Class::Owner),
+            "S" => Ok(Class::Ergonomics),
+            other => Err(format!(
+                "unknown class '{other}': use {}",
+                Class::meanings()
+            )),
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "stenio opportunity add",
@@ -83,6 +139,24 @@ struct AddArgs {
     desired: String,
     #[arg(long)]
     acceptance: String,
+    #[arg(
+        long,
+        value_name = "D|R|O|S",
+        help = "Required. Why the row exists: D (a live defect with a failing reproduction), R (a rule that does not exist yet), O (an owner decision), S (ergonomics of the tooling). Written into the row as `[D]` and dated in Origin"
+    )]
+    class: Option<Class>,
+    #[arg(
+        long = "pattern-ref",
+        value_name = "SLUG",
+        help = "For --class R: the pattern of governance/failure-patterns.md the rule would catch (the level-2 heading without its number). The file must carry at least 3 dated occurrences; the count is read from the file"
+    )]
+    pattern_ref: Option<String>,
+    #[arg(
+        long,
+        value_name = "TEXT",
+        help = "For --class D: the failing reproduction (the command and the output it gives). Absent, the row is written with a warning"
+    )]
+    prove: Option<String>,
     #[arg(long, default_value = "unspecified agent")]
     origin: String,
     #[arg(long, default_value = "🟡")]
@@ -130,6 +204,14 @@ pub struct AddRequest {
     pub doc: String,
     /// Open row the author knows overlaps this one (intentional override, recorded in the row).
     pub duplicate_of: Option<String>,
+    /// Why the row exists; written into the row and read by `backlog ghost`.
+    pub class: Class,
+    /// Pattern of `governance/failure-patterns.md` a class `R` row would catch.
+    pub pattern_ref: Option<String>,
+    /// The failing reproduction of a class `D` row.
+    pub prove: Option<String>,
+    /// The day the row was opened (`YYYY-MM-DD`), stamped into `Origin`.
+    pub opened: String,
 }
 
 /// State of the `pending:` link after [`add`].
@@ -153,6 +235,8 @@ pub struct Added {
     pub doc: PathBuf,
     /// The queue file, and the document when it changed.
     pub files: Vec<PathBuf>,
+    /// What was written while the row was incomplete: a warning never blocks the write.
+    pub warnings: Vec<String>,
 }
 
 fn clean(s: &str) -> String {
@@ -214,12 +298,22 @@ fn resolve_doc(root: &Path, queue_file: &Path, doc: &str) -> PathBuf {
         .unwrap_or(rel)
 }
 
+/// One ` Label: value.` sentence, or nothing when the field was not given.
+fn sentence(label: &str, value: Option<&str>) -> String {
+    value
+        .map(clean)
+        .filter(|v| !v.is_empty())
+        .map_or(String::new(), |v| format!(" {label}: {v}."))
+}
+
 fn build_row(id: &str, a: &AddRequest, link: &str) -> String {
     let title = clean(&a.title);
     let title = title
         .strip_prefix("Stenio:")
         .map_or(title.clone(), |t| t.trim().to_string());
     let origin = clean(&a.origin);
+    let opened = clean(&a.opened);
+    let class = a.class.letter();
     let name = a.doc.rsplit('/').next().unwrap_or(&a.doc);
     let related = a
         .duplicate_of
@@ -229,13 +323,15 @@ fn build_row(id: &str, a: &AddRequest, link: &str) -> String {
         .map_or(String::new(), |r| {
             format!(" Related: {r} (overlap acknowledged).")
         });
+    let proof = sentence("Proof", a.prove.as_deref());
+    let pattern = sentence("Pattern", a.pattern_ref.as_deref());
     let kind = if a.queue == DEFAULT_QUEUE {
         "Stenio: "
     } else {
         ""
     };
     format!(
-        "| **{id}** | **{kind}{title}.** Evidence: {}. Desired behaviour: {}. Acceptance: {}.{related} Origin: {origin}. Status: open. | [`{name}`]({link}) | {} | open | {origin} | — |",
+        "| **{id}** | **{kind}{title} [{class}].** Evidence: {}. Desired behaviour: {}. Acceptance: {}.{proof}{pattern}{related} Origin: {origin}, {opened}. Status: open. | [`{name}`]({link}) | {} | open | {origin} — {opened} | — |",
         clean(&a.evidence),
         clean(&a.desired),
         clean(&a.acceptance),
@@ -262,11 +358,21 @@ pub(crate) fn row_title<'a>(row: &'a str, prefix: &str) -> Option<&'a str> {
     Some(title.trim_end_matches('.'))
 }
 
+/// The class markers are provenance, not identity: `[D]` never distinguishes one title from
+/// another, so the same title filed twice is still a duplicate.
+fn without_markers(title: &str) -> String {
+    let mut out = title.to_string();
+    for letter in crate::backlog::ghost::RULE_CLASSES {
+        out = out.replace(&format!("[{letter}]"), " ");
+    }
+    out
+}
+
 /// Comparison key: the `Stenio:` prefix and the trailing period are formatting, not identity.
 fn title_key(title: &str) -> String {
-    clean(title)
-        .strip_prefix("Stenio:")
-        .map_or_else(|| clean(title), |t| t.trim().to_string())
+    let text = clean(&without_markers(title));
+    text.strip_prefix("Stenio:")
+        .map_or_else(|| text.clone(), |t| t.trim().to_string())
         .to_lowercase()
 }
 
@@ -408,7 +514,64 @@ fn validate(req: &AddRequest) -> Result<(), String> {
             return Err(format!("--{name} must not be empty"));
         }
     }
+    if chrono::NaiveDate::parse_from_str(&req.opened, "%Y-%m-%d").is_err() {
+        return Err(format!("opened '{}' is not YYYY-MM-DD", req.opened));
+    }
+    if req.class != Class::Rule && req.pattern_ref.is_some() {
+        return Err("--pattern-ref only applies to --class R; nothing written".to_string());
+    }
+    if req.class != Class::Defect && req.prove.is_some() {
+        return Err("--prove only applies to --class D; nothing written".to_string());
+    }
     Ok(())
+}
+
+/// A class `R` row asks for a rule; it must answer a pattern the catalogue measured at least
+/// three times. The count is read from the file, never from the flag: one incident is an
+/// anecdote, and a rule written from one incident encodes one machine on one day.
+fn pattern_gate(root: &Path, req: &AddRequest) -> Result<(), String> {
+    if req.class != Class::Rule {
+        return Ok(());
+    }
+    let catalogue = backlog::pattern_ref::CATALOGUE_REL;
+    let least = backlog::pattern_ref::MIN_OCCURRENCES;
+    let Some(slug) = req
+        .pattern_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(format!(
+            "--class R needs --pattern-ref <slug>: the pattern of {catalogue} the rule would \
+             catch, with at least {least} dated occurrences; nothing written"
+        ));
+    };
+    let (heading, count) = backlog::pattern_ref::occurrences(&root.join(catalogue), slug)
+        .map_err(|e| format!("{e}; nothing written"))?;
+    if count < least {
+        return Err(format!(
+            "--pattern-ref '{slug}' ({heading}) has {count} dated occurrence(s) in {catalogue}; \
+             at least {least} are required before a rule is written; nothing written"
+        ));
+    }
+    Ok(())
+}
+
+/// What is written while the row is still incomplete. A warning never blocks the write: the row
+/// is worth keeping, and the missing piece is named so the next reader cannot miss it.
+fn warning_for(id: &str, req: &AddRequest) -> Option<String> {
+    let missing_proof = req
+        .prove
+        .as_deref()
+        .map(clean)
+        .filter(|p| !p.is_empty())
+        .is_none();
+    (req.class == Class::Defect && missing_proof).then(|| {
+        format!(
+            "{id}: --class D without --prove — a defect needs a failing reproduction; the row \
+             was written, record one with `stenio backlog note {id}` before it closes"
+        )
+    })
 }
 
 /// The single writer behind `stenio opportunity add`: allocates the next id of the queue with the
@@ -417,6 +580,7 @@ fn validate(req: &AddRequest) -> Result<(), String> {
 /// linked queue, adds the id to the `pending:` frontmatter of `req.doc`.
 pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String> {
     validate(req)?;
+    pattern_gate(root, req)?;
     let prefix = req.queue.as_str();
     let queue = present_queues(root)
         .into_iter()
@@ -487,6 +651,7 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
         .unwrap_or(Path::new(""));
     let doc = resolve_doc(root, &bpath, &req.doc);
     let row = build_row(&id, req, &relative_link(queue_rel, &doc));
+    let warnings: Vec<String> = warning_for(&id, req).into_iter().collect();
     if dry_run {
         return Ok(Added {
             id,
@@ -494,6 +659,7 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
             pending: Pending::Manual,
             doc,
             files: vec![bpath],
+            warnings,
         });
     }
     // A queue with no row of this prefix is not a queue this verb may create a row in; the check
@@ -523,6 +689,7 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
             pending: Pending::NotLinked,
             doc,
             files,
+            warnings,
         });
     }
     let dpath = root.join(&doc);
@@ -546,6 +713,7 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
         pending,
         doc,
         files,
+        warnings,
     })
 }
 
@@ -576,7 +744,7 @@ pub(crate) fn guarded_write(path: &Path, original: &str, new: &str) -> Result<()
 }
 
 impl AddArgs {
-    fn request(&self, queue: String, doc: String) -> AddRequest {
+    fn request(&self, queue: String, doc: String, class: Class, opened: String) -> AddRequest {
         AddRequest {
             queue,
             title: self.title.clone(),
@@ -587,6 +755,10 @@ impl AddArgs {
             priority: self.priority.clone(),
             doc,
             duplicate_of: self.duplicate_of.clone(),
+            class,
+            pattern_ref: self.pattern_ref.clone(),
+            prove: self.prove.clone(),
+            opened,
         }
     }
 }
@@ -606,6 +778,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(a) => a,
         Err(code) => return code,
     };
+    let Some(class) = a.class else {
+        let why = format!(
+            "--class is required: {}; nothing written",
+            Class::meanings()
+        );
+        return refuse(&HubError::Usage(why), a.json);
+    };
     let queue = a.queue.trim().trim_end_matches('-').to_uppercase();
     let default_doc = (queue == DEFAULT_QUEUE).then(|| DEFAULT_REF.to_string());
     let Some(doc) = a.doc.clone().or(default_doc) else {
@@ -613,7 +792,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
         return refuse(&HubError::Usage(why), a.json);
     };
     let root = vault_root(a.path.as_deref());
-    let req = a.request(queue.clone(), doc);
+    // The freeze that pauses a close pauses a filing: a queue whose history was edited by hand
+    // is not read into a new row either (GB-475, `backlog close` does the same).
+    if let Err(e) = crate::backlog::outside::refuse_changed(&root, std::slice::from_ref(&queue)) {
+        return refuse(&e, a.json);
+    }
+    let opened = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let req = a.request(queue.clone(), doc, class, opened);
     let written = crate::hub::guard::guarded(
         &root,
         std::slice::from_ref(&queue),
@@ -633,6 +818,9 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(d) => d,
         Err(e) => return refuse(&e, a.json),
     };
+    for warning in &done.warnings {
+        eprintln!("warning: {warning}");
+    }
     let mine: Vec<Violation> = if a.dry_run {
         Vec::new()
     } else {
@@ -659,7 +847,9 @@ pub fn run_cli(argv: &[String]) -> i32 {
         println!(
             "{}",
             json!({"ok": code == 0, "queue": queue, "id": done.id, "row": done.row,
-                "file": file, "dry_run": a.dry_run, "pending": pending, "findings": findings})
+                "file": file, "dry_run": a.dry_run, "pending": pending, "findings": findings,
+                "class": class.letter().to_string(), "opened": req.opened,
+                "warnings": done.warnings})
         );
         return code;
     }
@@ -694,6 +884,10 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         priority: "🟠".into(),
         doc: DEFAULT_REF.into(),
         duplicate_of: None,
+        class: Class::Ergonomics,
+        pattern_ref: None,
+        prove: None,
+        opened: "2026-12-06".into(),
     };
     let row = build_row("GB-099", &args("Stenio: X-RULE"), "x.md");
     let broken = row.replace("Acceptance:", "Accept:");
@@ -789,6 +983,17 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             check_format("b.md", &row, "GB-099", 3).is_empty() && !row.contains("Stenio: Stenio:"),
         ),
         (
+            "opportunity add writes the class and stamps the opening date".to_string(),
+            row.contains("**Stenio: X-RULE [S].**")
+                && row.contains("Origin: Claude, Code, 2026-12-06.")
+                && row.contains("| Claude, Code — 2026-12-06 |"),
+        ),
+        (
+            "the class marker is provenance, not title identity".to_string(),
+            title_key("Stenio: X-RULE [D]") == title_key("x-rule")
+                && title_key("X-RULE") == title_key("X-RULE [R]"),
+        ),
+        (
             "item format rejects a missing field".to_string(),
             check_format("b.md", &broken, "GB-099", 3).len() == 1
                 && check_format("b.md", "| **GB-1** | **Other.** | x |", "GB-1", 1).is_empty(),
@@ -870,6 +1075,10 @@ mod tests {
             priority: "🟡".to_string(),
             doc: "governance/area.md".to_string(),
             duplicate_of: None,
+            class: Class::Ergonomics,
+            pattern_ref: None,
+            prove: None,
+            opened: "2026-12-06".to_string(),
         }
     }
 
@@ -885,7 +1094,7 @@ mod tests {
         let after = fs::read_to_string(v.0.join("governance/backlog.md")).unwrap_or_default();
         assert_eq!(after.lines().count(), BACKLOG.lines().count() + 1);
         assert_eq!(after.replacen(&format!("{}\n", done.row), "", 1), BACKLOG);
-        assert!(after.contains("**Stenio: NEW-RULE.** Evidence: seen"));
+        assert!(after.contains("**Stenio: NEW-RULE [S].** Evidence: seen"));
         let doc = fs::read_to_string(v.0.join("governance/area.md")).unwrap_or_default();
         assert!(doc.contains("pending: [GB-002, GB-041]"));
         assert!(
@@ -975,7 +1184,7 @@ mod tests {
         };
         assert_eq!(done.id, "GB-041");
         let after = fs::read_to_string(v.0.join("governance/backlog.md")).unwrap_or_default();
-        assert!(after.contains("**Stenio: VERDICT-BRANCH.**"), "{after}");
+        assert!(after.contains("**Stenio: VERDICT-BRANCH [S].**"), "{after}");
     }
 
     #[test]
@@ -991,7 +1200,7 @@ mod tests {
             panic!("dry run failed");
         };
         assert_eq!(done.id, "GB-041");
-        assert!(done.row.contains("**Stenio: DRY-RULE.**"));
+        assert!(done.row.contains("**Stenio: DRY-RULE [S].**"));
         assert_eq!(
             fs::read(v.0.join("governance/backlog.md")).unwrap_or_default(),
             before_backlog
@@ -1120,6 +1329,69 @@ mod tests {
                 .contains("[`egm-method-with-stenio.md`](egm-method-with-stenio.md)"),
             "{}",
             done.row
+        );
+    }
+
+    /// A catalogue with one pattern measured once and one measured three times.
+    const CATALOGUE: &str = "# Failure patterns\n\n\
+        ## 1. One day only\n\n\
+        **Evidence.** Observed 2026-11-06 in one place.\n\n\
+        ## 2. Three days\n\n\
+        2026-10-13 lost the pair; 2026-11-02 the same shape; 2026-11-23 again.\n";
+
+    fn seed_catalogue(v: &Vault) -> bool {
+        fs::write(v.0.join("governance/failure-patterns.md"), CATALOGUE).is_ok()
+    }
+
+    #[test]
+    fn a_rule_needs_three_dated_occurrences_counted_from_the_catalogue() {
+        let v = vault("pattern");
+        assert!(seed(&v, "| **GB-040** | archived |\n") && seed_catalogue(&v));
+        let mut r = request("thin rule");
+        r.class = Class::Rule;
+        assert!(
+            add(&v.0, &r, false).is_err(),
+            "a rule without --pattern-ref was accepted"
+        );
+        r.pattern_ref = Some("one-day-only".into());
+        let Err(err) = add(&v.0, &r, false) else {
+            panic!("one dated occurrence passed the gate");
+        };
+        assert!(err.contains("1 dated occurrence"), "{err}");
+        r.pattern_ref = Some("three-days".into());
+        let Ok(done) = add(&v.0, &r, false) else {
+            panic!("three dated occurrences were refused");
+        };
+        assert!(
+            done.row.contains("**Stenio: thin rule [R].**"),
+            "{}",
+            done.row
+        );
+        assert!(done.row.contains("Pattern: three-days."), "{}", done.row);
+    }
+
+    #[test]
+    fn a_defect_without_a_reproduction_is_written_with_a_warning() {
+        let v = vault("defect");
+        assert!(seed(&v, "| **GB-040** | archived |\n"));
+        let mut r = request("close crashes on an empty queue");
+        r.class = Class::Defect;
+        let Ok(done) = add(&v.0, &r, false) else {
+            panic!("a defect without --prove must be written, not refused");
+        };
+        assert_eq!(done.warnings.len(), 1, "{:?}", done.warnings);
+        assert!(done.row.contains("[D]"), "{}", done.row);
+        let mut proved = request("the proof is recorded verbatim");
+        proved.class = Class::Defect;
+        proved.prove = Some("stenio backlog close GB-1 -> panicked at close.rs:12".into());
+        let Ok(written) = add(&v.0, &proved, false) else {
+            panic!("a proved defect was refused");
+        };
+        assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+        assert!(
+            written.row.contains("Proof: stenio backlog close GB-1"),
+            "{}",
+            written.row
         );
     }
 }

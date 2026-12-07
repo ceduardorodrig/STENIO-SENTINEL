@@ -772,6 +772,8 @@ fn opportunity(f: &Fixture, title: &str) -> std::io::Result<Child> {
             "do it",
             "--acceptance",
             "test",
+            "--class",
+            "S",
             "--origin",
             "t",
             "--ref",
@@ -816,7 +818,10 @@ fn a14_twenty_parallel_adds_give_twenty_rows_with_unique_ids() -> Fallible {
     assert_eq!(ids.len(), 26, "{text}");
     assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 26);
     for title in titles {
-        assert!(text.contains(&format!("Stenio: {title}.")), "lost {title}");
+        assert!(
+            text.contains(&format!("Stenio: {title} [S].")),
+            "lost {title}"
+        );
     }
     for line in text.lines().filter(|l| l.starts_with('|')) {
         assert_eq!(line.matches('|').count(), 8, "broken row: {line}");
@@ -1214,6 +1219,8 @@ fn add_json(
             "do it",
             "--acceptance",
             "test",
+            "--class",
+            "S",
             "--origin",
             "t",
             "--path",
@@ -1258,7 +1265,7 @@ fn f1_f2_f3_f4_other_queues_are_written_under_their_claim() -> Fallible {
     assert_eq!(done["pending"], "added");
     let text = fs::read_to_string(dir.join("backlog.md"))?;
     assert!(
-        text.contains("| **HB-002** | **Rotate logs.** Evidence: seen"),
+        text.contains("| **HB-002** | **Rotate logs [S].** Evidence: seen"),
         "{text}"
     );
     assert!(text.contains("[`area.md`](area.md)"));

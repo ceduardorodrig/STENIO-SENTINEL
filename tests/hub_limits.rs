@@ -148,6 +148,8 @@ fn a_named_missing_ledger_does_not_free_the_queue() -> Fallible {
         .args([
             "opportunity",
             "add",
+            "--class",
+            "S",
             "--title",
             "X-RULE",
             "--evidence",

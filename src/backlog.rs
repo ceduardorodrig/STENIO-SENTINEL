@@ -45,6 +45,7 @@ pub mod merge;
 pub mod mother;
 pub mod note;
 pub mod outside;
+pub mod pattern_ref;
 pub mod queue_index;
 pub mod repair_text;
 pub mod set_state;
