@@ -204,6 +204,12 @@ pub fn status(
             items.extend(run_items(conn, run)?);
         }
         items.extend(questions(conn, true)?);
+        // A hand-back nobody finished reviewing is work waiting, not work done: it is reported
+        // once it is older than the window, with the receipt that would close it named.
+        items.extend(ledger::unclosed_reviews(
+            conn,
+            cfg.review.max_unclosed_secs,
+        )?);
         for account in quota::overridden(conn)? {
             items.push(account);
         }

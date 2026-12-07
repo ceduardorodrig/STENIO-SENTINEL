@@ -891,22 +891,56 @@ pub fn pr_resource(repo: &str, pr: u64) -> String {
     format!("pr:{}#{pr}", repo.to_ascii_lowercase())
 }
 
-/// The worker must hold the row: a receipt is part of working on it.
-fn require_holder(conn: &Connection, worker: &str, name: &str) -> HubResult<()> {
+/// Who may record a receipt of `name`: the worker that holds it, or — for a row handed back as
+/// `done` and not closed since — any other worker, as the reviewer of that hand-back. The
+/// hand-back it reviews is returned so the stored receipt names both who proved it and what it
+/// reviewed; holding the row stays the only way to prove one's own work.
+fn admit(conn: &Connection, worker: &str, name: &str) -> HubResult<Option<Value>> {
     ledger::worker(conn, worker)?;
     let held = ledger::claims(conn, "WHERE released IS NULL AND resource = ?1", [name])?;
     if held.iter().any(|c| c.holder == worker) {
-        return Ok(());
+        return Ok(None);
     }
-    Err(not_holder(worker, name))
+    match name.strip_prefix("row:") {
+        Some(row) => ledger::review_basis(conn, row)?
+            .map_or_else(|| Err(not_holder(worker, name)), |basis| Ok(Some(basis))),
+        None => Err(not_holder(worker, name)),
+    }
+}
+
+/// The worker must hold the resource: a pull-request review is part of working on it.
+fn require_holder(conn: &Connection, worker: &str, name: &str) -> HubResult<()> {
+    admit(conn, worker, name).map(|_| ())
 }
 
 fn not_holder(worker: &str, name: &str) -> HubError {
     HubError::refused(
         "not_holder",
         format!("{worker} does not hold {name}"),
-        "claim the row first",
+        "claim the row first; a row already handed back as done takes a receipt from any worker, \
+         which records the hand-back it reviews",
     )
+}
+
+/// A receipt recorded by a reviewer carries the hand-back it reviews and names itself, written by
+/// the ledger and not by the caller: the closure then names both. Fields a client sends under
+/// those two names are dropped, so nobody can name a hand-back it did not review.
+fn stamped(payload: &Value, worker: &str, basis: Option<Value>) -> Value {
+    let mut out = payload.clone();
+    let Some(map) = out.as_object_mut() else {
+        return out;
+    };
+    map.remove("reviewer");
+    map.remove("reviews");
+    if let Some(basis) = basis {
+        map.insert("reviewer".to_string(), json!(worker));
+        map.insert(
+            "reviews".to_string(),
+            json!({"worker": basis["by"], "fence": basis["fence"],
+                "handed_back": basis["handed_back"]}),
+        );
+    }
+    out
 }
 
 /// Where receipts are recorded. The command and its tree always stay on this machine.
@@ -920,11 +954,11 @@ impl Ledger<'_> {
         match self {
             Ledger::Local(store) => {
                 ledger::sweep_now(store)?;
-                store.read(|conn| require_holder(conn, worker, name))
+                store.read(|conn| admit(conn, worker, name).map(|_| ()))
             }
             Ledger::Served(server) => {
                 let found = server.call("claim_holder", json!({"resource": name}))?;
-                if found["holder"] == json!(worker) {
+                if found["holder"] == json!(worker) || found["review"].is_object() {
                     return Ok(());
                 }
                 Err(not_holder(worker, name))
@@ -993,14 +1027,14 @@ fn durable_shape(sent: HubResult<Value>, local: HubResult<()>) -> HubResult<Valu
     }
 }
 
-/// Stores a receipt of a row its worker holds.
+/// Stores a receipt of a row its worker holds, or of a row it reviews.
 pub fn record(store: &mut Store, worker: &str, row: &str, payload: &Value) -> HubResult<()> {
     // A receipt that proves nothing is refused before the transaction opens, so a served ledger
     // and a local one refuse the same payload at the same point (GB-536).
     check_shape(payload)?;
     let name = row_name(row)?;
     store.write(|tx| {
-        require_holder(tx, worker, &name)?;
+        let basis = admit(tx, worker, &name)?;
         append(
             tx,
             NewEvent {
@@ -1008,7 +1042,7 @@ pub fn record(store: &mut Store, worker: &str, row: &str, payload: &Value) -> Hu
                 run: None,
                 kind: KIND,
                 resource: &name,
-                payload: payload.clone(),
+                payload: stamped(payload, worker, basis),
             },
         )?;
         Ok(())
@@ -1027,6 +1061,7 @@ pub fn record_pr(
     let held = format!("repo:{}", repo.to_ascii_lowercase());
     let name = pr_resource(repo, pr);
     store.write(|tx| {
+        // A pull-request review is not a row: only the repository claim opens it.
         require_holder(tx, worker, &held)?;
         append(
             tx,
@@ -1723,14 +1758,22 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
     )
 }
 
+/// What `backlog close` reads from the ledger: the rows no receipt was found for, and the proof
+/// each other row carries, in the words the archive keeps.
+#[derive(Debug, Default)]
+pub struct Gate {
+    pub unverified: Vec<String>,
+    pub proofs: std::collections::BTreeMap<String, String>,
+}
+
 /// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
-/// Returns the ids that have no receipt, or `None` on a machine without a ledger.
-pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Vec<String>>> {
+/// Returns what the ledger could not prove, or `None` on a machine without a ledger.
+pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Gate>> {
     refuse_invalid_in(&Batch::new(), ids)
 }
 
 /// The same gate, reading each tree once for every row of one close ([`Batch`]).
-pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<String>>> {
+pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Gate>> {
     let server = remote::declared()?;
     let mut store = None;
     let mut book = match &server {
@@ -1743,15 +1786,31 @@ pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<
             Ledger::Local(store.insert(Store::open(&path)?))
         }
     };
-    let mut unverified = Vec::new();
+    let mut gate = Gate::default();
     for id in ids {
         let name = row_name(id)?;
         match book.latest(&name)? {
-            Some(receipt) => judge_in(batch, &receipt).map_err(|e| e.with("row", name.clone()))?,
-            None => unverified.push(id.clone()),
+            Some(receipt) => {
+                judge_in(batch, &receipt).map_err(|e| e.with("row", name.clone()))?;
+                if let Some(proof) = proof_of(&receipt) {
+                    gate.proofs.insert(id.clone(), proof);
+                }
+            }
+            None => gate.unverified.push(id.clone()),
         }
     }
-    Ok(Some(unverified))
+    Ok(Some(gate))
+}
+
+/// Who proved a row, in the archive's words. A receipt a reviewer recorded names both itself and
+/// the hand-back it reviewed; a receipt of its own work names one worker and no reviewer.
+pub fn proof_of(receipt: &Value) -> Option<String> {
+    let reviewer = receipt["reviewer"].as_str()?;
+    let of = receipt["reviews"]["worker"].as_str()?;
+    let fence = receipt["reviews"]["fence"].as_i64().unwrap_or_default();
+    Some(format!(
+        "proved by {reviewer} on the hand-back of {of} (fence {fence})"
+    ))
 }
 
 #[cfg(test)]

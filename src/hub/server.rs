@@ -567,7 +567,13 @@ pub fn dispatch_with_trust(
                 .read(|c| ledger::claims(c, "WHERE released IS NULL AND resource = ?1", [&name]))?;
             let now = now_ms();
             let holder = live.iter().find(|c| c.live(now)).map(|c| c.holder.clone());
-            return Ok(json!({"ok": true, "holder": holder}));
+            // A row handed back as `done` answers with the hand-back it waits under: a worker
+            // that does not hold it may still record the receipt that reviews it.
+            let review = match name.strip_prefix("row:") {
+                Some(row) => store.read(|c| ledger::review_basis(c, row))?,
+                None => None,
+            };
+            return Ok(json!({"ok": true, "holder": holder, "review": review}));
         }
         "quota_need" => {
             let worker = required(&args, "worker")?;
