@@ -218,3 +218,59 @@ fn a_pr_diff_receipt_needs_the_repository_claim_and_a_head() -> Fallible {
     assert_eq!(refused["code"], serde_json::json!("not_holder"));
     Ok(())
 }
+
+#[test]
+fn a_merge_with_only_a_client_config_names_the_missing_settings_file() -> Fallible {
+    let f = Fixture::new("client-config")?;
+    let (_, joined) = f.hub(&["join", "--harness", "test"])?;
+    let worker = joined["worker"].as_str().ok_or("no worker")?.to_string();
+
+    // The operator's environment points at the client declaration and no settings file exists.
+    fs::remove_file(f.root.join("hub.toml"))?;
+    let client = f.root.join("hub-remote.toml");
+    fs::write(
+        &client,
+        "url = \"https://ledger.example\"\ntoken_file = \"/tmp/stenio-token\"\n",
+    )?;
+    let out = f
+        .command()
+        .env("STENIO_HUB_CONFIG", &client)
+        .args([
+            "hub", "--json", "merge", "--worker", &worker, "--repo", "o/r", "--pr", "7",
+        ])
+        .output()?;
+    let body: Value = serde_json::from_str(String::from_utf8(out.stdout)?.trim())?;
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["code"], serde_json::json!("usage"));
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("settings file not found at"), "{body}");
+    let expected = f.root.join("home/.config/stenio/hub.toml");
+    assert!(message.contains(&expected.display().to_string()), "{body}");
+    Ok(())
+}
+
+#[test]
+fn a_client_config_in_the_environment_does_not_poison_a_settings_verb() -> Fallible {
+    let f = Fixture::new("client-skip")?;
+    let (code, joined) = f.hub(&["join", "--harness", "test"])?;
+    assert_eq!(code, 0, "{joined}");
+
+    // The override names the client declaration; the settings file lives where it is documented.
+    let settings = f.root.join("home/.config/stenio/hub.toml");
+    fs::create_dir_all(f.root.join("home/.config/stenio"))?;
+    fs::write(&settings, include_str!("../src/hub/defaults.toml"))?;
+    let client = f.root.join("hub-remote.toml");
+    fs::write(
+        &client,
+        "url = \"https://ledger.example\"\ntoken_file = \"/tmp/stenio-token\"\n",
+    )?;
+    let out = f
+        .command()
+        .env("STENIO_HUB_CONFIG", &client)
+        .args(["hub", "--json", "status"])
+        .output()?;
+    let body: Value = serde_json::from_str(String::from_utf8(out.stdout)?.trim())?;
+    assert_eq!(out.status.code(), Some(0), "{body}");
+    assert_eq!(body["ok"], serde_json::json!(true), "{body}");
+    Ok(())
+}
