@@ -129,7 +129,6 @@ fn note_column(header: &[String], id: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("{id}: no Notes, Evidence, or Item column in header"))
 }
 
-/// Computes the updated `backlog.md` content for `id`, returning `(path, before, after, updated_row)`.
 /// What a note appends: the row as a row operation, never a whole document to overwrite.
 #[derive(Clone, Debug)]
 pub struct NoteChange {
@@ -154,7 +153,7 @@ impl NoteChange {
 
 /// Computes the row operation that appends `note` to `id`; reads, writes nothing.
 pub fn plan_note(root: &Path, id: &str, note: &str, date: &str) -> Result<NoteChange, String> {
-    let id = id.trim().to_uppercase();
+    let id = super::ids::canonical(id).map_err(|e| e.to_string())?;
     // Verbatim: only the whitespace the shell adds around the argument is dropped. Interior
     // spacing, indentation, a trailing period and every `|` stay as written (GB-691).
     let note = note.trim();
@@ -174,7 +173,7 @@ pub fn plan_note(root: &Path, id: &str, note: &str, date: &str) -> Result<NoteCh
     let found = rows_of(&lines, &id, &q.prefix);
     let at = match found.as_slice() {
         [one] => *one,
-        [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
+        [] => return Err(super::ids::absent(&id, BACKLOG_REL, &[&before])),
         many => {
             let locs: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
             return Err(format!(
@@ -446,7 +445,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
         eprintln!("stenio backlog note needs an id and --note, or --repair-dates");
         return 2;
     };
-    let id = id.trim().to_uppercase();
+    let id = match super::ids::canonical(id) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     let prefix = match registry()
         .into_iter()
         .find(|q| extract_id(&id, &q.prefix).is_some())
