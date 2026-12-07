@@ -632,3 +632,97 @@ fn gb673_discard_without_a_mother_still_closes() {
             .contains("| **GB-002** |")
     );
 }
+
+// ── GB-1 and GB-001 are the same row for every verb ────────────────────────────────────────────
+
+/// A close of `id` over the same queue, returning the two files it produced.
+fn closed_with(name: &str, id: &str) -> (String, String) {
+    let active = row("GB-001", "target", "🟡") + &row("GB-002", "keep", "🟡");
+    let v = Vault::new(
+        name,
+        &active,
+        &done("GB-000", "old", "🟡"),
+        "GB-001, GB-002",
+    );
+    let Ok(p) = plan(v.root(), &[close(id, "done")], "2026-12-06") else {
+        panic!("plan refused {id}");
+    };
+    assert!(apply(&p).is_ok(), "apply refused {id}");
+    (
+        v.read("governance/backlog.md"),
+        v.read("governance/backlog-archive.md"),
+    )
+}
+
+#[test]
+fn close_reads_the_short_and_padded_spellings_as_one_row() {
+    assert_eq!(
+        closed_with("idcanon-short", "GB-1"),
+        closed_with("idcanon-padded", "GB-001")
+    );
+}
+
+#[test]
+fn note_reads_the_short_and_padded_spellings_as_one_row() {
+    let active = row("GB-001", "target", "🟡");
+    let short = Vault::new("idcanon-note-short", &active, "", "GB-001");
+    let padded = Vault::new("idcanon-note-padded", &active, "", "GB-001");
+    let one = super::note::plan_note(short.root(), "gb-1", "checked", "2026-12-06");
+    let two = super::note::plan_note(padded.root(), "GB-001", "checked", "2026-12-06");
+    let Ok(short_change) = one else {
+        panic!("plan_note refused GB-1");
+    };
+    let Ok(padded_change) = two else {
+        panic!("plan_note refused GB-001");
+    };
+    assert_eq!(short_change.after(), padded_change.after());
+    assert_eq!(short_change.row, padded_change.row);
+    assert!(short_change.row.contains("GB-001"), "{}", short_change.row);
+    assert!(
+        short_change.row.contains("2026-12-06: checked"),
+        "{}",
+        short_change.row
+    );
+}
+
+#[test]
+fn set_state_reads_the_short_and_padded_spellings_as_one_row() {
+    let active = row("GB-001", "target", "🟡");
+    let short = Vault::new("idcanon-state-short", &active, "", "GB-001");
+    let padded = Vault::new("idcanon-state-padded", &active, "", "GB-001");
+    let one = super::set_state::plan_set_state(short.root(), "GB-1", "blocked", "why");
+    let two = super::set_state::plan_set_state(padded.root(), "GB-001", "blocked", "why");
+    let Ok(short_change) = one else {
+        panic!("plan_set_state refused GB-1");
+    };
+    let Ok(padded_change) = two else {
+        panic!("plan_set_state refused GB-001");
+    };
+    assert_eq!(short_change.new, padded_change.new);
+    assert!(short_change.row.contains("GB-001"), "{}", short_change.row);
+    assert!(
+        short_change.row.contains("| blocked |"),
+        "{}",
+        short_change.row
+    );
+}
+
+#[test]
+fn an_absent_id_names_the_nearest_rows_that_do_exist() {
+    let active = row("GB-001", "a", "🟡") + &row("GB-002", "b", "🟡");
+    let v = Vault::new("idcanon-absent", &active, "", "GB-001, GB-002");
+    let closed = plan(v.root(), &[close("GB-9", "done")], "2026-12-06")
+        .err()
+        .unwrap_or_default();
+    assert!(closed.contains("GB-009"), "{closed}");
+    assert!(closed.contains("Nearest existing ids"), "{closed}");
+    assert!(closed.contains("GB-002"), "{closed}");
+    let noted = super::note::plan_note(v.root(), "GB-9", "checked", "2026-12-06")
+        .err()
+        .unwrap_or_default();
+    assert!(noted.contains("Nearest existing ids"), "{noted}");
+    let stated = super::set_state::plan_set_state(v.root(), "GB-9", "blocked", "why")
+        .err()
+        .unwrap_or_default();
+    assert!(stated.contains("Nearest existing ids"), "{stated}");
+}

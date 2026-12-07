@@ -1,0 +1,1564 @@
+diff --git a/README.md b/README.md
+index f4fc096..6dec45c 100644
+--- a/README.md
++++ b/README.md
+@@ -295,14 +295,17 @@ The ledger is a local SQLite file written only by the engine (`$STENIO_HUB_DB`,
+ 
+ ### Gate for Unattended Agents (`stenio gate`)
+ 
+-`stenio gate hook|check|report|override|policy` is the command gate for agents that run with automatic approval.
++`stenio gate hook|check|report|override|policy|doctor|split-notify` is the command gate for agents that run with automatic approval.
+ 
+ - `hook` is a harness hook for shell commands and file tools (Claude Code, Hermes, OpenCode: exit `2` and the reason on stderr; Antigravity: `{"decision":"deny"}`, otherwise `ask`, never `allow`).
+ - `check --command <text>|--script <file>|--write <file>|--read <file>` judges without running or recording. `report --since 24h` summarises the hash-chained audit and exits `1` on a broken chain, a folder with no record, or a lost end anchor.
+ - `override --rule <ID> --for 1h --reason <why> [--match <text>]` is owner-only: it needs a terminal, refuses inside an agent session, expires within 24 hours, and is logged. `--match` is compared with the denied command alone.
+ - `policy` prints the rule list. The gate denies only what is declared in `src/gate/policy.toml`: `GATE-DESTROY`, `GATE-STORAGE`, `GATE-BACKUP`, `GATE-HISTORY`, `GATE-SECRET`, `GATE-POWER`, `GATE-DB`, `GATE-PUBLISH`, `GATE-TEARDOWN`, `GATE-LOAD`, `GATE-SELF`, `GATE-TRUST`, `GATE-MERGE`, `GATE-QUEUE`, `GATE-EXCLUDED`, and `GATE-UNREAD`. Everything else proceeds.
+ - `GATE-PUBLISH` accepts a caller holding a live `release:<name>` or `deploy:<name>` claim that names the target. `GATE-SELF` covers the guard, harness hook and permission files, owner-only commands, and Stenio configuration/state files; since the 2026-11-29 decision the four operational settings files (`hub-remote.toml`, `memory.toml`, `dispatch.toml`, `digest.toml`) may be edited and recorded, while their removal and every other configuration file stay denied. A match-pinned grant (GB-524) may lift a configuration or hook edit. `GATE-TRUST` (the signer file, engine binary, and gate/grant sources) is lifted by no grant.
++- `doctor [--dry-run]` checks the owner signer file of this host: it names every path it looked for and decides the repair from what the file parses to. A file with no inline `[notify].url` holds only a public credential (`rp_id`, `origin`, `kind`, `public_key`, `credential_id`, no private key field), so a mode that hides it from the agent protects nothing: `0600` is repaired to `0644` and the repair is recorded in the audit. A file that does carry `[notify].url` is reported as holding a bearer topic and is never widened; the advice is to move it (`stenio gate split-notify`) and keep the topic file at `0600`. Neither mode nor topic is printed.
++- `split-notify --from <signer file> --to <topic file>` moves `[notify].url` into a file of its own, leaves `url_file = "<topic file>"` in the signer file, writes the topic file `0600`, and records the move in the audit. It prints that a topic moved and where, never the topic. `url_file` wins over an inline `url` when both are present, and is read when a notice is sent.
+ - `$XDG_CONFIG_HOME/stenio/gate.toml` may add `protected_trees`, `protected_roots`, `guard_files`, `secret_files`, `small_hosts`, and set `audit_dir`; it cannot remove an entry. A broken file keeps its usable entries, is reported on every judged call, makes `gate check` exit `1`, and until fixed denies recursive deletes outside scratch areas as `GATE-UNREAD`.
++- The owner signer file is read as three states, never two: `Readable`, `Absent`, `Unreadable`. An unreadable file is a fault of the host, not a decision of the owner: the gate keeps deciding, and every record it writes while the file is unreadable carries `signature: unavailable (signers unreadable: <reason>)`. An operation that needs a signature — verifying a grant, lifting a rule with one — still refuses, and says whether the file is absent or unreadable.
+ - Every judged command and edit is appended to a hash-chained JSON line file per host and day (`$STENIO_GATE_AUDIT_DIR`, `audit_dir`, else `$XDG_STATE_HOME/stenio/gate/audit`) with secrets redacted by pattern. Every gate entry names the harness.
+ - **Limits:** it reads text, it is not a sandbox. It does not see a deletion or command computed by an interpreter or built at run time, a script written and run by the same command, a script named through an unknown variable, a download piped into a shell, a non-shell script, aliases, shell functions, `base64 | sh`, git aliases, `docker run`, `docker inspect`, a program that prints or deletes by itself, MCP or browser tools, sub-processes of an allowed program, a harness that does not call the hook or ignores its answer, or a hook that crashes or times out. A process of the same Unix user can edit the grants and the audit file; the chain and anchor show edits and cuts, they do not prevent them and cannot show a record removed together with its anchor.
+ 
+diff --git a/src/gate/doctor.rs b/src/gate/doctor.rs
+new file mode 100644
+index 0000000..cd380ed
+--- /dev/null
++++ b/src/gate/doctor.rs
+@@ -0,0 +1,430 @@
++//! `stenio gate doctor`: the owner signer file of this host, checked and — when it can — repaired.
++//!
++//! The file holds a **public** credential: `rp_id`, `origin`, `kind`, `public_key` and
++//! `credential_id`. `hub::signers::Signer` has no private key field and no place to put one, so a
++//! copy of the file lets nobody sign a grant. The one exception is `[notify].url`: an ntfy topic is
++//! a bearer capability, and anyone who knows it can publish to the owner's phone.
++//!
++//! So the repair depends on what the file actually says, not on its name:
++//!
++//! - a file that parses and carries **no inline** `[notify].url` may be `0644`, and a mode that
++//!   hides it from the agent protects nothing: it is named and repaired, with the repair recorded;
++//! - a file that carries `[notify].url` is reported as holding a bearer topic and is **never**
++//!   widened; the advice is to move the topic to `url_file` (`stenio gate split-notify`) and
++//!   `chmod 0600` that file;
++//! - a file that cannot be read or parsed might still carry a topic, so no mode is widened from a
++//!   guess either.
++//!
++//! No line of this command prints the topic or the content of the topic file.
++
++use serde_json::{Map, json};
++use std::os::unix::fs::PermissionsExt;
++use std::path::{Path, PathBuf};
++
++use crate::hub::signers::{Signers, Trust};
++
++/// What a readable public signer file needs: read for everyone, write for its owner alone.
++const PUBLIC: u32 = 0o644;
++
++/// What one run found and what it did, so `run_cli` can choose an exit code and print it.
++#[derive(Debug, Default)]
++pub struct Report {
++    lines: Vec<String>,
++    faults: usize,
++    repaired: usize,
++}
++
++impl Report {
++    /// The text `stenio gate doctor` prints, one line per finding.
++    pub fn text(&self) -> String {
++        self.lines.iter().map(|line| format!("{line}\n")).collect()
++    }
++
++    /// `0` when every signer file that exists is readable (or was repaired), `1` while one is not.
++    pub fn exit(&self) -> i32 {
++        i32::from(self.faults > 0)
++    }
++
++    fn note(&mut self, line: String) {
++        self.lines.push(line);
++    }
++
++    fn fault(&mut self, line: String) {
++        self.lines.push(line);
++        self.faults += 1;
++    }
++}
++
++/// Checks every signer path of `trust`; with `fix`, a mode that hides a readable file is repaired
++/// to `0644` and the repair is appended to the gate's audit record at `audit`.
++pub fn examine(trust: &Trust, audit: &Path, fix: bool) -> Report {
++    let mut report = Report::default();
++    if trust.paths().is_empty() {
++        report.note(
++            "no signer path on this build: a test build never reads the host's signer file"
++                .to_string(),
++        );
++        return report;
++    }
++    for path in trust.paths() {
++        examine_path(&mut report, path, audit, fix);
++    }
++    if report.repaired > 0 {
++        report.note(format!("repaired {} signer file(s)", report.repaired));
++    }
++    if report.faults == 0 {
++        report.note("ok: every signer file that exists is readable and parses".to_string());
++    }
++    report
++}
++
++fn examine_path(report: &mut Report, path: &Path, audit: &Path, fix: bool) {
++    let shown = path.display();
++    let meta = match std::fs::symlink_metadata(path) {
++        Ok(meta) => meta,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++            report.note(format!(
++                "absent: {shown} (no signer enrolled; owner grants stay off)"
++            ));
++            return;
++        }
++        Err(e) => {
++            report.fault(format!("{shown}: cannot be inspected: {e}"));
++            return;
++        }
++    };
++    if !meta.is_file() {
++        report.fault(format!(
++            "{shown}: not a regular file, so there is no mode to repair"
++        ));
++        return;
++    }
++    let before = meta.permissions().mode() & 0o777;
++    // What the file says decides whether its mode may be widened: a topic is a capability.
++    let text = match std::fs::read_to_string(path) {
++        Ok(text) => text,
++        Err(e) => {
++            report.fault(format!(
++                "{shown}: mode {before:04o}, and this process cannot read it ({e}); whether it \
++                 holds an inline [notify].url is unknown, so its mode is not widened from a guess"
++            ));
++            return;
++        }
++    };
++    let signers = match Signers::parse(&text) {
++        Ok(signers) => signers,
++        Err(why) => {
++            report.fault(format!(
++                "{shown}: does not parse as a signer file ({why}); an unparseable file may still \
++                 hold a bearer topic, so its mode is not widened"
++            ));
++            return;
++        }
++    };
++    if let Some(notify) = &signers.notify {
++        if notify.holds_inline_topic() {
++            let to = suggested_topic_file(path);
++            report.fault(format!(
++                "{shown}: holds a bearer topic ([notify].url), so this command will not make it \
++                 readable; move the topic to url_file and chmod 0600 that file: stenio gate \
++                 split-notify --from {shown} --to {}",
++                to.display()
++            ));
++            if before & 0o004 != 0 {
++                report.fault(format!(
++                    "{shown}: mode {before:04o} already lets every local user read that topic"
++                ));
++            }
++            return;
++        }
++        if let Some(file) = &notify.url_file {
++            check_topic_file(report, file);
++        }
++    }
++    if before & 0o004 != 0 && before & 0o022 == 0 {
++        report.note(format!(
++            "readable: {shown} (a public credential; the mode needs nothing more)"
++        ));
++        return;
++    }
++    let fix_line = format!("chmod {PUBLIC:04o} {shown}");
++    if !fix {
++        report.fault(format!(
++            "{shown}: mode {before:04o} hides a public key from the agent; fix: {fix_line}"
++        ));
++        return;
++    }
++    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(PUBLIC)) {
++        report.fault(format!(
++            "{shown}: mode {before:04o} could not be repaired here ({e}); the owner runs: sudo \
++             {fix_line}"
++        ));
++        return;
++    }
++    match read_back(path) {
++        Err(why) => {
++            report.repaired += 1;
++            report.fault(format!(
++                "{shown}: mode {before:04o} -> {PUBLIC:04o}, but it still cannot be used: {why}"
++            ));
++        }
++        Ok(()) => match record(audit, path, before) {
++            Ok(where_) => {
++                report.repaired += 1;
++                report.note(format!(
++                    "{shown}: mode {before:04o} -> {PUBLIC:04o}; the repair is recorded in {}",
++                    where_.display()
++                ));
++            }
++            Err(why) => {
++                report.repaired += 1;
++                report.fault(format!(
++                    "{shown}: mode {before:04o} -> {PUBLIC:04o}, but {why}"
++                ));
++            }
++        },
++    }
++}
++
++/// Where the topic should go when it is still inline: a sibling file the owner then keeps 0600.
++fn suggested_topic_file(path: &Path) -> PathBuf {
++    path.with_extension("notify")
++}
++
++/// The `url_file` declaration, checked without ever reading the topic it holds.
++fn check_topic_file(report: &mut Report, file: &Path) {
++    let meta = match std::fs::metadata(file) {
++        Ok(meta) => meta,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++            report.fault(format!(
++                "the [notify].url_file {} is missing, so no notice can be sent",
++                file.display()
++            ));
++            return;
++        }
++        Err(e) => {
++            report.fault(format!(
++                "the [notify].url_file {} cannot be inspected: {e}",
++                file.display()
++            ));
++            return;
++        }
++    };
++    if !meta.is_file() {
++        report.fault(format!(
++            "the [notify].url_file {} is not a regular file",
++            file.display()
++        ));
++        return;
++    }
++    let mode = meta.permissions().mode() & 0o777;
++    if mode != 0o600 {
++        report.fault(format!(
++            "the [notify].url_file {} has mode {mode:04o}, not 0600: it holds a bearer topic, so \
++             run chmod 0600 {}",
++            file.display(),
++            file.display()
++        ));
++        return;
++    }
++    report.note(format!(
++        "the [notify].url_file {} is 0600 (its content is never printed)",
++        file.display()
++    ));
++}
++
++/// Reads and parses the file the way the gate does, without the ownership rules a test cannot set.
++fn read_back(path: &Path) -> Result<(), String> {
++    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
++    Signers::parse(&text)
++        .map(|_| ())
++        .map_err(|why| format!("it does not parse as a signer file: {why}"))
++}
++
++/// Appends the repair to the audit chain; a repair nobody can read is not a repair.
++fn record(audit: &Path, path: &Path, before: u32) -> Result<PathBuf, String> {
++    let mut entry = Map::new();
++    entry.insert("tool".to_string(), json!("gate doctor"));
++    entry.insert("verdict".to_string(), json!("repair"));
++    entry.insert("file".to_string(), json!(path.display().to_string()));
++    entry.insert("mode_before".to_string(), json!(format!("{before:04o}")));
++    entry.insert("mode_after".to_string(), json!(format!("{PUBLIC:04o}")));
++    entry.insert(
++        "detail".to_string(),
++        json!([
++            "the signer file holds a public credential (rp_id, origin, kind, public_key, \
++             credential_id) and no private key: 0644 needs no privilege to read"
++        ]),
++    );
++    super::audit::append(audit, entry).map_err(|e| {
++        format!(
++            "the repair could not be recorded in {}: {e}",
++            audit.display()
++        )
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::gate::{Temp, audit_lines, file_owner};
++
++    fn body() -> &'static str {
++        "enforce = true\n[[signer]]\nname = \"test\"\nkind = \"webauthn\"\n\
++         public_key = \"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWpJ4JzZtBI+nOZfd4FHTtE27IyzVSizrqExVY9a1PogBNODb6oixT4w1Usm85mNXhsn8yhReaTqv+IQOkmfzbQ==\"\n\
++         credential_id = \"AVxglosdBpNNgmKfIj6fiYj9DurVB4n2PkTNtn4XHwj3rEbVBelnVueZXQAZQDeqwj2Ib_sJvoau1dxTgL8MdT0\"\n"
++    }
++
++    #[test]
++    fn the_mode_of_a_public_signer_file_is_repaired_to_0644_and_recorded()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("doctor-repair")?;
++        let file = dir.0.join("owner-signers.toml");
++        std::fs::write(&file, body())?;
++        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
++        let trust = Trust::at(&file, file_owner(&file)?);
++        let audit = dir.0.join("audit");
++        let report = examine(&trust, &audit, true);
++        assert_eq!(report.exit(), 0, "{}", report.text());
++        assert!(
++            report.text().contains("repaired 1 signer file"),
++            "{}",
++            report.text()
++        );
++        let mode = std::fs::metadata(&file)?.permissions().mode() & 0o777;
++        assert_eq!(mode, 0o644, "{}", report.text());
++        let said = audit_lines(&audit)?;
++        assert!(said.contains("\"tool\":\"gate doctor\""), "{said}");
++        assert!(said.contains("\"mode_before\":\"0600\""), "{said}");
++        assert!(said.contains("\"mode_after\":\"0644\""), "{said}");
++        Ok(())
++    }
++
++    #[test]
++    fn a_dry_run_names_the_fix_and_leaves_the_mode_alone() -> Result<(), Box<dyn std::error::Error>>
++    {
++        let dir = Temp::new("doctor-dry")?;
++        let file = dir.0.join("owner-signers.toml");
++        std::fs::write(&file, body())?;
++        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
++        let trust = Trust::at(&file, file_owner(&file)?);
++        let audit = dir.0.join("audit");
++        let report = examine(&trust, &audit, false);
++        assert_eq!(report.exit(), 1, "{}", report.text());
++        assert!(report.text().contains("chmod 0644"), "{}", report.text());
++        let mode = std::fs::metadata(&file)?.permissions().mode() & 0o777;
++        assert_eq!(mode, 0o600);
++        assert!(!audit.exists(), "a dry run records nothing");
++        Ok(())
++    }
++
++    #[test]
++    fn a_readable_file_needs_no_repair_and_an_absent_one_is_not_a_fault()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("doctor-readable")?;
++        let file = dir.0.join("owner-signers.toml");
++        std::fs::write(&file, body())?;
++        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
++        let trust = Trust::at(&file, file_owner(&file)?);
++        let report = examine(&trust, &dir.0.join("audit"), true);
++        assert_eq!(report.exit(), 0, "{}", report.text());
++        assert!(!report.text().contains("repaired"), "{}", report.text());
++        let missing = Trust::at(&dir.0.join("nothing.toml"), file_owner(&file)?);
++        let report = examine(&missing, &dir.0.join("audit"), true);
++        assert_eq!(report.exit(), 0, "{}", report.text());
++        assert!(report.text().contains("absent"), "{}", report.text());
++        Ok(())
++    }
++
++    fn with_topic() -> String {
++        format!(
++            "{}\n[notify]\nurl = \"https://ntfy.example/bearer-topic\"\n",
++            body()
++        )
++    }
++
++    /// The defect this PR exists for: a bearer topic in the signer file is never met with
++    /// "chmod 0644", whatever the mode.
++    #[test]
++    fn a_file_that_holds_a_bearer_topic_is_never_widened() -> Result<(), Box<dyn std::error::Error>>
++    {
++        for mode in [0o600, 0o644] {
++            let dir = Temp::new(&format!("doctor-topic-{mode:o}"))?;
++            let file = dir.0.join("owner-signers.toml");
++            std::fs::write(&file, with_topic())?;
++            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))?;
++            let trust = Trust::at(&file, file_owner(&file)?);
++            let audit = dir.0.join("audit");
++            let report = examine(&trust, &audit, true);
++            assert_eq!(report.exit(), 1, "{}", report.text());
++            assert!(
++                report.text().contains("holds a bearer topic"),
++                "{}",
++                report.text()
++            );
++            assert!(report.text().contains("split-notify"), "{}", report.text());
++            assert!(
++                !report.text().contains("chmod 0644"),
++                "the doctor must never widen a file that holds a topic: {}",
++                report.text()
++            );
++            let after = std::fs::metadata(&file)?.permissions().mode() & 0o777;
++            assert_eq!(after, mode, "the mode is left alone");
++            assert!(
++                !audit.exists(),
++                "nothing is recorded for a file it will not touch"
++            );
++        }
++        Ok(())
++    }
++
++    /// A file it cannot parse could still carry a topic: no widening from a guess either.
++    #[test]
++    fn an_unparseable_file_is_never_widened() -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("doctor-unparseable")?;
++        let file = dir.0.join("owner-signers.toml");
++        std::fs::write(&file, "url = \"https://ntfy.example/x\"\n[notify\n")?;
++        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
++        let trust = Trust::at(&file, file_owner(&file)?);
++        let report = examine(&trust, &dir.0.join("audit"), true);
++        assert_eq!(report.exit(), 1, "{}", report.text());
++        assert!(!report.text().contains("chmod 0644"), "{}", report.text());
++        let after = std::fs::metadata(&file)?.permissions().mode() & 0o777;
++        assert_eq!(after, 0o600);
++        Ok(())
++    }
++
++    /// The repaired shape: no inline topic, so the public file becomes readable, and the topic
++    /// file it names must itself be 0600.
++    #[test]
++    fn a_split_declaration_repairs_and_checks_the_topic_file()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("doctor-split")?;
++        let topic = dir.0.join("owner-signers.notify");
++        std::fs::write(&topic, "https://ntfy.example/bearer-topic\n")?;
++        std::fs::set_permissions(&topic, std::fs::Permissions::from_mode(0o600))?;
++        let file = dir.0.join("owner-signers.toml");
++        std::fs::write(
++            &file,
++            format!("{}\n[notify]\nurl_file = \"{}\"\n", body(), topic.display()),
++        )?;
++        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
++        let trust = Trust::at(&file, file_owner(&file)?);
++        let report = examine(&trust, &dir.0.join("audit"), true);
++        assert_eq!(report.exit(), 0, "{}", report.text());
++        let mode = std::fs::metadata(&file)?.permissions().mode() & 0o777;
++        assert_eq!(mode, 0o644, "{}", report.text());
++        assert!(report.text().contains("is 0600"), "{}", report.text());
++        assert!(
++            !report.text().contains("bearer-topic"),
++            "the topic is never printed: {}",
++            report.text()
++        );
++
++        std::fs::set_permissions(&topic, std::fs::Permissions::from_mode(0o644))?;
++        let report = examine(&trust, &dir.0.join("audit"), true);
++        assert_eq!(report.exit(), 1, "{}", report.text());
++        assert!(report.text().contains("not 0600"), "{}", report.text());
++        Ok(())
++    }
++}
+diff --git a/src/gate/grant.rs b/src/gate/grant.rs
+index 00165bf..7906b95 100644
+--- a/src/gate/grant.rs
++++ b/src/gate/grant.rs
+@@ -6,7 +6,7 @@ use std::io::{BufRead, IsTerminal, Write};
+ use std::path::{Path, PathBuf};
+ 
+ use crate::hub::grant::{Doc, GATE, GATE_MAX_SECS, GATE_SESSION, NEVER_GRANTABLE};
+-use crate::hub::signers::{Loaded, Proof, Trust, When};
++use crate::hub::signers::{Proof, Trust, TrustState, When};
+ use crate::hub::{HubError, HubResult, now_ms};
+ 
+ pub const MAX_SECS: i64 = 24 * 3600;
+@@ -118,11 +118,12 @@ fn typed_covering(state: &Path, rule: &str, subject: &str, now: i64) -> Option<G
+ }
+ 
+ /// Whether this host needs signed grants. As in the ledger: the signer file decides, and once it
+-/// did, a file that goes missing or unusable does not bring the typed override back.
++/// did, a file that goes missing does not bring the typed override back. A file that exists and
++/// cannot be read is a fault of the host, not that decision, and it does not freeze the gate.
+ pub fn required(trust: &Trust, state: &Path, now: i64) -> bool {
+     let latch = state.join("grants-required");
+     match trust.load() {
+-        Loaded::Found(s) if s.enforce && s.any_active(now) => {
++        TrustState::Readable(s) if s.enforce && s.any_active(now) => {
+             if !latch.exists()
+                 && let Err(e) = std::fs::create_dir_all(state)
+                     .and_then(|()| std::fs::write(&latch, "signed grants are required\n"))
+@@ -131,7 +132,7 @@ pub fn required(trust: &Trust, state: &Path, now: i64) -> bool {
+             }
+             true
+         }
+-        Loaded::Found(s) if !s.enforce => {
++        TrustState::Readable(s) if !s.enforce => {
+             if latch.exists()
+                 && let Err(e) = std::fs::remove_file(&latch)
+             {
+@@ -140,14 +141,33 @@ pub fn required(trust: &Trust, state: &Path, now: i64) -> bool {
+             }
+             false
+         }
+-        Loaded::Bad(why) => {
+-            eprintln!("stenio gate: unusable signer file, nothing in it is believed: {why}");
+-            latch.exists()
++        // A host fault, not an owner decision. The file holds a public credential (`rp_id`,
++        // `origin`, `kind`, `public_key`, `credential_id`) and no private key field, so a mode
++        // that hides it from the agent protects nothing; treating it as absent — or as a reason
++        // to fail shut — froze the fleet on 2026-12-06, when one `chmod 600` made the gate refuse
++        // every decision, including the command that would have restored the mode. It degrades to
++        // "no signature available" instead: the gate keeps deciding, every record of that decision
++        // carries the reason, and `stenio gate doctor` repairs the mode. Nothing that needs a
++        // signature is believed meanwhile (`verify` below refuses it, naming this same reason).
++        TrustState::Unreadable(why) => {
++            eprintln!(
++                "stenio gate: signature unavailable (signers unreadable: {why}); the gate keeps \
++                 deciding and records it. Repair the mode with `stenio gate doctor`"
++            );
++            false
+         }
+-        _ => latch.exists(),
++        // `enforce = true` with no active signer, or no file at all: the latch once taken still
++        // speaks.
++        TrustState::Absent | TrustState::Readable(_) => latch.exists(),
+     }
+ }
+ 
++/// The note a record carries when the signer file could not be read: the decision stands and the
++/// signature does not. `None` while the file is readable, or while the owner enrolled nobody.
++pub fn signature_note(trust: &Trust) -> Option<String> {
++    trust.load().unavailable()
++}
++
+ /// A signed gate override as stored on the host: the signed bytes and the signature.
+ #[derive(Debug, Serialize, Deserialize)]
+ struct Signed {
+@@ -161,8 +181,17 @@ fn signed_file(state: &Path) -> PathBuf {
+ 
+ /// The document, when its signature, host, rule and time all hold now.
+ fn verify(trust: &Trust, signed: &Signed, now: i64) -> Result<Doc, String> {
+-    let Loaded::Found(signers) = trust.load() else {
+-        return Err("this host has no usable owner signer file".to_string());
++    let signers = match trust.load() {
++        TrustState::Readable(signers) => signers,
++        // No file at all is the owner's state, and no grant may be lifted from it.
++        TrustState::Absent => return Err("this host has no usable owner signer file".to_string()),
++        // A file that exists and cannot be read says so: it is a mode to repair, not a host with
++        // no owner, and the refusal is the same either way because nothing can be verified.
++        TrustState::Unreadable(why) => {
++            return Err(format!(
++                "signature: unavailable (signers unreadable: {why})"
++            ));
++        }
+     };
+     signers.verify(signed.doc.as_bytes(), &signed.proof, When::Now(now))?;
+     let doc = Doc::parse(&signed.doc)?;
+@@ -369,3 +398,113 @@ pub fn confirm_owner(rule: &str, session_vars: &[String]) -> Result<(), String>
+         Err("not confirmed; nothing recorded".to_string())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::gate::judge::POWER;
++    use crate::gate::{Action, Finding, Temp, audit_lines, decide, file_owner, policy, record};
++    use serde_json::json;
++
++    /// A signer file that exists and cannot be read by any process, root included: the path is a
++    /// directory, so the loader answers `Unreadable` without depending on the test's uid.
++    fn unreadable(dir: &Path) -> std::io::Result<Trust> {
++        Ok(Trust::at(dir, file_owner(dir)?))
++    }
++
++    fn reboot(dir: &Path) -> Finding {
++        Finding {
++            repo: None,
++            rule: POWER,
++            detail: "sudo reboot".to_string(),
++            segment: "sudo reboot".to_string(),
++            cwd: dir.to_path_buf(),
++        }
++    }
++
++    /// Defect 1: one unreadable public-key file does not disable a decision, and the record says
++    /// that no signature was available instead of pretending the host has no owner.
++    #[test]
++    fn an_unreadable_signer_keeps_the_gate_deciding_and_says_so_in_the_record()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("grant-unreadable")?;
++        let state = dir.0.join("state");
++        std::fs::create_dir_all(&state)?;
++        // The host once enforced signed grants; that latch is no reason to refuse everything when
++        // the file it speaks about cannot be read.
++        std::fs::write(
++            state.join("grants-required"),
++            "signed grants are required\n",
++        )?;
++        let now = now_ms();
++        store(
++            &state,
++            &Grant {
++                rule: POWER.to_string(),
++                until: now + 60_000,
++                reason: "test".to_string(),
++                matching: None,
++                at: now,
++            },
++        )?;
++        let trust = unreadable(&dir.0)?;
++        assert!(matches!(trust.load(), TrustState::Unreadable(_)));
++        assert!(
++            !required(&trust, &state, now),
++            "a host fault is not a requirement"
++        );
++
++        let mut policy = policy::Policy::embedded().map_err(std::io::Error::other)?;
++        policy.trust = trust;
++        let decision = decide(&policy, vec![reboot(&dir.0)], &state, None, || {
++            Ok(Vec::new())
++        });
++        assert_eq!(
++            decision.verdict,
++            "override",
++            "{}",
++            decision.notes.join("; ")
++        );
++        let note = decision.signature.clone().unwrap_or_default();
++        assert!(
++            note.starts_with("signature: unavailable (signers unreadable:"),
++            "{note}"
++        );
++
++        let audit = state.join("audit");
++        record(
++            &audit,
++            &json!({"tool_name": "Bash", "tool_input": {"command": "sudo reboot"}}),
++            &Action::default(),
++            &decision,
++        );
++        let said = audit_lines(&audit)?;
++        assert!(said.contains("\"verdict\":\"override\""), "{said}");
++        assert!(said.contains("signature: unavailable"), "{said}");
++        Ok(())
++    }
++
++    /// Defect 1, the other half: an operation that genuinely needs a signature still refuses when
++    /// nobody is enrolled, and names an unreadable file as unavailable rather than absent.
++    #[test]
++    fn a_required_signature_refuses_an_absent_file_and_names_an_unreadable_one()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("grant-verify")?;
++        let signed = Signed {
++            doc: "{}".to_string(),
++            proof: Proof::Ssh {
++                signature: String::new(),
++            },
++        };
++        let absent = Trust::at(&dir.0.join("nothing.toml"), file_owner(&dir.0)?);
++        let why = verify(&absent, &signed, now_ms()).err().unwrap_or_default();
++        assert!(why.contains("no usable owner signer file"), "{why}");
++        let broken = unreadable(&dir.0)?;
++        let why = verify(&broken, &signed, now_ms()).err().unwrap_or_default();
++        assert!(
++            why.contains("signature: unavailable (signers unreadable:"),
++            "{why}"
++        );
++        Ok(())
++    }
++}
+diff --git a/src/gate/mod.rs b/src/gate/mod.rs
+index 58cfe4d..6426e2d 100644
+--- a/src/gate/mod.rs
++++ b/src/gate/mod.rs
+@@ -8,12 +8,14 @@
+ //! without the ledger, and lets everything else proceed.
+ 
+ mod audit;
++mod doctor;
+ mod grant;
+ mod judge;
+ mod parse;
+ pub(crate) mod paths;
+ pub(crate) mod policy;
+ mod selftest;
++mod split;
+ 
+ use clap::{Parser, Subcommand};
+ use serde_json::{Map, Value, json};
+@@ -311,6 +313,9 @@ struct Decision {
+     denied: Vec<Finding>,
+     rules: Vec<&'static str>,
+     notes: Vec<String>,
++    /// The record's note when the signer file could not be read: the decision stands, the
++    /// signature does not. `None` when there is nothing to say about it.
++    signature: Option<String>,
+ }
+ 
+ /// Applies the lease exemption and the owner's overrides to what the list matched. A lease has
+@@ -399,6 +404,7 @@ fn decide(
+         denied,
+         rules,
+         notes,
++        signature: grant::signature_note(&policy.trust),
+     }
+ }
+ 
+@@ -652,6 +658,9 @@ fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
+         );
+         put("detail", json!(said));
+     }
++    if let Some(note) = &decision.signature {
++        put("signature", json!(note));
++    }
+     if let Err(e) = audit::append(dir, entry) {
+         eprintln!(
+             "stenio gate: the audit entry could not be written to {}: {e}",
+@@ -671,6 +680,47 @@ fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
+     }
+ }
+ 
++/// A scratch directory that removes itself, for the tests that need a file tree.
++#[cfg(test)]
++pub(crate) struct Temp(pub PathBuf);
++
++#[cfg(test)]
++impl Temp {
++    pub fn new(label: &str) -> std::io::Result<Self> {
++        let dir = std::env::temp_dir().join(format!("stenio-gate-{}-{label}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir)?;
++        Ok(Self(dir))
++    }
++}
++
++#[cfg(test)]
++impl Drop for Temp {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// The uid a file belongs to: `Trust` refuses a signer file owned by somebody else.
++#[cfg(test)]
++pub(crate) fn file_owner(path: &Path) -> std::io::Result<u32> {
++    use std::os::unix::fs::MetadataExt as _;
++    Ok(std::fs::metadata(path)?.uid())
++}
++
++/// Every record the gate wrote in `dir`, for the tests that read one back.
++#[cfg(test)]
++pub(crate) fn audit_lines(dir: &Path) -> std::io::Result<String> {
++    let mut said = String::new();
++    for entry in std::fs::read_dir(dir)? {
++        let path = entry?.path();
++        if path.extension().is_some_and(|x| x == "jsonl") {
++            said.push_str(&std::fs::read_to_string(&path)?);
++        }
++    }
++    Ok(said)
++}
++
+ /// What the harness sent.
+ enum Input {
+     Payload(Value),
+@@ -865,6 +915,21 @@ enum Cmd {
+     },
+     /// Print the declared list
+     Policy,
++    /// Check the owner signer file and repair a mode that hides it from the agent
++    Doctor {
++        /// Only report; change nothing
++        #[arg(long)]
++        dry_run: bool,
++    },
++    /// Move the ntfy topic out of the signer file into a 0600 file of its own
++    SplitNotify {
++        /// The signer file that carries `[notify].url`
++        #[arg(long)]
++        from: PathBuf,
++        /// The 0600 file that will hold the topic; it wins over an inline `url`
++        #[arg(long)]
++        to: PathBuf,
++    },
+ }
+ 
+ fn seconds(text: &str) -> Result<i64, String> {
+@@ -1082,6 +1147,25 @@ pub fn run_cli(argv: &[String]) -> i32 {
+             print!("{}", policy::DEFAULTS);
+             Ok(0)
+         }
++        Cmd::Doctor { dry_run } => {
++            let host = policy::host();
++            let home = std::env::var("HOME").unwrap_or_default();
++            let report = doctor::examine(&Trust::system(), &audit_dir(&host, &home), !dry_run);
++            print!("{}", report.text());
++            Ok(report.exit())
++        }
++        Cmd::SplitNotify { from, to } => {
++            let host = policy::host();
++            let home = std::env::var("HOME").unwrap_or_default();
++            split::run(&from, &to, &audit_dir(&host, &home)).map(|moved| {
++                println!(
++                    "moved the notify topic to {} (mode 0600); {} now declares url_file",
++                    moved.to.display(),
++                    moved.from.display()
++                );
++                0
++            })
++        }
+     };
+     outcome.unwrap_or_else(|e| {
+         eprintln!("stenio gate: {e}");
+diff --git a/src/gate/selftest.rs b/src/gate/selftest.rs
+index 9d9eb30..3a6d85d 100644
+--- a/src/gate/selftest.rs
++++ b/src/gate/selftest.rs
+@@ -1064,6 +1064,7 @@ mod tests {
+                 cwd: PathBuf::from(CWD),
+             }],
+             notes: Vec::new(),
++            signature: None,
+         };
+         let pub_msg = refusal(&policy, &pub_decision);
+         assert!(pub_msg.contains("release:<name>") && pub_msg.contains("deploy:<name>"));
+@@ -1079,6 +1080,7 @@ mod tests {
+                 cwd: PathBuf::from(CWD),
+             }],
+             notes: Vec::new(),
++            signature: None,
+         };
+         assert!(refusal(&policy, &trust_decision).contains("signed grants do not lift"));
+ 
+diff --git a/src/gate/split.rs b/src/gate/split.rs
+new file mode 100644
+index 0000000..b7d4b77
+--- /dev/null
++++ b/src/gate/split.rs
+@@ -0,0 +1,270 @@
++//! `stenio gate split-notify`: moves the ntfy topic out of the signer file into a file of its own.
++//!
++//! The topic is a capability: anyone who knows it can publish to the owner's phone. It therefore
++//! does not belong in a file the gate may widen to `0644` so it can read the public key. This
++//! command moves the value to a `0600` file, leaves `url_file` pointing at it, and records that a
++//! topic moved — never the topic itself.
++
++use std::fs::OpenOptions;
++use std::io::Write as _;
++use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
++use std::path::{Path, PathBuf};
++
++use crate::hub::signers::Signers;
++use serde_json::{Map, json};
++
++/// What the move did: both paths, so the caller can say where the topic went.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Moved {
++    pub from: PathBuf,
++    pub to: PathBuf,
++}
++
++/// Moves `[notify].url` from `from` into `to`, which is then `0600`, and rewrites `from` to
++/// declare `url_file` instead. Prints nothing; the caller never has the topic to print.
++pub fn run(from: &Path, to: &Path, audit: &Path) -> Result<Moved, String> {
++    if from == to {
++        return Err("--from and --to name the same file".to_string());
++    }
++    let text = std::fs::read_to_string(from)
++        .map_err(|e| format!("cannot read {}: {e}", from.display()))?;
++    let before = Signers::parse(&text)
++        .map_err(|e| format!("{} is not a signer file: {e}", from.display()))?;
++    let topic = before
++        .notify
++        .as_ref()
++        .and_then(|notify| notify.url.as_deref())
++        .map(str::trim)
++        .filter(|topic| !topic.is_empty())
++        .ok_or_else(|| format!("{} has no inline [notify].url to move", from.display()))?
++        .to_string();
++
++    // Prove the rewritten declaration before anything is written: `url_file` in place, no `url`.
++    let rewritten = rewrite(&text, to)?;
++    let after = Signers::parse(&rewritten)
++        .map_err(|e| format!("the rewritten file does not parse: {e}"))?;
++    let notify = after
++        .notify
++        .as_ref()
++        .ok_or("the rewrite lost the [notify] section")?;
++    if notify.holds_inline_topic() {
++        return Err("the rewrite left [notify].url in place".to_string());
++    }
++    if notify.url_file.as_deref() != Some(to) {
++        return Err("the rewrite did not leave url_file pointing at --to".to_string());
++    }
++    keep_existing_topic(to, &topic)?;
++
++    // The topic file first: if the signer rewrite fails, the inline copy is still there.
++    write_topic(to, &topic)?;
++    std::fs::write(from, &rewritten)
++        .map_err(|e| format!("cannot rewrite {}: {e}", from.display()))?;
++    record(audit, from, to)?;
++    Ok(Moved {
++        from: from.to_path_buf(),
++        to: to.to_path_buf(),
++    })
++}
++
++/// The one line that carries the topic becomes `url_file = "<to>"`; every other line is kept.
++fn rewrite(text: &str, to: &Path) -> Result<String, String> {
++    let literal = toml_string(to);
++    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
++    let mut in_notify = false;
++    let mut at_header = None;
++    let mut at_url = None;
++    let mut at_url_file = None;
++    for (index, raw) in lines.iter().enumerate() {
++        let line = raw.trim();
++        if line.starts_with('[') {
++            in_notify = is_notify_header(line);
++            if in_notify {
++                at_header = Some(index);
++            }
++            continue;
++        }
++        if !in_notify {
++            continue;
++        }
++        let Some((key, _)) = line.split_once('=') else {
++            continue;
++        };
++        match key.trim().trim_matches('"').trim_matches('\'') {
++            "url" => at_url = Some(index),
++            "url_file" => at_url_file = Some(index),
++            _ => {}
++        }
++    }
++    if at_header.is_none() {
++        return Err("the file has no [notify] table".to_string());
++    }
++    let at_url = at_url.ok_or("the [notify] table has no `url` line to rewrite")?;
++    let indent: String = lines[at_url]
++        .chars()
++        .take_while(|c| c.is_whitespace())
++        .collect();
++    lines[at_url] = format!("{indent}url_file = {literal}");
++    if let Some(other) = at_url_file.filter(|other| *other != at_url) {
++        lines.remove(other);
++    }
++    let mut out = lines.join("\n");
++    if text.ends_with('\n') {
++        out.push('\n');
++    }
++    Ok(out)
++}
++
++fn is_notify_header(line: &str) -> bool {
++    line.strip_prefix("[notify]").is_some_and(|rest| {
++        let rest = rest.trim_start();
++        rest.is_empty() || rest.starts_with('#')
++    })
++}
++
++fn toml_string(path: &Path) -> String {
++    let escaped = path
++        .display()
++        .to_string()
++        .replace('\\', "\\\\")
++        .replace('"', "\\\"");
++    format!("\"{escaped}\"")
++}
++
++/// A different topic already in `to` is somebody's live capability: never overwrite it silently.
++fn keep_existing_topic(to: &Path, topic: &str) -> Result<(), String> {
++    let Ok(existing) = std::fs::read_to_string(to) else {
++        return Ok(());
++    };
++    let existing = existing.trim();
++    if !existing.is_empty() && existing != topic {
++        return Err(format!(
++            "{} already holds a different topic; refusing to overwrite it",
++            to.display()
++        ));
++    }
++    Ok(())
++}
++
++/// Writes the topic with mode `0600` from the moment it exists, and again in case it existed.
++fn write_topic(path: &Path, topic: &str) -> Result<(), String> {
++    let mut file = OpenOptions::new()
++        .write(true)
++        .create(true)
++        .truncate(true)
++        .mode(0o600)
++        .open(path)
++        .map_err(|e| format!("cannot write the topic file {}: {e}", path.display()))?;
++    writeln!(file, "{topic}")
++        .map_err(|e| format!("cannot write the topic file {}: {e}", path.display()))?;
++    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
++        .map_err(|e| format!("cannot set mode 0600 on {}: {e}", path.display()))?;
++    Ok(())
++}
++
++/// Appends the move to the audit chain: that it happened and where it went, never the value.
++fn record(audit: &Path, from: &Path, to: &Path) -> Result<(), String> {
++    let mut entry = Map::new();
++    entry.insert("tool".to_string(), json!("gate split-notify"));
++    entry.insert("verdict".to_string(), json!("moved"));
++    entry.insert("file".to_string(), json!(from.display().to_string()));
++    entry.insert("url_file".to_string(), json!(to.display().to_string()));
++    entry.insert("topic".to_string(), json!("moved"));
++    super::audit::append(audit, entry)
++        .map(|_| ())
++        .map_err(|e| format!("the move could not be recorded in {}: {e}", audit.display()))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::gate::{Temp, audit_lines};
++
++    const TOPIC: &str = "https://ntfy.example/bearer-topic-9f3c";
++
++    fn body() -> String {
++        format!(
++            "enforce = true\n[notify]\nurl = \"{TOPIC}\"\n\
++             [[signer]]\nname = \"test\"\nkind = \"webauthn\"\n\
++             public_key = \"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWpJ4JzZtBI+nOZfd4FHTtE27IyzVSizrqExVY9a1PogBNODb6oixT4w1Usm85mNXhsn8yhReaTqv+IQOkmfzbQ==\"\n\
++             credential_id = \"AVxglosdBpNNgmKfIj6fiYj9DurVB4n2PkTNtn4XHwj3rEbVBelnVueZXQAZQDeqwj2Ib_sJvoau1dxTgL8MdT0\"\n"
++        )
++    }
++
++    #[test]
++    fn a_topic_moves_to_a_0600_file_and_the_record_names_only_the_move()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("split-notify")?;
++        let from = dir.0.join("owner-signers.toml");
++        let to = dir.0.join("owner-signers.notify");
++        std::fs::write(&from, body())?;
++        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o644))?;
++        let audit = dir.0.join("audit");
++
++        let moved = run(&from, &to, &audit)?;
++        assert_eq!(moved.from, from);
++        assert_eq!(moved.to, to);
++
++        let mode = std::fs::metadata(&to)?.permissions().mode() & 0o777;
++        assert_eq!(mode, 0o600, "the topic file must be 0600");
++        assert_eq!(std::fs::read_to_string(&to)?.trim(), TOPIC);
++
++        let rewritten = std::fs::read_to_string(&from)?;
++        assert!(!rewritten.contains(TOPIC), "the topic left the signer file");
++        let after = Signers::parse(&rewritten)?;
++        let notify = after.notify.as_ref().ok_or("no [notify] section")?;
++        assert!(notify.url.is_none(), "no url remains");
++        assert_eq!(notify.url_file.as_deref(), Some(to.as_path()));
++        assert_eq!(notify.target()?, TOPIC, "the topic is still reachable");
++
++        let said = audit_lines(&audit)?;
++        assert!(said.contains("\"tool\":\"gate split-notify\""), "{said}");
++        assert!(said.contains("\"verdict\":\"moved\""), "{said}");
++        assert!(
++            !said.contains(TOPIC),
++            "the record must not carry the topic: {said}"
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn a_file_without_an_inline_topic_has_nothing_to_move() -> Result<(), Box<dyn std::error::Error>>
++    {
++        let dir = Temp::new("split-notify-empty")?;
++        let from = dir.0.join("owner-signers.toml");
++        let to = dir.0.join("owner-signers.notify");
++        std::fs::write(&from, "enforce = false\n")?;
++        let why = run(&from, &to, &dir.0.join("audit"))
++            .err()
++            .unwrap_or_default();
++        assert!(why.contains("no inline [notify].url"), "{why}");
++        assert!(
++            !to.exists(),
++            "nothing is created when there is nothing to move"
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn a_second_run_refuses_and_a_different_topic_is_not_overwritten()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("split-notify-twice")?;
++        let from = dir.0.join("owner-signers.toml");
++        let to = dir.0.join("owner-signers.notify");
++        std::fs::write(&from, body())?;
++        run(&from, &to, &dir.0.join("audit"))?;
++        let why = run(&from, &to, &dir.0.join("audit"))
++            .err()
++            .unwrap_or_default();
++        assert!(why.contains("no inline [notify].url"), "{why}");
++
++        // A different live topic in the target file is never clobbered.
++        let other = dir.0.join("elsewhere.toml");
++        std::fs::write(&other, body())?;
++        std::fs::write(&to, "https://ntfy.example/some-other-topic\n")?;
++        let why = run(&other, &to, &dir.0.join("audit"))
++            .err()
++            .unwrap_or_default();
++        assert!(why.contains("different topic"), "{why}");
++        Ok(())
++    }
++}
+diff --git a/src/hub/approve.rs b/src/hub/approve.rs
+index 6ac48f9..b16c773 100644
+--- a/src/hub/approve.rs
++++ b/src/hub/approve.rs
+@@ -15,7 +15,7 @@ use std::path::PathBuf;
+ use std::sync::{Arc, Mutex};
+ 
+ use super::grant::{self, Doc};
+-use super::signers::{Kind, Loaded, Proof, Signers, Trust, WebAuthn, challenge};
++use super::signers::{Kind, Proof, Signers, Trust, TrustState, WebAuthn, challenge};
+ use super::store::Store;
+ use super::{HubResult, now_ms};
+ 
+@@ -95,7 +95,7 @@ impl Page {
+         if !host.is_some_and(|h| self.hosts.contains(&h)) {
+             return Err(plain(StatusCode::MISDIRECTED_REQUEST, "host not allowed"));
+         }
+-        if let Loaded::Found(signers) = self.trust.load()
++        if let TrustState::Readable(signers) = self.trust.load()
+             && let Some(site) = signers.webauthn.clone()
+         {
+             return Ok((signers, site));
+diff --git a/src/hub/grant.rs b/src/hub/grant.rs
+index 1d07be0..90df213 100644
+--- a/src/hub/grant.rs
++++ b/src/hub/grant.rs
+@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
+ use sha2::{Digest, Sha256};
+ use std::io::Read;
+ 
+-use super::signers::{Loaded, Proof, Signers, When};
++use super::signers::{Proof, Signers, TrustState, When};
+ use super::store::{NewEvent, Store, append, meta, set_meta};
+ use super::{HubError, HubResult, iso, ledger, notify, now_ms, quota, resource};
+ 
+@@ -200,17 +200,25 @@ fn random_id() -> HubResult<String> {
+ 
+ /// The signer file when grants are on: it is usable and names an active signer.
+ pub fn armed(store: &Store) -> HubResult<Box<Signers>> {
+-    let why = match store.trust.load() {
+-        Loaded::Found(signers) if signers.any_active(now_ms()) => return Ok(signers),
+-        Loaded::Found(_) => "the signer file names no active signer".to_string(),
+-        Loaded::Absent => "there is no signer file".to_string(),
+-        Loaded::Bad(why) => why,
++    let (why, next) = match store.trust.load() {
++        TrustState::Readable(signers) if signers.any_active(now_ms()) => return Ok(signers),
++        TrustState::Readable(_) => (
++            "signed owner grants are off: the signer file names no active signer".to_string(),
++            "the owner adds or un-revokes a signer: stenio hub grant guide",
++        ),
++        TrustState::Absent => (
++            "signed owner grants are off: there is no signer file".to_string(),
++            "the owner enrolls a signer: stenio hub grant guide",
++        ),
++        // A public key that cannot be read is a fault of the host, not a missing owner. The
++        // operation that needs a signature still refuses — nothing can be verified until the file
++        // is readable — but it says which of the two it is, and names the repair.
++        TrustState::Unreadable(why) => (
++            format!("signature: unavailable (signers unreadable: {why})"),
++            "the owner repairs the mode where the gate runs: stenio gate doctor",
++        ),
+     };
+-    Err(HubError::refused(
+-        "grants_off",
+-        format!("signed owner grants are off: {why}"),
+-        "the owner enrolls a signer: stenio hub grant guide",
+-    ))
++    Err(HubError::refused("grants_off", why, next))
+ }
+ 
+ /// Whether owner acts need a grant. The signer file decides; once it did, only a usable file that
+@@ -220,24 +228,32 @@ pub fn required(store: &mut Store) -> HubResult<bool> {
+     store.write(|tx| {
+         let latched = meta(tx, LATCH)?.is_some();
+         Ok(match &loaded {
+-            Loaded::Found(s) if s.enforce && s.any_active(now_ms()) => {
++            TrustState::Readable(s) if s.enforce && s.any_active(now_ms()) => {
+                 if !latched {
+                     let head = meta(tx, "head_seq")?.unwrap_or_else(|| "0".to_string());
+                     set_meta(tx, LATCH, &head)?;
+                 }
+                 true
+             }
+-            Loaded::Found(s) if !s.enforce => {
++            TrustState::Readable(s) if !s.enforce => {
+                 if latched {
+                     tx.execute("DELETE FROM meta WHERE key = ?1", [LATCH])?;
+                 }
+                 false
+             }
+-            Loaded::Bad(why) => {
+-                eprintln!("stenio hub: unusable signer file, nothing in it is believed: {why}");
++            // Owner acts keep their latch: none of them can be verified from an unreadable file,
++            // and `armed` says `signature: unavailable` with the repair. `stenio gate doctor` is
++            // the way out, and it is not an owner act.
++            TrustState::Unreadable(why) => {
++                eprintln!(
++                    "stenio hub: signature unavailable (signers unreadable: {why}); repair the \
++                     mode where the gate runs: stenio gate doctor"
++                );
+                 latched
+             }
+-            _ => latched,
++            // `enforce = true` with no active signer, or no file at all: the latch once taken
++            // still speaks.
++            TrustState::Absent | TrustState::Readable(_) => latched,
+         })
+     })
+ }
+@@ -247,6 +263,13 @@ pub fn unsigned_allowed(store: &mut Store, act: &str) -> HubResult<()> {
+     if !required(store)? {
+         return Ok(());
+     }
++    if let TrustState::Unreadable(why) = store.trust.load() {
++        return Err(HubError::refused(
++            "signature_unavailable",
++            format!("signature: unavailable (signers unreadable: {why})"),
++            "the owner repairs the mode where the gate runs: stenio gate doctor",
++        ));
++    }
+     Err(HubError::refused(
+         "owner_grant_required",
+         format!("{act} needs a grant the owner signed; a terminal or a client role is no proof"),
+@@ -256,7 +279,7 @@ pub fn unsigned_allowed(store: &mut Store, act: &str) -> HubResult<()> {
+ 
+ /// Tells the owner that an act ran without a signature (GB-411). Silent without `[notify]`.
+ pub fn notice_unsigned(store: &Store, what: &str) {
+-    if let Loaded::Found(signers) = store.trust.load()
++    if let TrustState::Readable(signers) = store.trust.load()
+         && let Some(target) = &signers.notify
+     {
+         notify::send(
+@@ -962,12 +985,22 @@ pub fn use_release(
+     let bytes = out["doc"].as_str().unwrap_or_default();
+     let proof: Proof = serde_json::from_value(out["proof"].clone())
+         .map_err(|e| HubError::Store(format!("grant {id} holds no signature: {e}")))?;
+-    let Loaded::Found(signers) = trust.load() else {
+-        return Err(HubError::refused(
+-            "grants_off",
+-            "this host has no usable owner signer file",
+-            "the owner adds it: stenio hub grant guide",
+-        ));
++    let signers = match trust.load() {
++        TrustState::Readable(signers) => signers,
++        TrustState::Absent => {
++            return Err(HubError::refused(
++                "grants_off",
++                "this host has no usable owner signer file",
++                "the owner adds it: stenio hub grant guide",
++            ));
++        }
++        TrustState::Unreadable(why) => {
++            return Err(HubError::refused(
++                "grants_off",
++                format!("signature: unavailable (signers unreadable: {why})"),
++                "the owner repairs the mode where the gate runs: stenio gate doctor",
++            ));
++        }
+     };
+     let signer = signers
+         .verify(bytes.as_bytes(), &proof, When::Now(now_ms()))
+@@ -1026,7 +1059,7 @@ fn consume(store: &mut Store, id: &str) -> HubResult<Value> {
+         )?;
+         Ok(())
+     })?;
+-    if let Loaded::Found(signers) = store.trust.load() {
++    if let TrustState::Readable(signers) = store.trust.load() {
+         notice_used(&signers, &doc.summary(), "the owner (approved before)");
+     }
+     Ok(out)
+@@ -1072,9 +1105,9 @@ fn status(store: &mut Store, id: Option<&str>) -> HubResult<Value> {
+ fn list_signers(store: &mut Store) -> HubResult<Value> {
+     let required = required(store)?;
+     let out = match store.trust.load() {
+-        Loaded::Absent => json!({"file": "absent", "signers": []}),
+-        Loaded::Bad(why) => json!({"file": "unusable", "why": why, "signers": []}),
+-        Loaded::Found(s) => {
++        TrustState::Absent => json!({"file": "absent", "signers": []}),
++        TrustState::Unreadable(why) => json!({"file": "unreadable", "why": why, "signers": []}),
++        TrustState::Readable(s) => {
+             let now = now_ms();
+             let list: Vec<Value> = s
+                 .signer
+@@ -1137,10 +1170,7 @@ pub fn audit(conn: &Connection, trust: &super::signers::Trust) -> HubResult<Vec<
+     if !table_exists(conn)? && latch.is_none() {
+         return Ok(problems);
+     }
+-    let signers = match trust.load() {
+-        Loaded::Found(s) => Some(s),
+-        _ => None,
+-    };
++    let signers = trust.load().signers().cloned();
+     let payload = |text: &str| serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+     let mut signed = std::collections::BTreeMap::new();
+     for e in events
+diff --git a/src/hub/grant_test.rs b/src/hub/grant_test.rs
+index 2aca5fe..a1a6e05 100644
+--- a/src/hub/grant_test.rs
++++ b/src/hub/grant_test.rs
+@@ -624,7 +624,9 @@ fn g2_g15_no_role_and_no_missing_file_restores_the_old_path() -> Outcome {
+     let terminal = |store: &mut Store| code(quota::set_override(store, "a", 60, "tty", true));
+     assert_eq!(terminal(&mut store), "owner_grant_required");
+     f.write_signers("this is not toml [")?;
+-    assert_eq!(terminal(&mut store), "owner_grant_required");
++    // A file that exists and does not parse is a host fault, not the owner's decision: the
++    // typed override is refused while naming the state and its repair, not as a grant request.
++    assert_eq!(terminal(&mut store), "signature_unavailable");
+     f.write_signers("enforce = true\n")?;
+     assert_eq!(terminal(&mut store), "owner_grant_required");
+     // Revoking reduces authority and stays possible.
+diff --git a/src/hub/notify.rs b/src/hub/notify.rs
+index 4bda0e6..1de2563 100644
+--- a/src/hub/notify.rs
++++ b/src/hub/notify.rs
+@@ -41,14 +41,16 @@ fn allowed(url: &str) -> bool {
+ }
+ 
+ fn post(target: &Notify, title: &str, body: &str, view: Option<&str>) -> Result<(), String> {
+-    if !allowed(&target.url) {
++    // Read at use time: the topic may live in a 0600 file that a 0644 signer file only names.
++    let topic = target.target()?;
++    if !allowed(&topic) {
+         return Err("the notice URL must be https, loopback or a tailnet name".to_string());
+     }
+     let agent = ureq::AgentBuilder::new()
+         .timeout(TIMEOUT)
+         .redirects(0)
+         .build();
+-    let mut request = agent.post(&target.url).set("Title", title);
++    let mut request = agent.post(&topic).set("Title", title);
+     // A view button opens a page; ntfy `http` actions would let the notice itself act.
+     if let Some(url) = view.filter(|u| !u.contains([',', ';', '\n'])) {
+         request = request.set("Actions", &format!("view, Review, {url}"));
+diff --git a/src/hub/signers.rs b/src/hub/signers.rs
+index 79924e4..268d0ab 100644
+--- a/src/hub/signers.rs
++++ b/src/hub/signers.rs
+@@ -59,20 +59,26 @@ impl Trust {
+         }
+     }
+ 
+-    pub fn load(&self) -> Loaded {
++    /// Where the signer file may be, in the order `load` tries it. Read by `stenio gate doctor`,
++    /// which repairs the mode of the file it finds.
++    pub fn paths(&self) -> &[PathBuf] {
++        &self.paths
++    }
++
++    pub fn load(&self) -> TrustState {
+         for path in &self.paths {
+             match std::fs::symlink_metadata(path) {
+                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+-                Err(e) => return Loaded::Bad(format!("{}: {e}", path.display())),
++                Err(e) => return TrustState::Unreadable(format!("{}: {e}", path.display())),
+                 Ok(meta) => {
+                     return match self.read(path, &meta) {
+-                        Ok(file) => Loaded::Found(Box::new(file)),
+-                        Err(why) => Loaded::Bad(format!("{}: {why}", path.display())),
++                        Ok(file) => TrustState::Readable(Box::new(file)),
++                        Err(why) => TrustState::Unreadable(format!("{}: {why}", path.display())),
+                     };
+                 }
+             }
+         }
+-        Loaded::Absent
++        TrustState::Absent
+     }
+ 
+     fn read(&self, path: &Path, meta: &std::fs::Metadata) -> Result<Signers, String> {
+@@ -97,11 +103,45 @@ impl Trust {
+     }
+ }
+ 
+-pub enum Loaded {
++/// What reading the signer file found: three states, never two.
++///
++/// `Absent` is a host where the owner enrolled no signer, and it is the owner's state to keep.
++/// `Unreadable` is a fault of the host, not a decision of anybody: the file holds public
++/// verification material — `rp_id`, `origin`, `kind`, `public_key`, `credential_id` — and `Signer`
++/// below has no private key field, so a copy of it lets nobody sign a grant. Reading it as
++/// `Absent` (or as `Bad`, and failing shut) is what turned one `chmod 600` into hours of a gate
++/// that refused everything, including the command that would have fixed the mode. It degrades to
++/// "no signature available" instead: the operations that merely want a signature proceed and say
++/// so in their record, and `stenio gate doctor` repairs the mode.
++#[derive(Debug)]
++pub enum TrustState {
++    /// The file was read and every signer in it parsed.
++    Readable(Box<Signers>),
++    /// No file at any of the declared paths: nobody is enrolled.
+     Absent,
+-    /// Present and not usable: nothing it says is believed.
+-    Bad(String),
+-    Found(Box<Signers>),
++    /// A file exists and could not be read or parsed; the text names the path and the reason.
++    Unreadable(String),
++}
++
++impl TrustState {
++    /// The signers, when the file was read.
++    pub fn signers(&self) -> Option<&Signers> {
++        match self {
++            TrustState::Readable(signers) => Some(signers),
++            TrustState::Absent | TrustState::Unreadable(_) => None,
++        }
++    }
++
++    /// What a record carries when the file could not be read: no signature was available for this
++    /// decision, and the reason is a mode to repair rather than an owner to wait for.
++    pub fn unavailable(&self) -> Option<String> {
++        match self {
++            TrustState::Unreadable(why) => Some(format!(
++                "signature: unavailable (signers unreadable: {why})"
++            )),
++            TrustState::Readable(_) | TrustState::Absent => None,
++        }
++    }
+ }
+ 
+ #[derive(Debug, Clone, Deserialize)]
+@@ -127,15 +167,54 @@ pub struct WebAuthn {
+     pub origin: String,
+ }
+ 
++/// The owner's notice channel. It holds a **path** to the token and, optionally, the topic
++/// inline; no field is a place to put a secret.
+ #[derive(Debug, Clone, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct Notify {
+-    /// The ntfy topic URL.
+-    pub url: String,
++    /// The ntfy topic URL declared inline. This is bearer material: anyone who knows the topic
++    /// may publish. Prefer `url_file`, which a `0644` signer file can name without exposing it.
++    #[serde(default)]
++    pub url: Option<String>,
++    /// A file holding the topic URL, read when a notice is actually sent; it wins over `url`
++    /// when both are present, so the signer file can stay readable while the capability stays
++    /// `0600`. A path, never the topic itself.
++    #[serde(default)]
++    pub url_file: Option<PathBuf>,
++    /// A file holding the ntfy access token, read at send time. A path, never the token.
+     #[serde(default)]
+     pub token_file: Option<PathBuf>,
+ }
+ 
++impl Notify {
++    /// True when this declaration carries the topic itself: the one thing a `0644` signer file
++    /// must not contain. A topic that lives in `url_file` is not inline.
++    pub fn holds_inline_topic(&self) -> bool {
++        self.url
++            .as_deref()
++            .is_some_and(|url| !url.trim().is_empty())
++    }
++
++    /// The topic URL, read from `url_file` at use time when it is declared. Callers send it and
++    /// never write it to a record, a report or a log.
++    pub fn target(&self) -> Result<String, String> {
++        if let Some(file) = &self.url_file {
++            let text = std::fs::read_to_string(file).map_err(|e| {
++                format!("cannot read the notify topic file {}: {e}", file.display())
++            })?;
++            let topic = text.trim();
++            if topic.is_empty() {
++                return Err(format!("the notify topic file {} is empty", file.display()));
++            }
++            return Ok(topic.to_string());
++        }
++        match self.url.as_deref().map(str::trim) {
++            Some(url) if !url.is_empty() => Ok(url.to_string()),
++            _ => Err("the [notify] section names neither `url` nor `url_file`".to_string()),
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+ #[serde(rename_all = "lowercase")]
+ pub enum Kind {
+@@ -389,3 +468,80 @@ fn decode(text: &str) -> Result<Vec<u8>, String> {
+         .decode(text.trim_end_matches('='))
+         .map_err(|e| format!("not base64url: {e}"))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A scratch directory that removes itself, so the tests leave no artifact behind.
++    struct Temp(PathBuf);
++
++    impl Temp {
++        fn new(label: &str) -> std::io::Result<Self> {
++            let dir =
++                std::env::temp_dir().join(format!("stenio-signers-{}-{label}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            std::fs::create_dir_all(&dir)?;
++            Ok(Self(dir))
++        }
++    }
++
++    impl Drop for Temp {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++
++    fn declaration(notify: &str) -> String {
++        format!("enforce = false\n{notify}")
++    }
++
++    #[test]
++    fn a_topic_read_from_a_file_wins_over_an_inline_url() -> Result<(), Box<dyn std::error::Error>>
++    {
++        let dir = Temp::new("topic-file-wins")?;
++        let file = dir.0.join("owner-signers.notify");
++        std::fs::write(&file, "https://ntfy.example/from-the-file\n")?;
++        let text = declaration(&format!(
++            "[notify]\nurl = \"https://ntfy.example/inline\"\nurl_file = \"{}\"\n",
++            file.display()
++        ));
++        let signers = Signers::parse(&text)?;
++        let notify = signers.notify.as_ref().ok_or("no [notify] section")?;
++        // The file still carries the topic, which is what the doctor must act on.
++        assert!(notify.holds_inline_topic());
++        // `url_file` wins, and its content is read at use time rather than at parse time.
++        assert_eq!(notify.target()?, "https://ntfy.example/from-the-file");
++        std::fs::write(&file, "https://ntfy.example/changed-later\n")?;
++        assert_eq!(notify.target()?, "https://ntfy.example/changed-later");
++        Ok(())
++    }
++
++    #[test]
++    fn a_file_topic_is_not_inline_and_a_missing_one_fails_at_use_time()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let dir = Temp::new("topic-file-only")?;
++        let file = dir.0.join("owner-signers.notify");
++        std::fs::write(&file, "https://ntfy.example/only-the-file\n")?;
++        let text = declaration(&format!("[notify]\nurl_file = \"{}\"\n", file.display()));
++        let signers = Signers::parse(&text)?;
++        let notify = signers.notify.as_ref().ok_or("no [notify] section")?;
++        assert!(!notify.holds_inline_topic());
++        assert_eq!(notify.target()?, "https://ntfy.example/only-the-file");
++        std::fs::remove_file(&file)?;
++        assert!(notify.target().is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn the_notice_section_has_no_place_for_a_secret() {
++        // Every field of `Notify` is a path or the topic itself; an unknown key is refused.
++        let text = declaration("[notify]\nurl = \"https://x\"\ntopic_secret = \"abc\"\n");
++        assert!(
++            Signers::parse(&text).is_err(),
++            "an unknown notice key must be refused"
++        );
++        let text = declaration("[notify]\nurl = \"https://x\"\n");
++        assert!(Signers::parse(&text).is_ok());
++    }
++}

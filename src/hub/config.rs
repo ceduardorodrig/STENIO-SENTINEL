@@ -5,6 +5,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::schema;
 use super::{HubError, HubResult};
 
 pub const DB_ENV: &str = "STENIO_HUB_DB";
@@ -212,41 +213,134 @@ pub struct QuotaSource {
 }
 
 impl Config {
-    pub fn parse(text: &str) -> HubResult<Self> {
-        toml::from_str(text).map_err(|e| HubError::Usage(format!("invalid hub configuration: {e}")))
+    /// Parse a settings declaration. `read` is the file the text came from; every parse error
+    /// names it, and a file that holds the client declaration says what it looks like and which
+    /// settings file was wanted.
+    fn parse_file(text: &str, read: &Path, wanted: &Path) -> HubResult<Self> {
+        if let Some(said) = schema::mismatch(text, schema::Kind::Settings, wanted) {
+            return Err(HubError::Usage(format!(
+                "invalid hub configuration {}: {said}",
+                read.display()
+            )));
+        }
+        toml::from_str(text).map_err(|e| {
+            HubError::Usage(format!("invalid hub configuration {}: {e}", read.display()))
+        })
     }
 
     /// The declaration shipped inside the engine.
     pub fn embedded() -> HubResult<Self> {
-        Self::parse(DEFAULTS)
+        toml::from_str(DEFAULTS)
+            .map_err(|e| HubError::Usage(format!("invalid embedded hub configuration: {e}")))
     }
 
     /// The host override when one exists, else the embedded declaration. An override that is
     /// named but unreadable is an error: silently using other limits would be a bypass.
-    /// The override file in force on this host, if any.
-    pub fn override_file() -> Option<PathBuf> {
-        env_path(CONFIG_ENV).or_else(|| {
-            xdg("XDG_CONFIG_HOME", ".config")
-                .map(|d| d.join("stenio/hub.toml"))
-                .filter(|p| p.is_file())
-        })
+    fn from_file(path: &Path) -> HubResult<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            HubError::Usage(format!(
+                "cannot read hub configuration {}: {e}",
+                path.display()
+            ))
+        })?;
+        let mut loaded = Self::parse_file(&text, path, &Self::documented_file())?;
+        loaded.floor(&Self::embedded()?);
+        Ok(loaded)
     }
 
     pub fn load() -> HubResult<Self> {
-        let file = Self::override_file();
-        match file {
-            Some(p) => {
-                let text = std::fs::read_to_string(&p).map_err(|e| {
-                    HubError::Usage(format!(
-                        "cannot read hub configuration {}: {e}",
-                        p.display()
-                    ))
-                })?;
-                let mut loaded = Self::parse(&text)?;
-                loaded.floor(&Self::embedded()?);
-                Ok(loaded)
+        match Self::resolve_settings(Self::named_override()?, Self::documented_paths(), false)? {
+            Some(path) => Self::from_file(&path),
+            None => Self::embedded(),
+        }
+    }
+
+    /// The file `load` takes, for a caller that reports where a value came from.
+    pub fn override_file() -> Option<PathBuf> {
+        Self::resolve_settings(
+            Self::named_override().ok()?,
+            Self::documented_paths(),
+            false,
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// Where `hub.toml` lives when no override names it: the XDG file, then the system one.
+    fn documented_paths() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(dir) = xdg("XDG_CONFIG_HOME", ".config") {
+            out.push(dir.join("stenio/hub.toml"));
+        }
+        out.push(PathBuf::from("/etc/stenio/hub.toml"));
+        out
+    }
+
+    fn documented_file() -> PathBuf {
+        Self::documented_paths()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("/etc/stenio/hub.toml"))
+    }
+
+    /// The override named by the environment, read once: the path and its text. A named file
+    /// that does not exist is reported as a missing settings file, not as a parse failure.
+    fn named_override() -> HubResult<Option<(PathBuf, String)>> {
+        let Some(path) = env_path(CONFIG_ENV) else {
+            return Ok(None);
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some((path, text))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(HubError::Usage(format!(
+                "settings file not found at {}",
+                path.display()
+            ))),
+            Err(e) => Err(HubError::Usage(format!(
+                "cannot read hub configuration {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// The settings file a read takes: the override only when it holds the settings schema, else
+    /// the documented file on this host. A client declaration never substitutes for settings.
+    /// When `refuse_missing` is set and the override was a client config with no settings file
+    /// beside it, the error names the settings file that is missing instead of a schema error.
+    fn resolve_settings(
+        named: Option<(PathBuf, String)>,
+        documented: Vec<PathBuf>,
+        refuse_missing: bool,
+    ) -> HubResult<Option<PathBuf>> {
+        let named_path = named.as_ref().map(|(path, _)| path.clone());
+        if let Some((path, text)) = named
+            && schema::looks_like(&text) != Some(schema::Kind::Client)
+        {
+            return Ok(Some(path));
+        }
+        if let Some(found) = documented.iter().find(|path| path.is_file()) {
+            return Ok(Some(found.clone()));
+        }
+        match named_path {
+            Some(_) if refuse_missing => {
+                let expected = documented
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from("/etc/stenio/hub.toml"));
+                Err(HubError::Usage(format!(
+                    "settings file not found at {}",
+                    expected.display()
+                )))
             }
-            None => Self::parse(DEFAULTS),
+            _ => Ok(None),
+        }
+    }
+
+    /// `hub merge` resolves its policy explicitly before touching the forge: the client config in
+    /// the environment is never parsed as settings, and a missing settings file is named.
+    pub fn check_for_merge() -> HubResult<()> {
+        match Self::resolve_settings(Self::named_override()?, Self::documented_paths(), true)? {
+            Some(path) => Self::from_file(&path).map(|_| ()),
+            None => Ok(()),
         }
     }
 
@@ -324,4 +418,71 @@ pub fn worker_or_env(given: Option<&str>) -> Option<String> {
         .map(str::to_string)
         .or_else(|| std::env::var(WORKER_ENV).ok())
         .filter(|w| !w.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLIENT: &str =
+        "url = \"https://ledger.example\"\ntoken_file = \"~/.config/stenio/hub.token\"\n";
+
+    fn said(result: HubResult<Config>) -> String {
+        result.err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_client_config_fed_to_the_settings_loader_names_both_files() {
+        let read = Path::new("/tmp/probe/hub-remote.toml");
+        let wanted = Path::new("/home/e/.config/stenio/hub.toml");
+        let text = said(Config::parse_file(CLIENT, read, wanted));
+        assert!(
+            text.contains("this looks like the hub client config (url/token_file)"),
+            "{text}"
+        );
+        assert!(text.contains(&read.display().to_string()), "{text}");
+        assert!(text.contains(&wanted.display().to_string()), "{text}");
+    }
+
+    #[test]
+    fn a_settings_parse_error_names_the_file_it_read() {
+        let read = Path::new("/home/e/.config/stenio/hub.toml");
+        let text = said(Config::parse_file("lease = 1\n", read, read));
+        assert!(text.contains(&read.display().to_string()), "{text}");
+        assert!(!text.contains("url/token_file"), "{text}");
+    }
+
+    #[test]
+    fn a_client_override_with_no_settings_file_is_named_only_when_required() {
+        let named = Some((
+            PathBuf::from("/home/e/.config/stenio/hub.toml"),
+            CLIENT.to_string(),
+        ));
+        let documented = vec![PathBuf::from("/tmp/probe/absent-hub.toml")];
+        let strict = Config::resolve_settings(named.clone(), documented.clone(), true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            strict.contains("settings file not found at /tmp/probe/absent-hub.toml"),
+            "{strict}"
+        );
+        let lenient = Config::resolve_settings(named, documented, false)
+            .ok()
+            .flatten();
+        assert_eq!(lenient, None);
+    }
+
+    #[test]
+    fn a_client_override_yields_to_the_documented_settings_file() {
+        let named = Some((
+            PathBuf::from("/home/e/.config/stenio/hub.toml"),
+            CLIENT.to_string(),
+        ));
+        let existing = std::env::current_exe().unwrap_or_default();
+        let chosen = Config::resolve_settings(named, vec![existing.clone()], true)
+            .ok()
+            .flatten();
+        assert_eq!(chosen, Some(existing));
+    }
 }

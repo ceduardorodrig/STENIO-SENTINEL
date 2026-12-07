@@ -153,8 +153,20 @@ tree that has the work) and the queue's archive is not drifted from the engine's
 
 Each row it cannot prove stays open and is printed with the reason (`left open GB-001: no
 authoritative replay receipt...`), so a body of text can never close a row on its own; a drifted
-archive refuses with `outside_engine` and names `stenio backlog adopt`, the owner's repair. The
-closing note cites the merge commit and the archive row carries the date.
+archive refuses with `outside_engine` and names `stenio backlog adopt --why "<who and why>"`, which
+records the acceptance and then accepts it. The closing note cites the merge commit and the archive
+row carries the date.
+
+**A queue file written outside the engine is accepted by the engine, with a record.** A hand edit
+leaves the file ahead of the hash the ledger recorded, and every close in that queue then refuses
+`outside_engine`. `stenio backlog adopt --why "<who changed it and why it is accepted>" --path <root>
+[--queue <P>]` needs no terminal: it writes one `backlog_adopt` event — the file, the hash the ledger
+had, the hash on disk, the row ids the edit added and removed, the worker, the working directory and
+the reason — and then records the acceptance, so no acceptance exists without its record. An empty
+`--why` is refused. `stenio backlog verify --json` lists those events with their per-file diff and
+says whether each acceptance landed. One guard stays: a row the ledger knows and no file of the queue
+presents any more is refused unless `--force <id>` names every such row, because an acceptance that
+silently drops rows is worse than the refusal it replaces.
 
 **An open row whose state changed is corrected in place, never archived.** When a blocker is
 resolved, work starts or a row is proven unblocked, the State cell is the fact to record — not a
@@ -231,7 +243,6 @@ client token is the one declared in `~/.config/stenio/hub-remote.toml`. The ledg
 | New attempts for a row | `stenio hub reset-attempts --row <ID> --reason "<why>"` |
 | Lift a quota gate | `stenio hub quota override --account <a> --for 4h --reason "<why>"` |
 | Lift one gate rule for a while | `stenio gate override --rule GATE-... --for 1h --reason "<why>"` |
-| Accept a queue file changed outside the engine | `stenio backlog adopt` |
 | Consent to a harness hook, permission modes, gate and permission files, secrets, passwords, 2FA, money, legal text, reboots, deleting data | Their own screens; ask, do not prepare a workaround. |
 
 **Signed grants** (off until the owner enrolls a signer; `stenio hub grant signers` says whether
