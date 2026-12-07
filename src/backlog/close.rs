@@ -216,6 +216,7 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
                     id,
                     state: item.state.clone(),
                     note: item.note.clone(),
+                    proof: item.proof.clone(),
                 })
                 .map_err(|e| e.to_string())
         })
