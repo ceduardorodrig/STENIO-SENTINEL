@@ -1585,10 +1585,10 @@ pub(super) struct QueueRead {
 }
 
 /// One queue's files and the row operations a plan holds for them, loaded once per batch.
+/// A reopen rewrites a row (its tombstone) and appends another; only a close drops rows, and it
+/// keeps its own loader, so this struct carries no `remove`.
 pub(super) struct QueueFiles {
     pub read: QueueRead,
-    /// Rows the write drops (a close).
-    pub remove: Vec<merge::RowOp>,
     /// Rows the write rewrites in place (a reopen's tombstone).
     pub replace: Vec<merge::RowOp>,
     /// Rows the write appends (a close's archive row, a reopen's live row).
@@ -1599,7 +1599,6 @@ impl QueueFiles {
     fn new(read: QueueRead) -> Self {
         Self {
             read,
-            remove: Vec::new(),
             replace: Vec::new(),
             append: Vec::new(),
         }
@@ -1768,11 +1767,14 @@ pub(super) use queue_args;
 
 /// Everything a queue verb does before it writes: the parsed arguments, the vault root, the
 /// working date, the batch and the prefixes of the queues it touches. The error is printed here.
+type QueueStart<A, T> = (A, PathBuf, String, Vec<T>, Vec<String>);
+
+/// Reads and validates what a queue verb needs; see [`QueueStart`].
 pub(super) fn head<A: QueueArgs, T>(
     argv: &[String],
     collect: impl FnOnce(&A) -> Result<Vec<T>, String>,
     id_of: impl Fn(&T) -> String,
-) -> Result<(A, PathBuf, String, Vec<T>, Vec<String>), i32> {
+) -> Result<QueueStart<A, T>, i32> {
     let a = A::try_parse_from(argv).map_err(|e| crate::util::usage_exit(&e))?;
     let (root, date) = root_and_date(a.path(), a.date());
     let items = collect(&a).map_err(|e| {

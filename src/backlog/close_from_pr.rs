@@ -299,6 +299,7 @@ fn commit(
             state: "resolved".to_string(),
             note: note(&merged.repo, merged.pr, &merged.sha),
             proof: proofs.get(id).cloned(),
+            provisional: false,
         })
         .collect();
     let prefixes = super::prefixes_of(ids.iter().map(String::as_str));

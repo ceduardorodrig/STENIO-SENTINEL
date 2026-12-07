@@ -209,9 +209,16 @@ archived row keeps its closing date and gains `Reopened <date>: <why>`; its id c
 `(reopened)` tombstone, so the id lives in exactly one live row and `DOC-BACKLOG-DRIFT` stays
 silent. `--why` is mandatory. A close whose proof still holds is refused naming the passing
 command: the receipt's command is re-run on the current tree and an exit 0 means the close stands.
-The write is guarded like every engine write (one `backlog_write`, so `verify` answers `same`) and
-records one `backlog_reopen` event with the worker, the date, the command, its exit and the tail of
-its output.
+Only a **replay** receipt can do that. A receipt is classified by what its command can prove, and
+the class is stored with it: `replay` when the command exercises the acceptance (a test run, a
+probe, a `--explain`, a `gate` check), `citation` when it only looks a reference up (`git log
+--grep`, `git show`, `gh pr view`, `rg` for an id in prose). A citation exits 0 whether or not the
+acceptance holds, so it never blocks a reopen: the row comes back and the record states `citation
+receipt: <command> proved nothing about the acceptance`. A close that lands on a citation is
+written `[provisional: citation receipt]`, and `stenio backlog drift` counts those closes apart
+from the proven ones (`GB-776`). The write is guarded like every engine write (one `backlog_write`,
+so `verify` answers `same`) and records one `backlog_reopen` event with the worker, the date, the
+command, its class, its exit and the tail of its output.
 
 **Blind diff review (Goldfish, GB-522).** An ordinary pull request can also carry a review receipt
 from a reviewer that sees only the diff:
