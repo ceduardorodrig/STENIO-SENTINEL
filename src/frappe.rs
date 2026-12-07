@@ -21,6 +21,7 @@ use crate::config::{FetchParity, FrappeConfig};
 use crate::engine::Violation;
 use crate::i18n;
 use crate::rule::Severity;
+use crate::util::skip_dirs_filter;
 
 #[path = "frappe_ext/mod.rs"]
 pub(crate) mod ext;
@@ -237,19 +238,6 @@ pub fn rule_table() -> impl Iterator<Item = (&'static str, &'static str, Severit
         )
 }
 
-const SKIP_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "target",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".stversions",
-    "dist",
-    "build",
-    "site-packages",
-];
-
 /// Frappe core targets and roles that exist without any app fixture.
 const CORE_LINK_TARGETS: &[&str] = &[
     "User",
@@ -430,17 +418,32 @@ fn line_of(text: &str, needle: &str) -> usize {
 fn walk(dir: &Path) -> Vec<PathBuf> {
     WalkBuilder::new(dir)
         .hidden(false)
-        .filter_entry(|e| {
-            e.file_name()
-                .to_str()
-                .map(|n| !SKIP_DIRS.contains(&n))
-                .unwrap_or(true)
-        })
+        .filter_entry(skip_dirs_filter(&[]))
         .build()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .map(|e| e.into_path())
         .collect()
+}
+
+/// Every Python file of the tree with its text: the rules that scan the whole app read both at
+/// once instead of repeating the extension filter and the read.
+fn py_sources(c: &Ctx) -> Vec<(&PathBuf, String)> {
+    c.files
+        .iter()
+        .filter(|p| p.extension().map(|e| e == "py").unwrap_or(false))
+        .map(|p| (p, read(p)))
+        .collect()
+}
+
+/// The app's production Python files: every `.py` of the tree that is neither a test nor a patch.
+fn production_py(c: &Ctx) -> impl Iterator<Item = &PathBuf> {
+    c.files.iter().filter(|p| {
+        p.extension().map(|e| e == "py").unwrap_or(false)
+            && !rel(&c.pkg, p)
+                .split('/')
+                .any(|s| s == "tests" || s == "patches")
+    })
 }
 
 pub(crate) fn infer_app(root: &Path) -> Option<String> {
@@ -631,15 +634,7 @@ pub fn case_problems(msgid: &str, msgstr: &str) -> Vec<String> {
 fn rule_controller(c: &Ctx) -> Vec<Violation> {
     let class_re = Regex::new(r"(?m)^class\s+\w+").ok();
     let mut out = Vec::new();
-    for json in c.files.iter().filter(|p| {
-        p.extension().map(|e| e == "json").unwrap_or(false)
-            && p.parent()
-                .and_then(|d| d.parent())
-                .and_then(|d| d.file_name())
-                .and_then(|n| n.to_str())
-                == Some("doctype")
-            && p.file_stem() == p.parent().and_then(|d| d.file_name())
-    }) {
+    for json in c.files.iter().filter(|p| doctype_json(p)) {
         let dir = match json.parent() {
             Some(d) => d,
             None => continue,
@@ -938,6 +933,16 @@ enum Resolved {
     Missing(String),
 }
 
+/// The Python module a dotted prefix names: `<base>.py`, else `<base>/__init__.py`.
+fn module_file(base: &Path) -> Option<PathBuf> {
+    let py = base.with_extension("py");
+    if py.is_file() {
+        return Some(py);
+    }
+    let init = base.join("__init__.py");
+    init.is_file().then_some(init)
+}
+
 fn resolve_dotted(c: &Ctx, dotted: &str) -> Resolved {
     let parts: Vec<&str> = dotted.split('.').collect();
     if parts.first().copied() != Some(c.app.as_str()) {
@@ -945,11 +950,7 @@ fn resolve_dotted(c: &Ctx, dotted: &str) -> Resolved {
     }
     for i in (1..=parts.len()).rev() {
         let base = parts[..i].iter().fold(c.root.clone(), |p, s| p.join(s));
-        let file = if base.with_extension("py").is_file() {
-            base.with_extension("py")
-        } else if base.join("__init__.py").is_file() {
-            base.join("__init__.py")
-        } else {
+        let Some(file) = module_file(&base) else {
             continue;
         };
         let rest = &parts[i..];
@@ -977,10 +978,12 @@ fn resolve_dotted(c: &Ctx, dotted: &str) -> Resolved {
 }
 
 // ── FRAPPE-PATCH-REGISTERED ────────────────────────────────────────────────
-fn rule_patches(c: &Ctx) -> Vec<Violation> {
+/// `patches.txt` of the app: its path relative to the audit root, and the module each active line
+/// registers with the line it is written on. A section header, an `execute:` line and a comment
+/// register nothing.
+fn patch_list(c: &Ctx) -> (String, BTreeMap<String, usize>) {
     let list = c.pkg.join("patches.txt");
     let text = read(&list);
-    let lr = rel(&c.root, &list);
     let mut listed: BTreeMap<String, usize> = BTreeMap::new();
     for (i, raw) in text.lines().enumerate() {
         let l = raw.split('#').next().unwrap_or("").trim();
@@ -989,6 +992,11 @@ fn rule_patches(c: &Ctx) -> Vec<Violation> {
         }
         listed.insert(l.split_whitespace().next().unwrap_or("").to_string(), i + 1);
     }
+    (rel(&c.root, &list), listed)
+}
+
+fn rule_patches(c: &Ctx) -> Vec<Violation> {
+    let (lr, listed) = patch_list(c);
     let mut out = Vec::new();
     let prefix = format!("{}.patches.", c.app);
     for p in c.files.iter().filter(|p| {
@@ -1155,9 +1163,10 @@ fn rule_hook_site_test(c: &Ctx) -> Vec<Violation> {
 // unguarded throws a TypeError on every Desk page — the failure of release rc124.
 
 /// The quoted strings `hooks.py` assigns to `name`, in any layout (one string, a bracketed list
-/// over several lines, `+=`). A commented line registers nothing, exactly as Frappe reads it.
-fn hook_strings(hooks: &str, name: &str) -> Vec<String> {
-    let Ok(re) = Regex::new(r#"["']([^"']+)["']"#) else {
+/// over several lines, `+=`), keeping only the ones `value_re` matches. A commented line
+/// registers nothing, exactly as Frappe reads it.
+fn hook_assigned(hooks: &str, name: &str, value_re: &str) -> Vec<String> {
+    let Ok(re) = Regex::new(value_re) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1182,6 +1191,11 @@ fn hook_strings(hooks: &str, name: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The quoted strings of any shape `hooks.py` assigns to `name` (desk asset paths).
+fn hook_strings(hooks: &str, name: &str) -> Vec<String> {
+    hook_assigned(hooks, name, r#"["']([^"']+)["']"#)
 }
 
 /// The JS files `app_include_js` loads in the Desk, resolved to paths on disk: `/assets/<app>/x`
@@ -1413,45 +1427,15 @@ fn written_doctypes(text: &str) -> Vec<String> {
 /// bracketed list over several lines, or an augmented assignment. A commented block registers
 /// nothing, exactly as Frappe sees it.
 fn after_migrate_paths(hooks: &str) -> Vec<String> {
-    let Ok(re) = Regex::new(r#"["']([A-Za-z_][A-Za-z0-9_.]*)["']"#) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut depth: i32 = 0;
-    let mut collecting = false;
-    for raw in hooks.lines() {
-        let code = strip_comment(raw);
-        if !collecting {
-            let Some(rest) = code.trim_start().strip_prefix("after_migrate") else {
-                continue;
-            };
-            let rest = rest.trim_start();
-            if !(rest.starts_with('=') || rest.starts_with("+=")) {
-                continue;
-            }
-            collecting = true;
-        }
-        out.extend(re.captures_iter(&code).map(|m| m[1].to_string()));
-        depth += code.matches(['[', '(']).count() as i32 - code.matches([']', ')']).count() as i32;
-        if depth <= 0 {
-            break;
-        }
-    }
-    out
+    hook_assigned(
+        hooks,
+        "after_migrate",
+        r#"["']([A-Za-z_][A-Za-z0-9_.]*)["']"#,
+    )
 }
 
 fn rule_published_content(c: &Ctx) -> Vec<Violation> {
-    let list = c.pkg.join("patches.txt");
-    let text = read(&list);
-    let lr = rel(&c.root, &list);
-    let mut listed: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, raw) in text.lines().enumerate() {
-        let l = raw.split('#').next().unwrap_or("").trim();
-        if l.is_empty() || l.starts_with('[') || l.starts_with("execute:") {
-            continue;
-        }
-        listed.insert(l.split_whitespace().next().unwrap_or("").to_string(), i + 1);
-    }
+    let (lr, listed) = patch_list(c);
     if listed.is_empty() {
         return Vec::new();
     }
@@ -2070,14 +2054,8 @@ fn rule_whitelist(c: &Ctx) -> Vec<Violation> {
                 .map(|s| s.as_str()),
         )
         .collect();
-    let indent = |l: &str| l.len() - l.trim_start().len();
     let mut out = Vec::new();
-    for p in c.files.iter().filter(|p| {
-        p.extension().map(|e| e == "py").unwrap_or(false)
-            && !rel(&c.pkg, p)
-                .split('/')
-                .any(|s| s == "tests" || s == "patches")
-    }) {
+    for p in production_py(c) {
         let text = read(p);
         let lines: Vec<&str> = text.lines().collect();
         let mut i = 0;
@@ -2093,14 +2071,9 @@ fn rule_whitelist(c: &Ctx) -> Vec<Violation> {
             {
                 j += 1;
             }
-            if j >= lines.len() {
+            let Some(k) = crate::frappe_whitelist::body_end(&lines, j) else {
                 break;
-            }
-            let base = indent(lines[j]);
-            let mut k = j + 1;
-            while k < lines.len() && (lines[k].trim().is_empty() || indent(lines[k]) > base) {
-                k += 1;
-            }
+            };
             let body = lines[j..k].join("\n");
             if !markers.iter().any(|m| body.contains(m))
                 && !crate::frappe_perm::guarded_by_helper(&text, &body, &markers)
@@ -2129,12 +2102,7 @@ fn rule_whitelist(c: &Ctx) -> Vec<Violation> {
 /// Whitelisted functions of the app's production Python files: (file, package-relative path, endpoint).
 fn whitelisted_functions(c: &Ctx) -> Vec<(PathBuf, String, crate::frappe_whitelist::Endpoint)> {
     let mut out = Vec::new();
-    for p in c.files.iter().filter(|p| {
-        p.extension().map(|e| e == "py").unwrap_or(false)
-            && !rel(&c.pkg, p)
-                .split('/')
-                .any(|s| s == "tests" || s == "patches")
-    }) {
+    for p in production_py(c) {
         let text = read(p);
         if !text.contains("whitelist") {
             continue;
@@ -2291,6 +2259,37 @@ struct GateEntry {
 
 fn unquote(s: &str) -> &str {
     s.trim().trim_matches(|c| c == '"' || c == '\'')
+}
+
+/// One kind of declaration of a gate entry whose names must all be fields of the DocType JSON.
+/// `lead`, `after`, `conj` and `tail` compose the message, so both kinds report through one path.
+struct FieldDecl {
+    names: Vec<String>,
+    lead: &'static str,
+    after: &'static str,
+    conj: &'static str,
+    tail: &'static str,
+}
+
+/// The declarations of `entry` that name fields: the keys of its `normalise` (a key that no field
+/// carries applies its normaliser to nothing) and its `raw` exemptions.
+fn unknown_field_decls(entry: &GateEntry) -> [FieldDecl; 2] {
+    [
+        FieldDecl {
+            names: entry.normalise.iter().map(|(n, _)| n.clone()).collect(),
+            lead: "declares a normaliser for",
+            after: "",
+            conj: "which",
+            tail: "the declaration does nothing.",
+        },
+        FieldDecl {
+            names: entry.raw.clone(),
+            lead: "lists",
+            after: " as raw",
+            conj: "but it",
+            tail: "the exemption protects nothing.",
+        },
+    ]
 }
 
 /// Reads one `_rule(...)` call into its declared normalisers and raw fields.
@@ -2459,36 +2458,22 @@ fn rule_rules_coverage(c: &Ctx) -> Vec<Violation> {
             }
         }
         let fields: BTreeSet<&str> = d.fields.iter().map(|f| f.fieldname.as_str()).collect();
-        for (name, _) in &entry.normalise {
-            if !fields.contains(name.as_str()) {
-                out.push(viol_as(
-                    "FRAPPE-RULES-COVERAGE",
-                    Severity::Warning,
-                    &entry.path,
-                    entry.line,
-                    name,
-                    format!(
-                        "{} declares a normaliser for `{}`, which is not a field of the `{}` DocType JSON: the declaration does nothing.",
-                        entry.path, name, d.name
-                    ),
-                    "Rename it to the real fieldname or remove it.",
-                ));
-            }
-        }
-        for name in &entry.raw {
-            if !fields.contains(name.as_str()) {
-                out.push(viol_as(
-                    "FRAPPE-RULES-COVERAGE",
-                    Severity::Warning,
-                    &entry.path,
-                    entry.line,
-                    name,
-                    format!(
-                        "{} lists `{}` as raw, but it is not a field of the `{}` DocType JSON: the exemption protects nothing.",
-                        entry.path, name, d.name
-                    ),
-                    "Rename it to the real fieldname or remove it.",
-                ));
+        for decl in unknown_field_decls(entry) {
+            for name in &decl.names {
+                if !fields.contains(name.as_str()) {
+                    out.push(viol_as(
+                        "FRAPPE-RULES-COVERAGE",
+                        Severity::Warning,
+                        &entry.path,
+                        entry.line,
+                        name,
+                        format!(
+                            "{} {} `{}`{}, {} is not a field of the `{}` DocType JSON: {}",
+                            entry.path, decl.lead, name, decl.after, decl.conj, d.name, decl.tail
+                        ),
+                        "Rename it to the real fieldname or remove it.",
+                    ));
+                }
             }
         }
     }
@@ -2718,28 +2703,43 @@ fn py_strip_comment(line: &str) -> &str {
     line
 }
 
-/// Byte index of the clause colon: the first `:` outside brackets and strings. A one-line body
-/// (`except Exception: pass`) ends the header on its own line instead of eating the next statement
-/// as if it were a continuation.
-fn py_clause_colon(l: &str) -> Option<usize> {
-    let mut depth = 0i32;
+/// Calls `visit` for every character of `s` that sits outside a quoted span, with its byte index;
+/// the first `Some` the visitor returns ends the scan. Quotes neither nest nor escape here — the
+/// literal of a source line is short and single-line, which is all these scanners need.
+fn outside_quotes<T>(s: &str, mut visit: impl FnMut(usize, char) -> Option<T>) -> Option<T> {
     let mut quote: Option<char> = None;
-    for (i, ch) in l.char_indices() {
+    for (i, ch) in s.char_indices() {
         if let Some(q) = quote {
             if ch == q {
                 quote = None;
             }
             continue;
         }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            continue;
+        }
+        if let Some(found) = visit(i, ch) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Byte index of the clause colon: the first `:` outside brackets and strings. A one-line body
+/// (`except Exception: pass`) ends the header on its own line instead of eating the next statement
+/// as if it were a continuation.
+fn py_clause_colon(l: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    outside_quotes(l, |i, ch| {
         match ch {
-            '"' | '\'' => quote = Some(ch),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
             ':' if depth <= 0 => return Some(i),
             _ => {}
         }
-    }
-    None
+        None
+    })
 }
 
 /// The `except` clause opening at `start`: its exception expression (empty for a bare `except`),
@@ -2997,23 +2997,16 @@ fn py_bare_tuple(expr: &str) -> bool {
         return false;
     }
     let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    for ch in expr.chars() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
+    outside_quotes(expr, |_, ch| {
         match ch {
-            '"' | '\'' => quote = Some(ch),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => return true,
+            ',' if depth == 0 => return Some(()),
             _ => {}
         }
-    }
-    false
+        None
+    })
+    .is_some()
 }
 
 /// Column of a t-string prefix (`t"`, `rt'`, `tr"`) in masked code — PEP 750, Python 3.14 only.
@@ -3047,14 +3040,15 @@ fn py_tstring_at(line: &str) -> Option<usize> {
     None
 }
 
+/// A `FRAPPE-PY-MIN-SYNTAX` finding on a line of `path`: both covered shapes (the bare-tuple
+/// `except` and the t-string) report through it, so the rule id and the position are written once.
+fn syntax_viol(path: &str, line_no: usize, snip: &str, msg: String, hint: &str) -> Violation {
+    viol("FRAPPE-PY-MIN-SYNTAX", path, line_no, snip, msg, hint)
+}
+
 fn rule_min_syntax(c: &Ctx) -> Vec<Violation> {
     let mut out = Vec::new();
-    for p in c
-        .files
-        .iter()
-        .filter(|p| p.extension().map(|e| e == "py").unwrap_or(false))
-    {
-        let text = read(p);
+    for (p, text) in py_sources(c) {
         if !text.contains("except") && !py_maybe_tstring(&text) {
             continue; // neither covered shape can be in this module
         }
@@ -3068,8 +3062,7 @@ fn rule_min_syntax(c: &Ctx) -> Vec<Violation> {
             if py_starts_except(line) {
                 if let Some((expr, _)) = py_except_expr(&lines, i) {
                     if py_bare_tuple(&expr) {
-                        out.push(viol(
-                            "FRAPPE-PY-MIN-SYNTAX",
+                        out.push(syntax_viol(
                             &path,
                             i + 1,
                             line.trim(),
@@ -3083,8 +3076,7 @@ fn rule_min_syntax(c: &Ctx) -> Vec<Violation> {
                 }
             }
             if py_maybe_tstring(line) && py_tstring_at(&py_mask_code(line)).is_some() {
-                out.push(viol(
-                    "FRAPPE-PY-MIN-SYNTAX",
+                out.push(syntax_viol(
                     &path,
                     i + 1,
                     line.trim(),
@@ -3250,11 +3242,7 @@ fn dotted_target(c: &Ctx, dotted: &str) -> Option<(PathBuf, String)> {
     }
     for i in (1..parts.len()).rev() {
         let base = parts[..i].iter().fold(c.root.clone(), |p, s| p.join(s));
-        let file = if base.with_extension("py").is_file() {
-            base.with_extension("py")
-        } else if base.join("__init__.py").is_file() {
-            base.join("__init__.py")
-        } else {
+        let Some(file) = module_file(&base) else {
             continue;
         };
         return Some((file, parts[i].to_string()));
@@ -3499,32 +3487,6 @@ fn rule_privileged_read(c: &Ctx) -> Vec<Violation> {
 }
 
 // ── FRAPPE-I18N-SOURCE-LITERALS (GB-082) ───────────────────────────────────
-/// Undo the escapes of a Python string literal so it compares with the unescaped `msgid`.
-fn py_unescape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('"') => out.push('"'),
-            Some('\'') => out.push('\''),
-            Some('\\') => out.push('\\'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
-}
-
 /// A literal `_()` can translate: it carries words and is not a template fragment.
 fn translatable_literal(s: &str) -> bool {
     s.chars().any(|c| c.is_alphabetic()) && !s.contains("{{")
@@ -3650,7 +3612,7 @@ fn translation_literals(text: &str) -> Vec<(usize, String)> {
             Some(')') | Some(',') | Some('.') | Some('%') => {}
             _ => continue,
         }
-        out.push((line_of_index(start), py_unescape(&raw)));
+        out.push((line_of_index(start), crate::util::unescape_literal(&raw)));
     }
     out
 }
@@ -3696,12 +3658,7 @@ fn rule_i18n_literals(c: &Ctx) -> Vec<Violation> {
         return Vec::new(); // no catalogue: nothing to compare against, stay silent
     };
     let mut out = Vec::new();
-    for p in c
-        .files
-        .iter()
-        .filter(|p| p.extension().map(|e| e == "py").unwrap_or(false))
-    {
-        let text = read(p);
+    for (p, text) in py_sources(c) {
         // one entry per literal, at its first line, with the number of calls
         let mut missing: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for (line, lit) in translation_literals(&text) {
@@ -3898,6 +3855,12 @@ fn desk_documents(c: &Ctx, doctype: &str) -> Vec<(String, String, Value)> {
     out
 }
 
+/// A `VIZ-PANEL-SCHEMA` finding on the chart line of `path`: both refused shapes (an ordinal
+/// Select drawn as a circle, a Currency measure in a part-to-whole chart) report through it.
+fn viz_viol(path: &str, line: usize, snip: &str, msg: String, hint: String) -> Violation {
+    viol("VIZ-PANEL-SCHEMA", path, line, snip, msg, &hint)
+}
+
 /// GB-086: a dashboard panel has to match what it measures. A Donut/Pie claims part-to-whole, so
 /// it is the wrong panel for a Select whose option order is the process (a circle has no first
 /// slice — the reader cannot see where a row stands) and for a money measure without a total.
@@ -3945,8 +3908,7 @@ fn rule_viz_panel(c: &Ctx) -> Vec<Violation> {
                     .map(str::trim)
                     .filter(|o| !o.is_empty())
                     .collect();
-                out.push(viol(
-                    "VIZ-PANEL-SCHEMA",
+                out.push(viz_viol(
                     &path,
                     line,
                     snippet,
@@ -3954,7 +3916,7 @@ fn rule_viz_panel(c: &Ctx) -> Vec<Violation> {
                         "chart `{name}` draws `{doc}.{grouped}` as a {render}, but that Select's option order is the process itself ({}). {why}. A {render} has no first and no last slice, so the reader cannot see where a row stands in the process (GB-086).",
                         opts.join(" -> ")
                     ),
-                    &format!(
+                    format!(
                         "Draw it as a Bar ordered by the Select order of `{doc}.{grouped}`, or split the process into a board/report instead of a circle."
                     ),
                 ));
@@ -3966,15 +3928,14 @@ fn rule_viz_panel(c: &Ctx) -> Vec<Violation> {
             .map(|f| f.fieldtype == "Currency")
             .unwrap_or(false);
         if money {
-            out.push(viol(
-                "VIZ-PANEL-SCHEMA",
+            out.push(viz_viol(
                 &path,
                 line,
                 snippet,
                 format!(
                     "chart `{name}` is a {render} whose measure is `{doc}.{measure}` (Currency): a part-to-whole circle of money needs a total the data does not carry, so two invoices of opposite meaning become two comparable slices (GB-086)."
                 ),
-                &format!(
+                format!(
                     "Draw it as a Bar with SUM over `{doc}.{measure}`; keep `{}` for a count of rows, where the slices really do add up to the whole.",
                     if grouped.is_empty() { "the grouped field" } else { grouped.as_str() }
                 ),
@@ -4395,6 +4356,23 @@ fn ancestors(root: &Path, n: usize) -> Vec<PathBuf> {
     out
 }
 
+/// The configured file names of a `[frappe]` key and its environment override, resolved against
+/// the audit root: an absolute path as written, a relative one under `root`. Every script lookup
+/// (release, battery, test list, rehearsal) starts from this list.
+fn configured_paths(root: &Path, files: impl IntoIterator<Item = String>) -> Vec<PathBuf> {
+    files
+        .into_iter()
+        .map(|f| {
+            let p = Path::new(&f);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            }
+        })
+        .collect()
+}
+
 /// Bounded search for a file named `name` under `base`, at most `depth` directory levels down,
 /// whose content satisfies `accept`. Hidden and heavy directories are skipped (the same list the
 /// package walk uses) and the visit count is capped, so an unknown layout costs "not found"
@@ -4427,7 +4405,10 @@ fn find_in(
                 continue;
             };
             if kind.is_dir() {
-                if level < depth && !file_name.starts_with('.') && !SKIP_DIRS.contains(&file_name) {
+                if level < depth
+                    && !file_name.starts_with('.')
+                    && !crate::util::skips_dir(file_name, &[])
+                {
                     queue.push((path, level + 1));
                 }
             } else if kind.is_file() && file_name == name && accept(&path) {
@@ -4441,19 +4422,11 @@ fn find_in(
 /// The battery script: `STENIO_FRAPPE_BATTERY`, `[frappe] battery_file`, the two documented repo
 /// positions, then a bounded search from the app root and its ancestors.
 fn parity_battery(c: &Ctx) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
     let configured = std::env::var("STENIO_FRAPPE_BATTERY")
         .ok()
         .into_iter()
         .chain(c.cfg.battery_file.clone());
-    for f in configured {
-        let p = Path::new(&f);
-        candidates.push(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            c.root.join(p)
-        });
-    }
+    let mut candidates: Vec<PathBuf> = configured_paths(&c.root, configured);
     candidates.push(c.root.join("scripts/release-checks.sh"));
     candidates.push(c.root.join("compose/frappe/scripts/release-checks.sh"));
     if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
@@ -4469,19 +4442,11 @@ fn parity_battery(c: &Ctx) -> Option<PathBuf> {
 /// `<root>/AGENTS.md`, then a bounded search for the nearest AGENTS.md whose text says which
 /// tests run "without a site".
 fn parity_doc(c: &Ctx) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
     let configured = std::env::var("STENIO_FRAPPE_TEST_LIST")
         .ok()
         .into_iter()
         .chain(c.cfg.test_list_file.clone());
-    for f in configured {
-        let p = Path::new(&f);
-        candidates.push(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            c.root.join(p)
-        });
-    }
+    let mut candidates: Vec<PathBuf> = configured_paths(&c.root, configured);
     candidates.push(c.root.join("AGENTS.md"));
     if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(p);
@@ -4716,31 +4681,32 @@ fn rule_test_parity(c: &Ctx) -> Vec<Violation> {
 //   5. no total is typed: every `N of M` comes from `${#TESTS[@]}` (§12.3).
 
 /// The rehearsal script: `STENIO_FRAPPE_REHEARSAL`, `[frappe] rehearsal_file`, the two documented
-/// repo positions, then a bounded search from the app root and its parent.
-fn rehearsal_script(c: &Ctx) -> Option<PathBuf> {
+/// repo positions, then — only when `discover` — a bounded search from the app root and its
+/// parent. A caller that judges a tree in isolation passes `discover = false`: a gate must be a
+/// function of the tree it judges, never of a sibling checkout beside it (GB-304).
+fn rehearsal_script_in(c: &Ctx, discover: bool) -> Option<PathBuf> {
     let configured = std::env::var("STENIO_FRAPPE_REHEARSAL")
         .ok()
         .into_iter()
         .chain(c.cfg.rehearsal_file.clone());
-    let mut candidates: Vec<PathBuf> = configured
-        .map(|f| {
-            let p = Path::new(&f);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                c.root.join(p)
-            }
-        })
-        .collect();
+    let mut candidates: Vec<PathBuf> = configured_paths(&c.root, configured);
     candidates.push(c.root.join("scripts/rehearse.sh"));
     candidates.push(c.root.join("compose/frappe/scripts/rehearse.sh"));
     if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(p);
     }
+    if !discover {
+        return None;
+    }
     let accept = |p: &Path| read(p).contains("for ");
     ancestors(&c.root, 1)
         .into_iter()
         .find_map(|a| find_in(&a, "rehearse.sh", 4, &accept))
+}
+
+/// The rehearsal script of the audited tree, discovery included.
+fn rehearsal_script(c: &Ctx) -> Option<PathBuf> {
+    rehearsal_script_in(c, true)
 }
 
 /// Problems with how a rehearsal script derives its per-module verdict, as `(line, message)`.
@@ -4843,17 +4809,25 @@ fn rehearsal_problems(text: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// The `Warning` both rehearsal rules emit when the tree has no rehearsal script to judge.
+fn no_rehearsal(id: &str, msg: &str) -> Violation {
+    viol_as(
+        id,
+        Severity::Warning,
+        "rehearse.sh",
+        1,
+        "rehearse.sh",
+        msg.to_string(),
+        "Declare `[frappe] rehearsal_file` (or STENIO_FRAPPE_REHEARSAL).",
+    )
+}
+
 fn rule_rehearsal_verdict(c: &Ctx) -> Vec<Violation> {
     const ID: &str = "FRAPPE-REHEARSAL-VERDICT";
     let Some(path) = rehearsal_script(c) else {
-        return vec![viol_as(
+        return vec![no_rehearsal(
             ID,
-            Severity::Warning,
-            "rehearse.sh",
-            1,
-            "rehearse.sh",
-            "No rehearsal script was found: how its per-module verdict is derived is unverified for this tree (isolated repo or partial checkout).".to_string(),
-            "Declare `[frappe] rehearsal_file` (or STENIO_FRAPPE_REHEARSAL).",
+            "No rehearsal script was found: how its per-module verdict is derived is unverified for this tree (isolated repo or partial checkout).",
         )];
     };
     let label = rel(&c.root, &path);
@@ -4922,14 +4896,9 @@ fn rehearsal_modules(text: &str) -> Option<Vec<(String, usize)>> {
 fn rule_rehearsal_parity(c: &Ctx) -> Vec<Violation> {
     const ID: &str = "FRAPPE-REHEARSAL-PARITY";
     let Some(script) = rehearsal_script(c) else {
-        return vec![viol_as(
+        return vec![no_rehearsal(
             ID,
-            Severity::Warning,
-            "rehearse.sh",
-            1,
-            "rehearse.sh",
-            "No rehearsal script was found: the parity of its module list with the declaration and the battery is unverified for this tree (isolated repo or partial checkout).".to_string(),
-            "Declare `[frappe] rehearsal_file` (or STENIO_FRAPPE_REHEARSAL).",
+            "No rehearsal script was found: the parity of its module list with the declaration and the battery is unverified for this tree (isolated repo or partial checkout).",
         )];
     };
     let label = rel(&c.root, &script);
@@ -5066,16 +5035,7 @@ fn release_script(c: &Ctx) -> Option<PathBuf> {
         .ok()
         .into_iter()
         .chain(c.cfg.release_file.clone());
-    let mut candidates: Vec<PathBuf> = configured
-        .map(|f| {
-            let p = Path::new(&f);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                c.root.join(p)
-            }
-        })
-        .collect();
+    let mut candidates: Vec<PathBuf> = configured_paths(&c.root, configured);
     candidates.extend(POSITIONS.iter().map(|p| c.root.join(p)));
     if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(p);
@@ -5254,12 +5214,7 @@ fn rule_currency_threshold(c: &Ctx) -> Vec<Violation> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for p in c
-        .files
-        .iter()
-        .filter(|p| p.extension().map(|e| e == "py").unwrap_or(false))
-    {
-        let text = read(p);
+    for (p, text) in py_sources(c) {
         if !text.contains(['<', '>']) {
             continue;
         }
@@ -6031,6 +5986,18 @@ pub fn write_fixture(tag: &str, files: &[(String, String)]) -> Option<PathBuf> {
     Some(root)
 }
 
+/// The app skeleton every mutation proof starts from: the version file and `hooks.py`, before the
+/// caller appends the files its own case is about.
+fn app_skeleton() -> Vec<(String, String)> {
+    vec![
+        (
+            "repo/app/__init__.py".into(),
+            "__version__ = \"0.1.0\"\n".into(),
+        ),
+        ("repo/app/hooks.py".into(), "app_name = \"app\"\n".into()),
+    ]
+}
+
 pub fn self_test_cases() -> Vec<(String, bool)> {
     let cfg = fixture_config();
     let good = write_fixture("frappe-good", &fixture_files(false));
@@ -6135,12 +6102,8 @@ pub(crate) fn hook_site_test_agrees() -> bool {
     };
     let judge = |hook: bool, module: &str| -> Option<usize> {
         let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let files: Vec<(String, String)> = vec![
-            (
-                "repo/app/__init__.py".into(),
-                "__version__ = \"0.1.0\"\n".into(),
-            ),
-            ("repo/app/hooks.py".into(), "app_name = \"app\"\n".into()),
+        let mut files = app_skeleton();
+        files.extend([
             (
                 "repo/app/demo/doctype/group/__init__.py".into(),
                 String::new(),
@@ -6161,7 +6124,7 @@ pub(crate) fn hook_site_test_agrees() -> bool {
                 format!("repo/app/tests/{module}"),
                 "def run():\n\tpass\n".to_string(),
             ),
-        ];
+        ]);
         let base = write_fixture(&format!("hook-site-{n}"), &files)?;
         let got = audit(&base.join("repo"), &cfg).ok();
         let _ = fs::remove_dir_all(&base);
@@ -6271,12 +6234,8 @@ pub(crate) fn fieldname_unique_agrees() -> bool {
     };
     let count = |json: &str, rule: &str| -> Option<usize> {
         let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let files: Vec<(String, String)> = vec![
-            (
-                "repo/app/__init__.py".into(),
-                "__version__ = \"0.1.0\"\n".into(),
-            ),
-            ("repo/app/hooks.py".into(), "app_name = \"app\"\n".into()),
+        let mut files = app_skeleton();
+        files.extend([
             (
                 "repo/app/demo/doctype/twin/__init__.py".into(),
                 String::new(),
@@ -6289,7 +6248,7 @@ pub(crate) fn fieldname_unique_agrees() -> bool {
                 "repo/app/demo/doctype/twin/twin.json".into(),
                 json.to_string(),
             ),
-        ];
+        ]);
         let base = write_fixture(&format!("fieldname-unique-{n}"), &files)?;
         let got = audit(&base.join("repo"), &cfg).ok();
         let _ = fs::remove_dir_all(&base);
@@ -6550,6 +6509,19 @@ mod tests {
             ..FrappeConfig::default()
         };
         audit_rule_with(tag, files, rule, &cfg)
+    }
+
+    /// The message carries every needle and the suggestion names `fix`: the assertion shape every
+    /// rule test uses, written once.
+    fn assert_reports(v: &Violation, needles: &[&str], fix: &str) {
+        for needle in needles {
+            assert!(v.message.contains(needle), "{}", v.message);
+        }
+        assert!(
+            v.suggestion.as_deref().unwrap_or("").contains(fix),
+            "{:?}",
+            v.suggestion
+        );
     }
 
     /// The same audit with an explicit `[frappe]` table (paths, anchor, battery).
@@ -7581,25 +7553,18 @@ mod tests {
             "the permission row of the broad role"
         );
         assert_eq!(got[0].severity, Severity::Error);
-        for needle in [
-            "`Note`",
-            "`owner_member`",
-            "Link to Member",
-            "`Miracena Member`",
-            "read and write",
-            "permission_query_conditions",
-            "permissions-public.txt",
-        ] {
-            assert!(got[0].message.contains(needle), "{}", got[0].message);
-        }
-        assert!(
-            got[0]
-                .suggestion
-                .as_deref()
-                .unwrap_or("")
-                .contains("has_permission[\"Note\"]"),
-            "{:?}",
-            got[0].suggestion
+        assert_reports(
+            &got[0],
+            &[
+                "`Note`",
+                "`owner_member`",
+                "Link to Member",
+                "`Miracena Member`",
+                "read and write",
+                "permission_query_conditions",
+                "permissions-public.txt",
+            ],
+            "has_permission[\"Note\"]",
         );
     }
 
@@ -7852,25 +7817,18 @@ mod tests {
         assert_eq!(got[0].file_path, "app/patches/publisher.py");
         assert_eq!(got[0].line_number, 9, "the write, not the import");
         assert_eq!(got[0].severity, Severity::Error);
-        for needle in [
-            "`publisher`",
-            "`manual.html`",
-            "`Handbook`",
-            "`content`",
-            "`app/patches.txt`:2",
-            "runs a patch once",
-            "second edition of the document never reaches the site",
-        ] {
-            assert!(got[0].message.contains(needle), "{}", got[0].message);
-        }
-        assert!(
-            got[0]
-                .suggestion
-                .as_deref()
-                .unwrap_or("")
-                .contains("after_migrate"),
-            "{:?}",
-            got[0].suggestion
+        assert_reports(
+            &got[0],
+            &[
+                "`publisher`",
+                "`manual.html`",
+                "`Handbook`",
+                "`content`",
+                "`app/patches.txt`:2",
+                "runs a patch once",
+                "second edition of the document never reaches the site",
+            ],
+            "after_migrate",
         );
     }
 
