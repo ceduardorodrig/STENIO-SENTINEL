@@ -8,6 +8,7 @@ mod acl;
 mod backlog;
 mod baseline;
 mod build_paths;
+mod catalogue;
 mod ci;
 mod clean;
 mod cli_help;
@@ -433,7 +434,8 @@ set -euo pipefail
 
 if command -v stenio >/dev/null 2>&1; then
     echo "🛡️  [StenioSentinel] Auditing staged files..."
-    exec stenio --diff staged --strict
+    stenio --diff staged --strict
+    exec stenio catalogue --staged
 else
     echo "⚠️  [StenioSentinel] 'stenio' binary not found in PATH. Skipping verification."
 fi
@@ -2346,6 +2348,7 @@ fn main() -> Result<()> {
         Some("acl") => std::process::exit(acl::run_cli(&argv[1..])),
         Some("binary-parity") => std::process::exit(parity::run_binary_parity(&argv[1..])),
         Some("drift") => std::process::exit(parity::run_drift(&argv[1..])),
+        Some("catalogue") => std::process::exit(catalogue::run_cli(&argv[2..])),
         Some("verify-release") => std::process::exit(verify_release::run_cli(&argv[1..])),
         Some("verify-host") => std::process::exit(verify_host::run_cli(&argv[1..])),
         Some("language") => std::process::exit(docrules::english_debt::run_cli(&argv[2..])),
