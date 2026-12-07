@@ -48,20 +48,20 @@ jobs:
       # O binário é validado ANTES de ser publicado: uma release com motor
       # defeituoso contaminaria todos os repos consumidores de uma vez.
       - name: Build Release
-        run: cargo build --release
+        run: cargo build --profile dist
 
       - name: Self-Tests (17/17)
-        run: ./target/release/stenio --self-test
+        run: ./target/dist/stenio --self-test
 
       - name: Cryptographic Guardian (anti-tampering)
-        run: ./target/release/stenio --guardian
+        run: ./target/dist/stenio --guardian
 
       # Renomeia para um nome estável: o consumidor depende do NOME do asset,
       # não da versão, então a action não precisa saber qual tag está pegando.
       - name: Package Binary
         run: |
           mkdir -p dist
-          cp target/release/stenio dist/stenio
+          cp target/dist/stenio dist/stenio
           chmod +x dist/stenio
           # Checksum para o consumidor verificar a integridade do download.
           (cd dist && sha256sum stenio > stenio.sha256)
