@@ -22,26 +22,9 @@ fn bad(raw: &str, why: &str) -> HubError {
 }
 
 /// The canonical id of a declared queue: upper-cased and padded, so that `gb-7` and `GB-007`
-/// name the same row.
+/// name the same row. Delegates to the one normaliser every verb uses.
 pub fn row_id(raw: &str) -> HubResult<String> {
-    let id = raw.trim().to_uppercase();
-    let canonical = id.split_once('-').and_then(|(prefix, number)| {
-        let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-        let n = number.parse::<u32>().ok().filter(|_| digits)?;
-        declared_prefixes()
-            .iter()
-            .any(|p| p == prefix)
-            .then(|| format!("{prefix}-{n:03}"))
-    });
-    canonical.ok_or_else(|| {
-        bad(
-            raw,
-            &format!(
-                "a row id is <PREFIX>-<number> with a declared prefix ({})",
-                declared_prefixes().join(", ")
-            ),
-        )
-    })
+    crate::backlog::ids::canonical(raw).map_err(|e| bad(raw, e.reason()))
 }
 
 /// An absolute path without `..`; symlinks of its existing part are resolved.

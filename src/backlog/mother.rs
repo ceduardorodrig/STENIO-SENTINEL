@@ -244,6 +244,8 @@ pub fn check(root: &Path, items: &[CloseItem]) -> Result<Vec<String>, String> {
         let Some(mother) = named_mother(&item.note, &id) else {
             continue;
         };
+        // The note may spell the mother short; the queue row is the padded one.
+        let mother = super::ids::canonical(&mother).unwrap_or(mother);
         for extra in other_ids(&item.note, &id, &mother) {
             lines.push(format!(
                 "{id}: the note also names {extra}; only the first id is the mother and only it is resolved"

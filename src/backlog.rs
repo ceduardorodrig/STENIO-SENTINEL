@@ -40,6 +40,7 @@ pub mod close;
 pub mod close_from_pr;
 pub mod close_wave;
 pub mod ghost;
+pub mod ids;
 pub mod integrity;
 pub mod merge;
 pub mod mother;
