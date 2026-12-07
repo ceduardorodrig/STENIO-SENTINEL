@@ -467,6 +467,36 @@ fn cases() -> Vec<Case> {
             "| **GB-1** | move the note | [agent](../agents/a.md) |",
             "| **GB-1** | move the note | [note](note.md) |",
         ),
+        case(
+            "RUST-NO-HOST-PATH",
+            "a.rs",
+            concat!("const VAULT_ROOT: &str = \"", "/mnt", "/NVME_PCI/x\";"),
+            "const BACKLOG_REL: &str = \"governance/backlog.md\";",
+        ),
+        case(
+            "HOSTOPS-SYSTEMCTL-SHOW-SPLIT",
+            "src/hostops/probe.rs",
+            "let units = probe(\"systemctl show '*.service'\");",
+            "let units = probe(\"systemctl list-unit-files --type=service | rg -v '@' | xargs -r systemctl show\");\nfor block in out.split(\"\\n\\n\") {}",
+        ),
+        case(
+            "ACL-IP-LITERAL-OUTSIDE-HOSTS",
+            "mnemocine/network/acl-v5/policy-v5.hujson",
+            "{ \"grants\": [{ \"dst\": [\"100.124.146.77\"] }] }",
+            "{ \"hosts\": { \"kavure\": \"100.124.146.77\" }, \"grants\": [{ \"dst\": [\"kavure\"] }] }",
+        ),
+        case(
+            "DOC-RETIRED-RUNTIME-CURRENT",
+            "docs/architecture.md",
+            "The API runs on Uvicorn behind Nginx.",
+            "The API runs on Axum behind Nginx.",
+        ),
+        case(
+            "DOCKER-DAEMON-LOG-DEFAULT",
+            "deploy/daemon.json",
+            "{ \"log-driver\": \"json-file\", \"log-opts\": { \"max-size\": \"20m\", \"max-file\": \"3\" } }",
+            "{ \"log-driver\": \"json-file\", \"log-opts\": { \"max-size\": \"10m\", \"max-file\": \"3\" } }",
+        ),
     ]
 }
 
