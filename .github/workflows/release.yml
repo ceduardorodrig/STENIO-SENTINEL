@@ -1,20 +1,20 @@
 name: Release — StenioSentinel
 
-# Publica o binário do motor como release, para que os repositórios consumidores
-# NÃO precisem compilar Rust.
+# Publishes the engine binary as a release, so that consuming repositories do NOT
+# have to compile Rust.
 #
-# POR QUE EXISTE (29/09/2026): cada repo que usava o Stênio tinha que clonar o
-# código do motor e rodar `cargo build --release` — o que quebrava sempre que o
-# caminho do motor mudava (foi o que derrubou o CI do CV: ele ainda compilava
-# `sumaenima-hub/scripts/steniocheck-rs`, purgado em 70d7132). Com o binário
-# publicado, o consumidor só baixa e executa: CI em segundos, uma única fonte de
-# verdade, e a atualização do motor é só uma tag nova aqui.
+# WHY IT EXISTS (29/09/2026): every repo that used Stênio had to clone the engine
+# source and run `cargo build --release` — which broke whenever the engine path
+# changed (it is what took the CV CI down: it still compiled
+# `sumaenima-hub/scripts/steniocheck-rs`, purged in 70d7132). With the binary
+# published, the consumer just downloads and runs it: CI in seconds, a single
+# source of truth, and updating the engine is just a new tag here.
 #
-# Consumo (ver .github/actions/stenio-check/action.yml):
+# Consumption (see .github/actions/stenio-check/action.yml):
 #   uses: ceduardorodrig/STENIO-SENTINEL/.github/actions/stenio-check@v1
 #
-# O repositório é PÚBLICO, então o download do asset não exige token.
-# Disparo: push de tag `v*` (ex.: `git tag -a v3.1.0 -m "..." && git push --follow-tags`).
+# The repository is PUBLIC, so downloading the asset needs no token.
+# Trigger: push of a `v*` tag (e.g. `git tag -a v3.1.0 -m "..." && git push --follow-tags`).
 
 on:
   push:
@@ -22,18 +22,18 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write # necessário para criar a release e anexar o asset
+  contents: write # needed to create the release and attach the asset
 
 jobs:
   release:
     name: Build & Publish Binary
     runs-on: ubuntu-latest
     steps:
-      # `fetch-depth: 0` é OBRIGATÓRIO para o step "Move major tag": com o
-      # default (`fetch-depth: 1`) o runner não enxerga as tags existentes, e o
-      # `git tag -f` moveria a trilha para um commit arbitrário do shallow clone
-      # — foi o bug de 30/09/2026, que levou a `v1` para um commit de 29/09 16:56
-      # em vez de para a release recém-publicada.
+      # `fetch-depth: 0` is MANDATORY for the "Move major tag" step: with the
+      # default (`fetch-depth: 1`) the runner cannot see the existing tags, and
+      # `git tag -f` would move the track to an arbitrary commit of the shallow
+      # clone — that was the bug of 30/09/2026, which took `v1` to a commit of
+      # 29/09 16:56 instead of to the freshly published release.
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -45,8 +45,10 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      # O binário é validado ANTES de ser publicado: uma release com motor
-      # defeituoso contaminaria todos os repos consumidores de uma vez.
+      # The binary is validated BEFORE it is published: a release with a
+      # defective engine would contaminate every consuming repo at once.
+      # `dist`, not `release`: `release` is the fast local profile (16 codegen
+      # units, no LTO) and `dist` carries the flags this artefact ships with.
       - name: Build Release
         run: cargo build --profile dist
 
@@ -56,14 +58,14 @@ jobs:
       - name: Cryptographic Guardian (anti-tampering)
         run: ./target/dist/stenio --guardian
 
-      # Renomeia para um nome estável: o consumidor depende do NOME do asset,
-      # não da versão, então a action não precisa saber qual tag está pegando.
+      # Renames to a stable name: the consumer depends on the asset NAME, not on
+      # the version, so the action does not need to know which tag it fetches.
       - name: Package Binary
         run: |
           mkdir -p dist
           cp target/dist/stenio dist/stenio
           chmod +x dist/stenio
-          # Checksum para o consumidor verificar a integridade do download.
+          # Checksum so the consumer can verify the integrity of the download.
           (cd dist && sha256sum stenio > stenio.sha256)
           ls -la dist/
 
@@ -74,44 +76,44 @@ jobs:
             dist/stenio
             dist/stenio.sha256
           generate_release_notes: true
-          # `make_latest` explícito: sem isto, a resolução de "latest" fica
-          # dependente do default da API e da ordem de publicação — foi assim
-          # que duas releases `v3.8.0` (uma draft, uma publicada) apareceram em
-          # 29/09/2026. A action baixa o binário de `releases/latest`, então
-          # este campo NÃO é cosmético.
+          # Explicit `make_latest`: without it, "latest" resolution depends on the
+          # API default and on publication order — that is how two `v3.8.0`
+          # releases (one draft, one published) appeared on 29/09/2026. The action
+          # downloads the binary from `releases/latest`, so this field is NOT
+          # cosmetic.
           make_latest: true
-          # `overwrite_files` é o default (true), então re-publicar a mesma tag
-          # substitui o asset em vez de falhar com 422 (comportamento da API de
-          # release assets quando o nome já existe).
+          # `overwrite_files` is the default (true), so republishing the same tag
+          # replaces the asset instead of failing with 422 (the release-assets API
+          # behaviour when the name already exists).
 
-      # ── Trilha major flutuante (`v1`) ────────────────────────────────────
-      # Mantém a tag `v1` apontando para a release recém-publicada. Sem este
-      # step a tag ficava congelada no commit em que foi criada: em 29/09/2026
-      # ela estava 8 commits atrás da `main`, e o `action.yml` servido aos
-      # consumidores era o antigo.
+      # ── Floating major track (`v1`) ──────────────────────────────────────
+      # Keeps the `v1` tag pointing at the freshly published release. Without
+      # this step the tag stayed frozen at the commit where it was created: on
+      # 29/09/2026 it was 8 commits behind `main`, and the `action.yml` served
+      # to consumers was the old one.
       #
-      # É a prática oficial do GitHub para actions:
+      # It is GitHub's official practice for actions:
       #   "keeping major (v1) and minor (v1.1) tags current to the latest
       #    appropriate commit" — docs/en/actions/how-tos/.../release-and-maintain-actions
       #
-      # ⚠️ A TRILHA DA ACTION NÃO É DERIVADA DA TAG DO BINÁRIO.
-      # A tag `v1` é a **major da action** — o contrato de interface que os
-      # consumidores fixam (`uses: …/action@v1`) — e NÃO a major do binário
-      # (hoje `v3.8.3`). São espaços de versão independentes: a action está no
-      # `v1` desde sempre e só muda se a INTERFACE quebrar; o binário sobe de
-      # major por conta própria.
+      # ⚠️ THE ACTION TRACK IS NOT DERIVED FROM THE BINARY TAG.
+      # The `v1` tag is the **action major** — the interface contract consumers
+      # pin (`uses: …/action@v1`) — and NOT the binary major (today `v3.8.3`).
+      # They are independent version spaces: the action has been on `v1` forever
+      # and only moves if the INTERFACE breaks; the binary raises its major on
+      # its own.
       #
-      # A primeira versão deste step derivou a major da tag do binário
-      # (`v3.8.3` → `v3`) e criou uma trilha `v3` órfã que ninguém consome
-      # (bug de 30/09/2026). Por isso o valor é uma CONSTANTE explícita abaixo.
+      # The first version of this step derived the major from the binary tag
+      # (`v3.8.3` → `v3`) and created an orphan `v3` track nobody consumes (bug
+      # of 30/09/2026). That is why the value is an explicit CONSTANT below.
       #
-      # POR QUE `git` PURO (e não uma action de terceiros): mover a tag é
-      # `git tag -f` + push. Uma dependência externa aqui seria mais superfície
-      # de ataque no ponto que publica o binário executado por todos os CIs.
+      # WHY PURE `git` (and not a third-party action): moving the tag is
+      # `git tag -f` + push. An external dependency here would be more attack
+      # surface at the point that publishes the binary every CI executes.
       #
-      # ⚠️ Isto é um force-push de tag. A trilha é MÓVEL por definição — quem
-      # consome `@v1` quer receber a versão nova. Quem precisa de imutabilidade
-      # usa `@v1` + `with: version: v3.8.3`.
+      # ⚠️ This is a tag force-push. The track is MOVABLE by definition —
+      # whoever consumes `@v1` wants the new version. Whoever needs immutability
+      # uses `@v1` + `with: version: v3.8.3`.
       - name: Move major tag (action track) to this release
         shell: bash
         run: |
@@ -124,21 +126,21 @@ jobs:
             5) ACTION_MAJOR_TAG=v2 ;;
             *) echo "no action track declared for $GITHUB_REF_NAME" >&2; exit 1 ;;
           esac
-          echo "🛡️ Movendo a trilha da action '$ACTION_MAJOR_TAG' → $GITHUB_REF_NAME"
-          # A trilha aponta para o commit DA TAG DA RELEASE, nunca para `HEAD`
-          # do checkout: num evento de tag o checkout pode estar detached num
-          # commit diferente, e uma trilha móvel apontando para o lugar errado
-          # é pior do que uma trilha desatualizada (serve versão arbitrária).
+          echo "🛡️ Moving the action track '$ACTION_MAJOR_TAG' → $GITHUB_REF_NAME"
+          # The track points at the commit OF THE RELEASE TAG, never at the
+          # checkout's `HEAD`: on a tag event the checkout can be detached at a
+          # different commit, and a floating track pointing at the wrong place is
+          # worse than a stale one (it serves an arbitrary version).
           TARGET="$(git rev-parse "${GITHUB_REF_NAME}^{commit}")"
-          echo "   alvo: $GITHUB_REF_NAME ($TARGET)"
+          echo "   target: $GITHUB_REF_NAME ($TARGET)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f -a "$ACTION_MAJOR_TAG" "$TARGET" -m "Action track: aponta para $GITHUB_REF_NAME"
           git push -f origin "refs/tags/$ACTION_MAJOR_TAG"
-          # Verificação: falha alto se a trilha não ficou no commit esperado.
+          # Verification: fail loudly if the track did not land on the expected commit.
           MOVED="$(git rev-parse "${ACTION_MAJOR_TAG}^{commit}")"
           if [ "$MOVED" != "$TARGET" ]; then
-            echo "❌ $ACTION_MAJOR_TAG ficou em $MOVED, esperado $TARGET" >&2
+            echo "❌ $ACTION_MAJOR_TAG landed on $MOVED, expected $TARGET" >&2
             exit 1
           fi
           echo "✅ $ACTION_MAJOR_TAG → $GITHUB_REF_NAME ($MOVED)"
