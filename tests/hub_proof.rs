@@ -6,7 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-type Fallible = Result<(), Box<dyn std::error::Error>>;
+type Fallible = May<()>;
+
+/// A test step that returns a value.
+type May<T> = Result<T, Box<dyn std::error::Error>>;
 
 struct Fixture {
     root: PathBuf,
@@ -189,6 +192,123 @@ fn close_row(
             String::from_utf8_lossy(&out.stderr)
         ),
     ))
+}
+
+/// A committed project with a `src/`, a `docs/` and a repository-root script.
+fn project(f: &Fixture) -> May<PathBuf> {
+    let dir = f.root.join("project");
+    fs::create_dir_all(dir.join("src"))?;
+    fs::create_dir_all(dir.join("docs"))?;
+    fs::create_dir_all(dir.join("scripts"))?;
+    fs::write(dir.join(".gitignore"), "target/\n")?;
+    fs::write(dir.join("src/lib.rs"), "pub fn one() {}\n")?;
+    fs::write(dir.join("docs/guide.md"), "one\n")?;
+    fs::write(dir.join("scripts/check.sh"), "exit 0\n")?;
+    git(&dir, &["init", "-q"])?;
+    commit(&dir)?;
+    Ok(dir)
+}
+
+/// `hub receipt` over `tree` with extra flags, and the command after `--`.
+fn receipt_of(
+    f: &Fixture,
+    worker: &str,
+    row: &str,
+    tree: &str,
+    extra: &[&str],
+    command: &[&str],
+) -> May<(Option<i32>, Value)> {
+    let out = f
+        .command()
+        .args([
+            "hub", "receipt", "--worker", worker, "--row", row, "--tree", tree,
+        ])
+        .args(extra)
+        .args(["--json", "--"])
+        .args(command)
+        .output()?;
+    Ok((out.status.code(), serde_json::from_slice(&out.stdout)?))
+}
+
+/// GB-663: a receipt anchored to a commit outlives every merge that leaves its paths alone, and
+/// a covered path that moves names itself instead of only saying that the tree moved.
+#[test]
+fn a_commit_anchored_receipt_survives_an_unrelated_merge_and_names_the_path_that_moved() -> Fallible
+{
+    let f = Fixture::new("anchored")?;
+    let w = f.join("claude")?;
+    f.claim(&w, "row:GB-001")?;
+    let dir = project(&f)?;
+    let tree = dir.to_str().ok_or("path")?;
+
+    // PR A: the row's work is in `src` at this commit.
+    let (code, green) = receipt_of(&f, &w, "GB-001", tree, &["--paths", "src"], &["true"])?;
+    assert_eq!(code, Some(0), "{green}");
+    assert_eq!(green["anchored"], json!(true), "{green}");
+    assert_eq!(green["scope"], json!(["src"]), "{green}");
+    f.ok(&["closable", "--row", "GB-001"])?;
+
+    // PR B merges on main and touches a path the row never covered: the proof must survive it.
+    fs::write(dir.join("docs/guide.md"), "two\n")?;
+    commit(&dir)?;
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0, "an unrelated merge left the row unclosable");
+
+    // A covered path moves: the refusal names it, and only it.
+    fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n")?;
+    commit(&dir)?;
+    let refused = f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    assert_eq!(refused["changed"], json!(["src/lib.rs"]), "{refused}");
+    assert!(refused.to_string().contains("src/lib.rs"), "{refused}");
+
+    // A working-tree proof (the row's tree was dirty) names its path too.
+    fs::write(dir.join("src/lib.rs"), "pub fn three() {}\n")?;
+    let (code, legacy) = receipt_of(&f, &w, "GB-001", tree, &["--paths", "src"], &["true"])?;
+    assert_eq!(code, Some(0), "{legacy}");
+    assert!(legacy["anchored"].is_null(), "{legacy}");
+    fs::write(dir.join("src/lib.rs"), "pub fn four() {}\n")?;
+    let refused = f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    assert_eq!(refused["changed"], json!(["src/lib.rs"]), "{refused}");
+    Ok(())
+}
+
+/// GB-682: `--tree docs` fingerprints the docs tree while the command runs from the repository
+/// root, so a repository-root script is reachable by its relative path.
+#[test]
+fn a_tree_receipt_runs_a_repo_root_script_from_cwd() -> Fallible {
+    let f = Fixture::new("cwd")?;
+    let w = f.join("claude")?;
+    f.claim(&w, "row:GB-002")?;
+    let dir = project(&f)?;
+    let (root, docs) = (dir.to_str().ok_or("path")?, dir.join("docs"));
+    let docs = docs.to_str().ok_or("path")?;
+    let script = ["sh", "scripts/check.sh"];
+
+    // Without --cwd the command runs inside the fingerprinted tree and cannot find the script.
+    let (_, nowhere) = receipt_of(&f, &w, "GB-002", docs, &[], &script)?;
+    assert_ne!(nowhere["exit"], json!(0), "{nowhere}");
+
+    // With --cwd it runs at the repository root and still proves the docs tree.
+    let (code, green) = receipt_of(
+        &f,
+        &w,
+        "GB-002",
+        docs,
+        &["--cwd", root, "--paths", "docs"],
+        &script,
+    )?;
+    assert_eq!(code, Some(0), "{green}");
+    assert_eq!(green["exit"], json!(0), "{green}");
+    assert_eq!(green["cwd"], json!(root), "{green}");
+    assert_eq!(green["authoritative"], json!(true), "{green}");
+    assert_eq!(green["scope"], json!(["docs"]), "{green}");
+    f.ok(&["closable", "--row", "GB-002"])?;
+
+    // A commit outside the scope leaves the docs proof valid.
+    fs::write(dir.join("src/lib.rs"), "pub fn two() {}\n")?;
+    commit(&dir)?;
+    f.ok(&["closable", "--row", "GB-002"])?;
+    Ok(())
 }
 
 #[test]

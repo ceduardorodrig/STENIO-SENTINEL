@@ -1,4 +1,5 @@
-//! `stenio hub ...`. Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable.
+//! `stenio hub ...`. Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable;
+//! `hub doctor` uses 4 when the server rejects the credential.
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -9,8 +10,8 @@ use super::config::{self, Config, WORKER_ENV};
 use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, grant, hooks, ledger, memory, merge, owner, quota, receipt,
-    remote, route, server, skill, spec, view,
+    HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner, quota,
+    receipt, remote, route, server, signers::Trust, skill, spec, view, wave_report,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -39,7 +40,7 @@ fn delivered(mut joined: Value, harness: &str) -> Value {
 #[command(
     name = "stenio hub",
     about = "Shared work ledger: claims with fenced leases, hand-backs, owner questions and quota",
-    after_help = "Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable.\nLedger: $STENIO_HUB_DB, else $XDG_STATE_HOME/stenio/hub.db. Worker: --worker or $STENIO_HUB_WORKER.\nStart with `stenio hub guide`."
+    after_help = "Exit codes: 0 done, 1 refused or invalid, 2 usage, 3 ledger unavailable (hub doctor: 3 not ready, 4 credential rejected).\nLedger: $STENIO_HUB_DB, else $XDG_STATE_HOME/stenio/hub.db. Worker: --worker or $STENIO_HUB_WORKER.\nStart with `stenio hub guide`."
 )]
 struct HubArgs {
     #[arg(long, global = true, help = "Print one JSON document")]
@@ -182,6 +183,24 @@ pub struct ReceiptArgs {
     verdict: Option<String>,
     #[arg(long, help = "Spec file to pin to (default: the row's requires_spec)")]
     spec: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Commit the receipt is anchored to (default: HEAD when its paths are clean)"
+    )]
+    commit: Option<String>,
+    #[arg(long = "ci-run", help = "CI run id that produced the proof")]
+    ci_run: Option<String>,
+    #[arg(
+        long = "paths",
+        value_name = "DIR|GLOB",
+        help = "Limit the fingerprint to these paths (repeatable)"
+    )]
+    paths: Vec<String>,
+    #[arg(
+        long,
+        help = "Directory the command runs in (default: --tree), e.g. the repo root"
+    )]
+    cwd: Option<PathBuf>,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -235,7 +254,7 @@ enum Cmd {
         who: Who,
         #[arg(
             required = true,
-            help = "row:<ID> tree:<path> repo:<owner/name> branch: host: release: deploy: backlog:<P>:write fleet:slot"
+            help = "row:<ID> tree:<path> repo:<owner/name> merge:<owner/name>#<pr> branch: host: release: deploy: backlog:<P>:write fleet:slot"
         )]
         resources: Vec<String>,
         #[arg(long)]
@@ -472,6 +491,17 @@ enum Cmd {
         #[arg(long, help = "Also fail while a row of the run has no final state")]
         require_final: bool,
     },
+    /// What one dispatch moved: live closes, rows opened, and every silent child
+    WaveReport {
+        #[arg(long, default_value = "24h", help = "Window start, e.g. 24h ago")]
+        since: String,
+        #[arg(long, help = "Window end as a duration ago (default: now)")]
+        until: Option<String>,
+        #[arg(long, help = "Only the children of this coordinator worker")]
+        parent: Option<String>,
+        #[arg(long, help = "Only work recorded in this run")]
+        run: Option<String>,
+    },
     /// Print the events as JSON lines
     Export {
         #[arg(long)]
@@ -489,6 +519,10 @@ enum Cmd {
         port: u16,
         #[arg(long = "allow-host", help = "Extra accepted Host name (repeatable)")]
         allow_host: Vec<String>,
+        /// Verify owner grants against this signer file instead of the system one. Only a
+        /// development build honours it; a release build refuses the flag.
+        #[arg(long, hide = true, value_name = "FILE")]
+        signers: Option<PathBuf>,
     },
     /// Create a client token in a new private file and print the entry for the client list
     Token {
@@ -499,6 +533,14 @@ enum Cmd {
     },
     /// The worker instructions
     Guide,
+    /// Explain the client declaration: keys, token file mode and one authenticated call
+    Doctor {
+        #[arg(
+            long,
+            help = "Declaration to inspect (default: ~/.config/stenio/hub-remote.toml)"
+        )]
+        file: Option<PathBuf>,
+    },
     /// Shared memory: decisions, owner instructions and lessons for every harness
     Memory {
         #[command(subcommand)]
@@ -584,6 +626,12 @@ fn open() -> HubResult<Store> {
     Store::open(&config::db_path()?)
 }
 
+/// A ledger that must already exist: the verbs that only report on it never create it. A missing
+/// path is `HubError::MissingStore` (exit 3) naming the file that was not found.
+fn open_existing() -> HubResult<Store> {
+    Store::open_existing(&config::db_path()?)
+}
+
 fn put_quota(
     account: &str,
     window: Option<String>,
@@ -656,11 +704,19 @@ fn record_receipt(
                 book,
                 worker,
                 row,
-                tree,
-                &a.command,
-                stage_arg,
-                a.verdict.as_deref(),
-                a.spec.as_deref(),
+                &receipt::Proof {
+                    dir: tree,
+                    command: &a.command,
+                    stage: stage_arg,
+                    verdict: a.verdict.as_deref(),
+                    spec: a.spec.as_deref(),
+                    anchor: &receipt::Anchor {
+                        commit: a.commit.clone(),
+                        ci_run: a.ci_run.clone(),
+                        paths: a.paths.clone(),
+                        cwd: a.cwd.clone(),
+                    },
+                },
             )
         }
     }
@@ -683,6 +739,28 @@ fn before_ledger(cmd: &Cmd) -> HubResult<Value> {
     ))
 }
 
+/// The signer file a served ledger verifies owner grants against. A development build may name
+/// its own, so a fixture never depends on the file of the machine running it (GB-623); a release
+/// build refuses the flag, because no command line selects the anchor the installed server uses.
+fn trust_root(named: Option<&std::path::Path>) -> HubResult<Trust> {
+    use std::os::unix::fs::MetadataExt;
+    match named {
+        None => Ok(Trust::system()),
+        Some(_) if !cfg!(debug_assertions) => Err(HubError::Usage(
+            "--signers is a development-build flag; a release build reads the system signer file"
+                .to_string(),
+        )),
+        Some(path) => {
+            let uid = path
+                .parent()
+                .and_then(|dir| std::fs::metadata(dir).ok())
+                .map(|meta| meta.uid())
+                .unwrap_or(0);
+            Ok(Trust::at(path, uid))
+        }
+    }
+}
+
 /// The declared server decides where a command runs; serving and its tokens are always here.
 fn execute(command: Cmd) -> HubResult<Value> {
     match command {
@@ -691,8 +769,10 @@ fn execute(command: Cmd) -> HubResult<Value> {
             bind,
             port,
             allow_host,
+            signers,
         } => {
-            server::serve(config::db_path()?, clients, bind, port, &allow_host)?;
+            let trust = trust_root(signers.as_deref())?;
+            server::serve_with_trust(config::db_path()?, clients, bind, port, &allow_host, trust)?;
             Ok(json!({"ok": true}))
         }
         Cmd::Token { client, out } => server::mint(&client, &out),
@@ -728,12 +808,40 @@ fn execute(command: Cmd) -> HubResult<Value> {
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
-                None => view::export(&mut open()?, None)?,
+                None => view::export(&mut open_existing()?, None)?,
             };
             super::metrics::report(
                 &events,
                 &crate::gate::default_audit_dir(),
                 parse_ttl(&since)?,
+            )
+        }
+        Cmd::WaveReport {
+            since,
+            until,
+            parent,
+            run,
+        } => {
+            let now = super::now_ms();
+            let ago = |raw: &str| -> HubResult<i64> {
+                let secs = i64::try_from(parse_ttl(raw)?)
+                    .map_err(|_| HubError::Usage("the window is too large".to_string()))?;
+                Ok(now.saturating_sub(secs.saturating_mul(1000)))
+            };
+            let since_ms = ago(&since)?;
+            let until_ms = match until.as_deref() {
+                Some(raw) => ago(raw)?,
+                None => now,
+            };
+            if until_ms < since_ms {
+                return Err(HubError::Usage("--until is before --since".to_string()));
+            }
+            wave_report::run(
+                wave_report::Window {
+                    since: since_ms,
+                    until: until_ms,
+                },
+                wave_report::Scope { parent, run },
             )
         }
         Cmd::Skill { check: false } => Ok(Value::String(skill::SKILL.to_string())),
@@ -742,6 +850,9 @@ fn execute(command: Cmd) -> HubResult<Value> {
             Ok(json!({"ok": found.is_empty(), "drift": found}))
         }
         Cmd::Guide => Ok(Value::String(guide())),
+        Cmd::Doctor { .. } => Err(HubError::Usage(
+            "hub doctor does not use the ledger".to_string(),
+        )),
         Cmd::Memory { command } => memory::run(command),
         Cmd::Route(request) => route::run(&request),
         other => {
@@ -919,6 +1030,9 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Receipt(a) => record_receipt(&mut receipt::Ledger::Served(server), &a.who.id()?, &a),
         Cmd::Spec { command } => spec_remote(send, command),
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Served(server), &row),
+        Cmd::WaveReport { .. } => Err(HubError::Usage(
+            "wave-report reads the local ledger: run it where $STENIO_HUB_DB lives".to_string(),
+        )),
         Cmd::Quota { command } => match command {
             QuotaCmd::Refresh => send("quota_refresh", json!({})),
             QuotaCmd::Put {
@@ -1238,6 +1352,9 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             }
         },
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Local(&mut open()?), &row),
+        Cmd::WaveReport { .. } => Err(HubError::Usage(
+            "wave-report is handled before the ledger choice".to_string(),
+        )),
         Cmd::ResetAttempts { row, reason } => {
             owner::at_owner_terminal()?;
             ledger::reset_attempts(&mut open()?, &row, &reason, true)
@@ -1292,7 +1409,7 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             QuotaCmd::Show { cursor } => view::quota_view(&mut open()?, &cfg, cursor),
         },
         Cmd::Audit { run, require_final } => {
-            audit::audit(&mut open()?, run.as_deref(), require_final)
+            audit::audit(&mut open_existing()?, run.as_deref(), require_final)
         }
         Cmd::Export { run, out } => {
             let text = view::export(&mut open()?, run.as_deref())?;
@@ -1313,15 +1430,26 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 None => Ok(Value::String(text)),
             }
         }
-        Cmd::Guide | Cmd::Serve { .. } | Cmd::Token { .. } => Err(HubError::Usage(
-            "this command does not use the ledger".to_string(),
-        )),
+        Cmd::Serve { .. } | Cmd::Token { .. } | Cmd::Guide | Cmd::Doctor { .. } => Err(
+            HubError::Usage("this command does not use the ledger".to_string()),
+        ),
         // The rest was decided before a ledger was chosen.
         other => before_ledger(&other),
     }
 }
 
-/// `key: value` lines, and one compact line per list item.
+/// The exit code of a completed answer: 0 for a pass, 1 for a negative answer, and 3 when the
+/// answer itself is `UNKNOWN` — a verdict of "nothing to verify" must never read as success.
+fn exit_code_of(value: &Value) -> i32 {
+    match value["verdict"].as_str() {
+        Some("UNKNOWN") => 3,
+        _ if value["ok"] == json!(false) => 1,
+        _ => 0,
+    }
+}
+
+/// `key: value` lines, and one compact line per list item. A report that carries a `verdict`
+/// leads with it: `PASS 12 items`, `FAIL 12 items` or `UNKNOWN (nothing to verify)`.
 fn plain(value: &Value) -> String {
     let scalar = |v: &Value| match v {
         Value::String(s) => s.clone(),
@@ -1330,8 +1458,15 @@ fn plain(value: &Value) -> String {
     let Value::Object(map) = value else {
         return scalar(value);
     };
-    let mut out = String::new();
-    for (key, v) in map.iter().filter(|(k, v)| *k != "ok" && !v.is_null()) {
+    let verdict = map.get("verdict").and_then(Value::as_str);
+    let mut out = match verdict {
+        Some(verdict) => format!("{}\n", headline(verdict, map.get("examined"))),
+        None => String::new(),
+    };
+    for (key, v) in map.iter().filter(|(k, v)| {
+        let in_headline = verdict.is_some() && (*k == "verdict" || *k == "examined");
+        *k != "ok" && !v.is_null() && !in_headline
+    }) {
         match v {
             Value::Array(items) => {
                 for item in items {
@@ -1352,6 +1487,17 @@ fn plain(value: &Value) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// The one line a report leads with, so a reader never has to guess what the counts mean.
+fn headline(verdict: &str, examined: Option<&Value>) -> String {
+    match verdict {
+        "UNKNOWN" => "UNKNOWN (nothing to verify)".to_string(),
+        other => format!(
+            "{other} {} items",
+            examined.and_then(Value::as_u64).unwrap_or_default()
+        ),
+    }
 }
 
 /// Writes the answer. A reader that closes the pipe early (`| head`) ends the output quietly
@@ -1394,7 +1540,21 @@ pub fn run_cli(args: &[String]) -> i32 {
             from_hook: true,
         } => return hooks::beat_hook(who.worker.as_deref(), *fence),
         Cmd::Guard => return hooks::guard_hook(),
+        Cmd::Doctor { .. } => {}
         _ => {}
+    }
+    // The doctor reads the declaration itself: the ledger is exactly what may be unreachable.
+    if let Cmd::Doctor { file } = &parsed.command {
+        if let Some(note) = doctor::environment_override() {
+            eprintln!("note: {note}");
+        }
+        let report = doctor::inspect(file.as_deref());
+        if parsed.json {
+            emit(&format!("{}\n", report.document()));
+        } else {
+            emit(&report.text());
+        }
+        return report.exit;
     }
     match execute(parsed.command) {
         Ok(Value::String(text)) => {
@@ -1412,8 +1572,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             } else {
                 emit(&format!("{}\n", plain(&value)));
             }
-            // An audit that found a problem is a completed command with a negative answer.
-            i32::from(value["ok"] == json!(false))
+            // An audit that found a problem is a completed command with a negative answer; one
+            // that had nothing to look at is not an answer at all (exit 3).
+            exit_code_of(&value)
         }
         Err(e) => {
             if parsed.json {
