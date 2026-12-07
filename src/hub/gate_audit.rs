@@ -13,7 +13,7 @@
 use clap::Parser;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::remote;
@@ -46,12 +46,18 @@ pub fn enabled() -> bool {
 
 /// The hash of a local audit entry: the JSON object without its own `hash`, hashed. This is the
 /// one implementation of that rule; the local writer delegates to it, so both sides agree.
+///
+/// The bytes are canonical: the keys are put in sorted order here, not left to the map type. A
+/// hash a third party recomputes months later must not depend on the order the writer happened to
+/// insert fields in — `serde_json`'s `preserve_order` feature would turn insertion order into
+/// hash input, and every line already written would stop hashing to what it carries.
 pub fn entry_hash(entry: &Map<String, Value>) -> String {
-    let bare: Map<String, Value> = entry
+    let sorted: BTreeMap<String, Value> = entry
         .iter()
         .filter(|(k, _)| k.as_str() != "hash")
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let bare: Map<String, Value> = sorted.into_iter().collect();
     let digest = Sha256::digest(Value::Object(bare).to_string().as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -546,14 +552,7 @@ fn local(request: &Request) -> Result<i32, String> {
         request.since,
         notable.len()
     );
-    for value in notable
-        .iter()
-        .rev()
-        .take(request.show)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
+    for value in tail(&notable, request.show) {
         println!("  {}", line(value));
     }
     println!(
@@ -584,6 +583,11 @@ fn line(value: &Value) -> String {
         value["rules"],
         said("tool")
     )
+}
+
+/// The last `show` of a list, in the order they were written: a report reads oldest to newest.
+fn tail<T>(items: &[T], show: usize) -> &[T] {
+    &items[items.len().saturating_sub(show)..]
 }
 
 fn capped(lines: &[String]) -> Vec<String> {
@@ -679,14 +683,7 @@ fn answer(request: &Request) -> Result<i32, String> {
         for (rule, n) in &rules {
             println!("  rule {rule}: {n}");
         }
-        for record in shown
-            .iter()
-            .rev()
-            .take(request.show)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
+        for record in tail(&shown, request.show) {
             if let Some(audit) = &record.audit
                 && audit["verdict"] != json!("allow")
             {

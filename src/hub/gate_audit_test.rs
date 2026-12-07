@@ -26,6 +26,42 @@ fn entry(verdict: &str) -> Map<String, Value> {
     .unwrap_or_default()
 }
 
+/// The fixture's clock: one fixed day and a second per write. The hash of an entry is then the
+/// same on every run, so a failure means the content moved and not that the test ran later.
+fn at() -> String {
+    format!(
+        "2026-01-01T00:00:{:02}Z",
+        CLOCK.fetch_add(1, Ordering::SeqCst) % 60
+    )
+}
+
+/// A directory no other process can be holding. The name carries the pid, the counter and the
+/// clock, and it is created with `create_dir`: an agent's sandboxes all report pid 1, so a name
+/// built on the pid alone hands two test processes the same record and the same ledger, and the
+/// chains of one get read as the broken chain of the other.
+fn private_dir() -> PathBuf {
+    let root = std::env::temp_dir();
+    std::fs::create_dir_all(&root).expect("the scratch root");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    for _ in 0..64 {
+        let name = format!(
+            "stenio-gate-audit-{}-{}-{nanos}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::SeqCst)
+        );
+        let dir = root.join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("a private scratch dir: {e}"),
+        }
+    }
+    panic!("a private scratch dir: 64 names were all taken");
+}
+
 /// One local line, written the way the gate writes it: the chain field, the anchor, the hash last.
 fn write_line(
     dir: &Path,
@@ -42,7 +78,7 @@ fn write_line(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    entry.insert("at".into(), json!(chrono::Utc::now().to_rfc3339()));
+    entry.insert("at".into(), json!(at()));
     entry.insert("host".into(), json!("host"));
     entry.insert("prev".into(), json!(previous));
     entry.insert("anchored".into(), json!(true));
@@ -57,6 +93,7 @@ fn write_line(
 }
 
 static COUNT: AtomicU32 = AtomicU32::new(0);
+static CLOCK: AtomicU32 = AtomicU32::new(0);
 
 struct Fixture {
     dir: PathBuf,
@@ -66,13 +103,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let dir = std::env::temp_dir().join(format!(
-            "stenio-gate-audit-{}-{}",
-            std::process::id(),
-            COUNT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
+        let dir = private_dir();
         let client = toml::from_str(&format!("name = \"c\"\nsha256 = \"{}\"\n", "0".repeat(64)))
             .expect("client");
         Fixture {
@@ -285,4 +316,115 @@ fn verify_chain_fails_on_a_broken_remote_chain() {
     let mut cut = records.clone();
     cut.remove(0);
     assert!(!verify_chain(&cut).is_empty());
+}
+
+/// The last line the gate itself wrote under `dir`, as the bytes a third party would read.
+fn written_line(dir: &Path) -> (PathBuf, String) {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    files.sort();
+    let path = files.pop().expect("the gate wrote a record");
+    let text = std::fs::read_to_string(&path).expect("read");
+    let line = text
+        .lines()
+        .next_back()
+        .expect("a line was written")
+        .to_string();
+    (path, line)
+}
+
+/// The property the anchor rests on: the hash of a line is recomputed from the line alone. It is
+/// read back as text, parsed by nobody but this test, and hashed again — with the keys inserted in
+/// the opposite order, to show the rule is the sorted content and not the writer's key order.
+#[test]
+fn the_hash_of_a_written_line_is_recomputed_from_the_line_alone() {
+    let f = Fixture::new();
+    let dir = f.dir.join("record");
+    crate::gate::append_record(&dir, entry("deny")).expect("the gate writes the line");
+    let (_, line) = written_line(&dir);
+
+    let parsed: Value = serde_json::from_str(&line).expect("a line is JSON");
+    let object = parsed.as_object().expect("an entry is an object");
+    let said = object
+        .get("hash")
+        .and_then(Value::as_str)
+        .expect("the line carries its hash")
+        .to_string();
+    assert_eq!(
+        super::entry_hash(object),
+        said,
+        "the hash is recomputed from the stored line: {line}"
+    );
+
+    let mut reversed = Map::new();
+    for (key, value) in object.iter().rev() {
+        reversed.insert(key.clone(), value.clone());
+    }
+    assert_eq!(
+        super::entry_hash(&reversed),
+        said,
+        "the hash of the content does not move with the order the keys are put in"
+    );
+    let twice = super::entry_hash(object);
+    assert_eq!(
+        super::entry_hash(object),
+        twice,
+        "hashing the same line twice is the same hash, at any later date"
+    );
+
+    // Nothing the line does not carry is inside the hash: scanning the folder finds it intact.
+    let scanned = super::scan(&dir).expect("scan");
+    assert_eq!(scanned.len(), 1);
+    assert!(scanned[0].intact, "the line hashes to the hash it carries");
+}
+
+/// One character anywhere in the line is enough: the content no longer hashes to the hash written.
+#[test]
+fn a_single_character_changed_in_the_line_breaks_it() {
+    let f = Fixture::new();
+    let dir = f.dir.join("record");
+    crate::gate::append_record(&dir, entry("deny")).expect("the gate writes the line");
+    let (path, line) = written_line(&dir);
+    let said = serde_json::from_str::<Value>(&line).expect("a line is JSON")["hash"]
+        .as_str()
+        .expect("hash")
+        .to_string();
+
+    // One character of the command.
+    let moved = line.replacen("cargo test", "cargo tess", 1);
+    assert_ne!(moved, line, "the line was actually changed");
+    let read_back: Value = serde_json::from_str(&moved).expect("still JSON");
+    assert_ne!(
+        super::entry_hash(read_back.as_object().expect("an object")),
+        said,
+        "a changed command no longer hashes to the hash the line carries"
+    );
+
+    // One character of the hash it carries.
+    let mut digits: Vec<char> = said.chars().collect();
+    digits[0] = if digits[0] == 'a' { 'b' } else { 'a' };
+    let other: String = digits.into_iter().collect();
+    let relabelled = line.replacen(&said, &other, 1);
+    assert_ne!(relabelled, line, "the line was actually changed");
+    let read_back: Value = serde_json::from_str(&relabelled).expect("still JSON");
+    assert_ne!(
+        super::entry_hash(read_back.as_object().expect("an object")),
+        other,
+        "a hash that does not belong to the content is not accepted"
+    );
+
+    // On disk, the record itself says so.
+    std::fs::write(&path, format!("{moved}\n")).expect("write");
+    let scanned = super::scan(&dir).expect("scan");
+    assert_eq!(scanned.len(), 1);
+    assert!(
+        !scanned[0].intact,
+        "the record reports a line whose content moved"
+    );
+    let compared = compare(&dir, &[]).expect("compare");
+    assert_eq!(compared.changed.len(), 1, "{:?}", compared.changed);
 }

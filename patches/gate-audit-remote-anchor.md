@@ -44,7 +44,7 @@ patches/gate-audit-remote-anchor.land.sh           # applies, then fmt, clippy, 
   path outside the engine (`/tmp/gc/sources/…`, which is not a `src/gate` component and so is not
   an anchor path), and `cargo check` and `cargo clippy --all-targets` were run there: no error and
   no diagnostic from the patched files. The engine's own `src/gate/` was never written.
-- The PR's own tests pass without the patch: `cargo test --bin stenio gate_audit` → 4 passed.
+- The PR's own tests pass without the patch: `cargo test --bin stenio gate_audit` → 6 passed.
 
 ## What it does not do
 
