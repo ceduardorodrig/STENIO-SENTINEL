@@ -434,17 +434,20 @@ fn sha256_hex(text: &str) -> String {
     out
 }
 
+/// The strings of a JSON array, in order; anything that is not a string is dropped.
+fn item_strings(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
 fn strings(value: &Value, key: &str) -> Vec<String> {
     value
         .get(key)
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
+        .map(|items| item_strings(items))
         .unwrap_or_default()
 }
 
@@ -1463,21 +1466,16 @@ fn is_sha256(token: &str) -> bool {
     token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn write_lock(path: &Path, policy: &Path, report: &Report) -> Result<(), String> {
-    let previous = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| parse_lock(&text).sha)
-        .unwrap_or_else(|| "none".to_string());
-    let name = policy
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "policy.hujson".to_string());
+/// The `# counter` lines every ACL lock carries, derived from one report.
+fn counter_lines(report: &Report) -> String {
+    let per_grant = report
+        .counters
+        .per_grant_ip
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let mut body = String::new();
-    body.push_str("# stenio-acl-lock v1 — the reviewed whole document and its derived counters.\n");
-    body.push_str("# canonical: sha256 over the comment-stripped HuJSON serialised with sorted keys, compact.\n");
-    body.push_str("# regenerate only with: stenio acl check <policy> --lock <lock> --write-lock\n");
-    body.push_str(&format!("# previous: {previous}\n"));
-    body.push_str(&format!("sha256: {}  {name}\n", report.sha256));
     body.push_str(&format!("# counter grants {}\n", report.counters.grants));
     body.push_str(&format!("# counter tests {}\n", report.counters.tests));
     body.push_str(&format!(
@@ -1493,14 +1491,26 @@ fn write_lock(path: &Path, policy: &Path, report: &Report) -> Result<(), String>
         "# counter wildcardPortPairs {}\n",
         report.counters.wildcard_pairs
     ));
-    let per_grant = report
-        .counters
-        .per_grant_ip
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
     body.push_str(&format!("# counter per-grant-ip {per_grant}\n"));
+    body
+}
+
+fn write_lock(path: &Path, policy: &Path, report: &Report) -> Result<(), String> {
+    let previous = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| parse_lock(&text).sha)
+        .unwrap_or_else(|| "none".to_string());
+    let name = policy
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "policy.hujson".to_string());
+    let mut body = String::new();
+    body.push_str("# stenio-acl-lock v1 — the reviewed whole document and its derived counters.\n");
+    body.push_str("# canonical: sha256 over the comment-stripped HuJSON serialised with sorted keys, compact.\n");
+    body.push_str("# regenerate only with: stenio acl check <policy> --lock <lock> --write-lock\n");
+    body.push_str(&format!("# previous: {previous}\n"));
+    body.push_str(&format!("sha256: {}  {name}\n", report.sha256));
+    body.push_str(&counter_lines(report));
     for signature in &report.wildcards {
         body.push_str(&format!("# wildcard {signature}\n"));
     }
@@ -1817,29 +1827,7 @@ fn lock_for(doc: &Value) -> Result<String, String> {
     let mut body = String::from("sha256: ");
     body.push_str(&report.sha256);
     body.push('\n');
-    body.push_str(&format!("# counter grants {}\n", report.counters.grants));
-    body.push_str(&format!("# counter tests {}\n", report.counters.tests));
-    body.push_str(&format!(
-        "# counter sshTests {}\n",
-        report.counters.ssh_tests
-    ));
-    body.push_str(&format!("# counter hosts {}\n", report.counters.hosts));
-    body.push_str(&format!(
-        "# counter ipEntries {}\n",
-        report.counters.ip_entries
-    ));
-    body.push_str(&format!(
-        "# counter wildcardPortPairs {}\n",
-        report.counters.wildcard_pairs
-    ));
-    let per = report
-        .counters
-        .per_grant_ip
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    body.push_str(&format!("# counter per-grant-ip {per}\n"));
+    body.push_str(&counter_lines(&report));
     Ok(body)
 }
 
