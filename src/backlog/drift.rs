@@ -305,6 +305,10 @@ pub struct QueueDrift {
     pub closed_no_event: Vec<Closed>,
     pub claimed_abandoned: Vec<Abandoned>,
     pub orphan_events: Vec<Orphan>,
+    /// Closes whose receipt only cited a reference: recorded as `provisional` in the archive
+    /// (GB-776). They are not a disagreement between the file and the ledger — they are counted
+    /// apart from the proven closes so the number the owner reads is honest.
+    pub provisional: Vec<String>,
 }
 
 impl QueueDrift {
@@ -318,6 +322,7 @@ impl QueueDrift {
             closed_no_event: Vec::new(),
             claimed_abandoned: Vec::new(),
             orphan_events: Vec::new(),
+            provisional: Vec::new(),
         }
     }
 
@@ -345,6 +350,7 @@ impl QueueDrift {
             "orphan_events": self.orphan_events.iter().map(|o| json!({"id": o.id,
                 "events": o.events, "last": o.last, "at": iso(o.at)}))
                 .collect::<Vec<_>>(),
+            "provisional": self.provisional,
         })
     }
 }
@@ -376,21 +382,24 @@ impl Report {
                 "closed_no_event": sum(|q| q.closed_no_event.len()),
                 "claimed_abandoned": sum(|q| q.claimed_abandoned.len()),
                 "orphan_events": sum(|q| q.orphan_events.len()),
+                "provisional": sum(|q| q.provisional.len()),
             },
             "queues": self.queues.iter().map(QueueDrift::to_json).collect::<Vec<_>>(),
         })
     }
 }
 
-/// The ids a queue file holds, in file order. A file that cannot be read holds none: the error
-/// belongs to `verify`, and inventing rows here would report a drift the file does not have.
-pub fn file_ids(path: &Path, prefix: &str) -> Vec<String> {
+/// The ids a file holds, in file order, deduplicated, for the rows `keep` accepts. A file that
+/// cannot be read holds none: the error belongs to `verify`, and inventing rows here would report
+/// a drift the file does not have.
+fn ids_where(path: &Path, prefix: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     let needle = format!("{prefix}-");
     let mut seen = BTreeSet::new();
     text.lines()
+        .filter(|line| keep(line))
         .filter_map(|line| {
             super::split_row(line)
                 .first()
@@ -398,6 +407,19 @@ pub fn file_ids(path: &Path, prefix: &str) -> Vec<String> {
         })
         .filter(|id| seen.insert(id.clone()))
         .collect()
+}
+
+/// The ids a queue file holds, in file order.
+pub fn file_ids(path: &Path, prefix: &str) -> Vec<String> {
+    ids_where(path, prefix, |_| true)
+}
+
+/// The ids of an archive whose closing sentence carries the provisional marker: a receipt that
+/// only cited a reference closed them, so nothing exercised the acceptance (GB-776).
+pub fn provisional_ids(archive: &Path, prefix: &str) -> Vec<String> {
+    ids_where(archive, prefix, |line| {
+        line.contains(super::close::PROVISIONAL)
+    })
 }
 
 fn is_closing(event: &RowEvent) -> bool {
@@ -430,6 +452,9 @@ pub fn compare(root: &Path, facts: &Facts, now: i64, queue: Option<&str>) -> Rep
             file_ids(&queue.archive(), &queue.prefix),
         );
         report.queues.push(QueueDrift::new(&queue.prefix, true));
+        if let Some(drift) = report.queues.last_mut() {
+            drift.provisional = provisional_ids(&queue.archive(), &queue.prefix);
+        }
     }
 
     let mut known: BTreeSet<&str> = BTreeSet::new();
@@ -600,7 +625,8 @@ pub fn counts(root: &Path, queue: Option<&str>) -> Result<(usize, usize), String
 fn print_text(report: &Report, facts: &Facts) {
     for queue in &report.queues {
         println!(
-            "{}{}: done_not_closed {}, closed_no_event {}, claimed_abandoned {}, orphan_events {}",
+            "{}{}: done_not_closed {}, closed_no_event {}, claimed_abandoned {}, orphan_events {}, \
+             provisional {}",
             queue.prefix,
             if queue.present {
                 ""
@@ -610,8 +636,15 @@ fn print_text(report: &Report, facts: &Facts) {
             queue.done_not_closed.len(),
             queue.closed_no_event.len(),
             queue.claimed_abandoned.len(),
-            queue.orphan_events.len()
+            queue.orphan_events.len(),
+            queue.provisional.len()
         );
+        for id in &queue.provisional {
+            println!(
+                "  provisional {id}: closed on a citation receipt, which proved nothing about the \
+                 acceptance"
+            );
+        }
         if !queue.judged {
             println!(
                 "  {}: not judged (the ledger has no write of this queue; `stenio backlog adopt` \
@@ -666,6 +699,19 @@ fn print_text(report: &Report, facts: &Facts) {
     );
     let total = report.total();
     let unjudged = report.unjudged();
+    let provisional: usize = report
+        .queues
+        .iter()
+        .map(|queue| queue.provisional.len())
+        .sum();
+    // A provisional close is not a disagreement, so it does not move the exit code: it is the
+    // number of archived closes that nothing proved, printed apart from the proven ones (GB-776).
+    if provisional > 0 {
+        println!(
+            "{provisional} close(s) are provisional: a citation receipt closed them and nothing \
+             exercised the acceptance"
+        );
+    }
     if total == 0 && unjudged == 0 {
         println!("stenio backlog drift: clean");
     } else if total == 0 {
@@ -780,4 +826,33 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             !is_closing(&event("release", Some("released"), None)),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_provisional_close_is_counted_apart_from_the_proven_ones() {
+        // Created exclusively: `process::id()` is not unique under an agent sandbox.
+        let dir = std::env::temp_dir().join(format!(
+            "stenio-drift-provisional-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        assert!(std::fs::create_dir(&dir).is_ok(), "exclusive scratch dir");
+        let archive = dir.join("backlog-archive.md");
+        let text = "| ID | Item | Ref | Sev | State | Closed | Recurred-by |
+|---|---|---|---|---|---|---|
+| **GB-001** | one | [d](doc.md) | 🟡 | resolved | 2026-11-02 | — |
+| **GB-002** | two Closed 2026-11-03 (resolved): probed. [provisional: citation receipt] | [d](doc.md) | 🟡 | resolved | 2026-11-03 | — |
+| **GB-003** | three Closed 2026-11-04 (resolved): cargo test. | [d](doc.md) | 🟡 | resolved | 2026-11-04 | — |
+";
+        assert!(std::fs::write(&archive, text).is_ok());
+        // Only the row the close marked provisional counts; the proven close does not.
+        assert_eq!(provisional_ids(&archive, "GB"), vec!["GB-002".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
