@@ -391,6 +391,12 @@ pub fn dispatch_with_trust(
         "queue_history" => {
             return store.read(|c| Ok(json!({"ok": true, "events": guard::recorded_writes(c)?})));
         }
+        "queue_adopts" => {
+            return store.read(|c| {
+                Ok(json!({"ok": true,
+                    "events": crate::backlog::outside::records(c)?}))
+            });
+        }
         "queue_check" => {
             ledger::sweep_now(&mut store)?;
             let session = text(&args, "session");
@@ -741,13 +747,9 @@ struct Server {
     trust: Trust,
 }
 
-/// The `Host` header without its port, keeping the brackets of an IPv6 literal.
-pub(super) fn host_name(value: &str) -> &str {
-    if value.starts_with('[') {
-        return value.find(']').map_or(value, |end| &value[..=end]);
-    }
-    value.rsplit_once(':').map_or(value, |(name, _)| name)
-}
+/// The `Host` header without its port, keeping the brackets of an IPv6 literal: one reading of the
+/// header for the whole engine, so the ledger server and the MCP HTTP policy cannot disagree.
+pub(super) use crate::mcp_http_policy::host_name;
 
 fn reject(status: StatusCode, why: &str) -> Response {
     (status, why.to_string()).into_response()

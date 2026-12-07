@@ -353,7 +353,7 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
         rationale: "On 2026-11-28 an unattended agent moved two rows to the archive with an inline script, with no receipt and with proof counts that were wrong. The close command and its receipt check were never run.",
         bad_example: "python3 - <<'PY'\n# moves a row from mnemocine/backlog.md to backlog-archive.md\nPY",
         good_example: "stenio hub receipt --worker <id> --row HB-140 --tree <clone> -- ./test.sh\nstenio backlog close --worker <id> HB-140 --note 'proof'",
-        remediation: "Restore the file and use the engine commands; only the owner may accept the change, at a terminal: stenio backlog adopt.",
+        remediation: "Restore the file and use the engine commands; to keep a hand edit, accept it with `stenio backlog adopt --why <who and why>`, which records the acceptance (file, hashes, row diff, worker, cwd, reason) in the ledger before accepting, or refuse it.",
     },
     RuleExplanation {
         id: "DOC-BACKLOG-QUEUE-PARITY",
