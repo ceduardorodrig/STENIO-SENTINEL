@@ -304,9 +304,11 @@ fn commit(
         return Err(guard::failure_text(&e));
     }
     let plan = guard::guarded(root, &prefixes, worker, dry_run, || {
-        let plan = close::plan(root, &items, date)?;
+        let mut plan = close::plan(root, &items, date)?;
         if !dry_run {
-            close::apply(&plan)?;
+            // The merge reports what another worker changed on the way; it is not an error.
+            let notes = close::apply(&plan)?;
+            plan.warnings.extend(notes);
         }
         let written = guard::Written {
             rows: plan.rows.iter().map(|(id, _)| id.clone()).collect(),

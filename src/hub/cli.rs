@@ -11,7 +11,7 @@ use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
     HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner, quota,
-    receipt, remote, route, server, skill, spec, view,
+    receipt, remote, route, server, signers::Trust, skill, spec, view,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -508,6 +508,10 @@ enum Cmd {
         port: u16,
         #[arg(long = "allow-host", help = "Extra accepted Host name (repeatable)")]
         allow_host: Vec<String>,
+        /// Verify owner grants against this signer file instead of the system one. Only a
+        /// development build honours it; a release build refuses the flag.
+        #[arg(long, hide = true, value_name = "FILE")]
+        signers: Option<PathBuf>,
     },
     /// Create a client token in a new private file and print the entry for the client list
     Token {
@@ -724,6 +728,28 @@ fn before_ledger(cmd: &Cmd) -> HubResult<Value> {
     ))
 }
 
+/// The signer file a served ledger verifies owner grants against. A development build may name
+/// its own, so a fixture never depends on the file of the machine running it (GB-623); a release
+/// build refuses the flag, because no command line selects the anchor the installed server uses.
+fn trust_root(named: Option<&std::path::Path>) -> HubResult<Trust> {
+    use std::os::unix::fs::MetadataExt;
+    match named {
+        None => Ok(Trust::system()),
+        Some(_) if !cfg!(debug_assertions) => Err(HubError::Usage(
+            "--signers is a development-build flag; a release build reads the system signer file"
+                .to_string(),
+        )),
+        Some(path) => {
+            let uid = path
+                .parent()
+                .and_then(|dir| std::fs::metadata(dir).ok())
+                .map(|meta| meta.uid())
+                .unwrap_or(0);
+            Ok(Trust::at(path, uid))
+        }
+    }
+}
+
 /// The declared server decides where a command runs; serving and its tokens are always here.
 fn execute(command: Cmd) -> HubResult<Value> {
     match command {
@@ -732,8 +758,10 @@ fn execute(command: Cmd) -> HubResult<Value> {
             bind,
             port,
             allow_host,
+            signers,
         } => {
-            server::serve(config::db_path()?, clients, bind, port, &allow_host)?;
+            let trust = trust_root(signers.as_deref())?;
+            server::serve_with_trust(config::db_path()?, clients, bind, port, &allow_host, trust)?;
             Ok(json!({"ok": true}))
         }
         Cmd::Token { client, out } => server::mint(&client, &out),
