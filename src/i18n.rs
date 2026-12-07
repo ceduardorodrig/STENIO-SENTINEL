@@ -35,20 +35,9 @@ pub const CASE_RULE_ID: &str = "I18N-CASE";
 const RULE_NAME: &str = "Gettext Catalogue Incomplete";
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Directories never walked (vendored code, build output, caches, sync history).
-const SKIP_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "target",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".stversions",
-    "dist",
-    "build",
-    ".tox",
-    "site-packages",
-];
+/// Directories this walk adds to [`crate::util::SKIP_DIRS`]: the Python tooling cache, which a
+/// gettext tree carries next to its sources and the Frappe walk never sees.
+const SKIP_EXTRA: &[&str] = &[".tox"];
 
 /// Source extensions that may contain translatable literals.
 const SOURCE_EXTENSIONS: &[&str] = &["py", "js", "ts", "vue", "html", "jinja", "jinja2"];
@@ -91,32 +80,7 @@ fn unquote(raw: &str) -> String {
         .strip_prefix('"')
         .map(|s| s.strip_suffix('"').unwrap_or(s))
         .unwrap_or(t);
-    unescape(inner)
-}
-
-fn unescape(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('"') => out.push('"'),
-            Some('\'') => out.push('\''),
-            Some('\\') => out.push('\\'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
+    crate::util::unescape_literal(inner)
 }
 
 fn append(entry: &mut PoEntry, field: Field, text: &str) {
@@ -351,7 +315,7 @@ fn extract_literals(text: &str) -> Vec<Literal> {
         if !matches!(next, Some(',') | Some(')')) {
             continue; // concatenation, % formatting or another expression: not a static literal
         }
-        let msgid = unescape(lit.as_str());
+        let msgid = crate::util::unescape_literal(lit.as_str());
         if !msgid.chars().any(|c| c.is_alphabetic()) {
             continue; // symbols, numbers and bare placeholders need no translation
         }
@@ -467,12 +431,7 @@ pub fn audit_gettext(root: &Path) -> I18nReport {
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|e| {
-            e.file_name()
-                .to_str()
-                .map(|n| !SKIP_DIRS.contains(&n))
-                .unwrap_or(true)
-        })
+        .filter_entry(crate::util::skip_dirs_filter(SKIP_EXTRA))
         .build();
     for entry in walker.flatten() {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {

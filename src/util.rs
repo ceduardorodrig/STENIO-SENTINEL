@@ -53,6 +53,66 @@ pub fn csv_fields(line: &str) -> Vec<&str> {
     line.split(',').map(|s| s.trim()).collect()
 }
 
+/// Directories never walked: vendored code, build output, caches and sync history. One list for
+/// every walker of the engine — a second copy drifted once already (`.tox` in one, not the other).
+pub const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".stversions",
+    "dist",
+    "build",
+    "site-packages",
+];
+
+/// True when a directory name is never walked, `extra` being the caller's own additions.
+pub fn skips_dir(name: &str, extra: &[&str]) -> bool {
+    SKIP_DIRS.contains(&name) || extra.contains(&name)
+}
+
+/// The `WalkBuilder::filter_entry` predicate that drops a skipped directory, so every walk of the
+/// engine prunes the same set (`extra` is the caller's own additions).
+pub fn skip_dirs_filter(
+    extra: &'static [&'static str],
+) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
+    move |e| {
+        e.file_name()
+            .to_str()
+            .map(|n| !skips_dir(n, extra))
+            .unwrap_or(true)
+    }
+}
+
+/// Undoes the backslash escapes of a Python string literal (`\n`, `\t`, `\r`, quotes, `\\`), so a
+/// literal from source compares with the unescaped `msgid` of a catalogue.
+pub fn unescape_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Runs `git` in `dir` as a fixture repository: an explicit identity so no user config is needed,
 /// signing off, and the extra `-c key=value` pairs in `extra`. `None` when git did not run.
 pub fn git_fixture(dir: &Path, extra: &[&str], args: &[&str]) -> Option<bool> {
