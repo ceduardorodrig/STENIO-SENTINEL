@@ -35,10 +35,12 @@
 //! from the table header, so the layout can grow (e.g. `Recurrence`) without touching the
 //! engine.
 
+pub mod artefact;
 pub mod close;
 pub mod close_from_pr;
 pub mod ghost;
 pub mod integrity;
+pub mod merge;
 pub mod mother;
 pub mod note;
 pub mod outside;
@@ -65,9 +67,9 @@ pub struct BacklogReport {
 }
 
 /// Active queue, relative to the mnemocine tree root.
-const BACKLOG_REL: &str = "backlog.md";
+pub(crate) const BACKLOG_REL: &str = "backlog.md";
 /// History of closed items, relative to the mnemocine tree root.
-const ARCHIVE_REL: &str = "backlog-archive.md";
+pub(crate) const ARCHIVE_REL: &str = "backlog-archive.md";
 
 /// States accepted by the governance table in the backlog header.
 const VALID_STATES: [&str; 5] = ["open", "in progress", "resolved", "discarded", "blocked"];
@@ -851,6 +853,24 @@ fn extract_ids(cell: &str, prefix: &str) -> Vec<String> {
             }
         }
         i += 1;
+    }
+    ids
+}
+
+/// Every row id that `text` presents, in file order and without repeats: the first cell of each
+/// table line that names one. What a queue file holds is its rows, so two versions of the same
+/// file are compared by these ids and not by their bytes.
+pub(crate) fn ids_in(text: &str, prefix: &str) -> Vec<String> {
+    let prefix = format!("{prefix}-");
+    let mut ids: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let cells = split_row(line);
+        let Some(id) = cells.first().and_then(|cell| extract_id(cell, &prefix)) else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
     }
     ids
 }

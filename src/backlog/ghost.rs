@@ -46,7 +46,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::queue_index::present_queues;
+use super::artefact;
+use super::queue_index::{QueueFiles, present_queues};
 use super::{normalize_header, split_row};
 
 /// The SLA of GB-662: a row younger than this is never called obsolete.
@@ -535,6 +536,7 @@ fn find_engine_src(root: &Path) -> Option<PathBuf> {
 
 // ── Column layout ───────────────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy)]
 struct Columns {
     id: usize,
     item: usize,
@@ -666,8 +668,9 @@ fn proposed_rule(item: &str) -> Option<String> {
 
 /// A token is a path only when it ends in a known extension or in `/`. Prose is full of slashes
 /// (`20/40/40`, `Input/output`, `AC/battery`): a slash alone proves nothing, and treating it as a
-/// path is how a detector invents ghosts.
-fn path_like(token: &str) -> bool {
+/// path is how a detector invents ghosts. Shared with `backlog::artefact`, which reads the paths a
+/// row cites to pair it with the rows that cite the same one.
+pub(super) fn path_like(token: &str) -> bool {
     const EXT: [&str; 9] = [
         ".md", ".rs", ".toml", ".py", ".sh", ".yml", ".yaml", ".json", ".tpl",
     ];
@@ -1002,6 +1005,76 @@ pub fn decide(kind: Kind, exists: Existence, class: Option<char>, age: Option<i6
     }
 }
 
+/// One open row of a queue, with the column layout that governs it already resolved.
+struct OpenRow {
+    id: String,
+    title: String,
+    item: String,
+    origin: String,
+    cells: Vec<String>,
+    columns: Columns,
+    line: usize,
+}
+
+/// True when `only` is empty or names this queue: the `--queue` filter of every subcommand.
+fn selected(queue: &QueueFiles, only: &[String]) -> bool {
+    only.is_empty() || only.iter().any(|p| p.eq_ignore_ascii_case(&queue.prefix))
+}
+
+/// Every open row of one queue file, `prefix` being the queue prefix without the dash. `audit` and
+/// `--duplicates` both iterate this, so the two surfaces can never read a different set of rows.
+fn open_rows(text: &str, prefix: &str) -> Vec<OpenRow> {
+    let id_prefix = format!("{prefix}-");
+    let mut rows = Vec::new();
+    let mut columns: Option<Columns> = None;
+    for (idx, line) in text.lines().enumerate() {
+        let cells = split_row(line);
+        let Some(first) = cells.first() else { continue };
+        if normalize_header(first) == "id" {
+            columns = columns_of(&cells);
+            continue;
+        }
+        let Some(cols) = columns else {
+            continue;
+        };
+        let id = cells
+            .get(cols.id)
+            .map(|cell| cell.trim().trim_matches('*').trim().to_string())
+            .filter(|id| id.starts_with(&id_prefix))
+            .unwrap_or_default();
+        if id.is_empty() || !id[id_prefix.len()..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let state = cols
+            .state
+            .and_then(|i| cells.get(i))
+            .map(|c| c.to_lowercase())
+            .unwrap_or_else(|| "open".into());
+        if super::CLOSED_STATES.iter().any(|s| state.contains(s)) {
+            continue;
+        }
+        let item = cells.get(cols.item).cloned().unwrap_or_default();
+        let origin = cols
+            .origin
+            .and_then(|i| cells.get(i))
+            .cloned()
+            .unwrap_or_default();
+        let title = crate::opportunity::row_title(line, prefix)
+            .unwrap_or_default()
+            .to_string();
+        rows.push(OpenRow {
+            id,
+            title,
+            item,
+            origin,
+            cells,
+            columns: cols,
+            line: idx + 1,
+        });
+    }
+    rows
+}
+
 /// Audits every open row of every queue under `root` whose prefix is in `only` (all when empty).
 pub fn audit(
     root: &Path,
@@ -1011,59 +1084,26 @@ pub fn audit(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     for queue in present_queues(root) {
-        if !only.is_empty() && !only.iter().any(|p| p.eq_ignore_ascii_case(&queue.prefix)) {
+        if !selected(&queue, only) {
             continue;
         }
         let Ok(text) = fs::read_to_string(queue.active()) else {
             continue;
         };
-        let prefix = format!("{}-", queue.prefix);
         let mut bases = vec![
             root.to_path_buf(),
             queue.dir.clone(),
             root.join("mnemocine"),
         ];
         bases.extend(facts.repos.iter().map(|r| r.root.clone()));
-        let mut columns: Option<Columns> = None;
-        for (idx, line) in text.lines().enumerate() {
-            let cells = split_row(line);
-            let Some(first) = cells.first() else { continue };
-            if normalize_header(first) == "id" {
-                columns = columns_of(&cells);
-                continue;
-            }
-            let Some(cols) = columns.as_ref() else {
-                continue;
-            };
-            let id = cells
-                .get(cols.id)
-                .map(|cell| cell.trim().trim_matches('*').trim().to_string())
-                .filter(|id| id.starts_with(&prefix))
-                .unwrap_or_default();
-            if id.is_empty() || !id[prefix.len()..].chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let state = cols
-                .state
-                .and_then(|i| cells.get(i))
-                .map(|c| c.to_lowercase())
-                .unwrap_or_else(|| "open".into());
-            if super::CLOSED_STATES.iter().any(|s| state.contains(s)) {
-                continue;
-            }
-            let item = cells.get(cols.item).cloned().unwrap_or_default();
-            let origin = cols
-                .origin
-                .and_then(|i| cells.get(i))
-                .cloned()
-                .unwrap_or_default();
-            let class = class_of(&cells, cols);
-            let age = age_of(&item, &origin, today);
-            let claim = format!("{item} {origin}");
+        for row in open_rows(&text, &queue.prefix) {
+            let class = class_of(&row.cells, &row.columns);
+            let age = age_of(&row.item, &row.origin, today);
+            let claim = format!("{} {}", row.item, row.origin);
             let merged = if claims_still_open(&claim) {
                 None
             } else {
-                merged_evidence(&id, &claim, &facts.repos, &facts.named)
+                merged_evidence(&row.id, &claim, &facts.repos, &facts.named)
             };
             let (kind, object, exists, proof, verdict) = if let Some((kind, object, proof)) = merged
             {
@@ -1071,7 +1111,7 @@ pub fn audit(
             } else if age.is_some_and(|a| a >= MIN_AGE_DAYS)
                 && let Some(proof) = stale_file(&claim, &facts.repos)
             {
-                let reserved = object_of(&item, &origin);
+                let reserved = object_of(&row.item, &row.origin);
                 (
                     reserved.0,
                     reserved.1,
@@ -1080,13 +1120,13 @@ pub fn audit(
                     Verdict::StaleFileRef,
                 )
             } else {
-                let (kind, object) = object_of(&item, &origin);
+                let (kind, object) = object_of(&row.item, &row.origin);
                 let (exists, proof) = probe(kind, &object, facts, &bases);
                 let verdict = decide(kind, exists, class, age);
                 (kind, object, exists, proof, verdict)
             };
             findings.push(Finding {
-                id,
+                id: row.id,
                 class,
                 object,
                 kind,
@@ -1094,7 +1134,7 @@ pub fn audit(
                 proof,
                 age_days: age,
                 verdict,
-                line: idx + 1,
+                line: row.line,
             });
         }
     }
@@ -1355,7 +1395,11 @@ fn tracked_in_history(repo: &Repo, path: &str) -> bool {
                   (class R/D/J/O/S, too young, or no date) · unproven · no-object.\n\
                   Only obsolete, obsolete-unclassed, merged-on-main and stale-file-ref are \
                   closable. The detector proposes: --close-obsolete runs `stenio backlog close \
-                  --state discarded` per row, and --emit-tsv writes the list for a batch close."
+                  --state discarded` per row, and --emit-tsv writes the list for a batch close.\n\
+                  --duplicates instead lists the open rows that cite the same artefact \
+                  (file:line, function, file/module, subcommand) whatever their titles say, \
+                  prints one `overlap artefact=... rows=...` line per pair for the interference \
+                  panorama, and exits 2 when a pair exists."
 )]
 struct GhostArgs {
     #[arg(
@@ -1406,6 +1450,12 @@ struct GhostArgs {
         help = "Write the closable rows to a TSV a batch close can read"
     )]
     emit_tsv: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with_all = ["close_obsolete", "only_obsolete"],
+        help = "List duplicate candidate pairs — two open rows that cite the same file:line, function, file or subcommand — without probing the host. Exits 2 when a pair exists, 0 when none, like the interference gate"
+    )]
+    duplicates: bool,
 }
 
 fn queue_prefixes(values: &[String]) -> Vec<String> {
@@ -1432,6 +1482,11 @@ pub fn run_cli(argv: &[String]) -> i32 {
         );
         return 1;
     }
+    // Before any probe: `--duplicates` is a pure text pass over the queue files, so it needs no
+    // Docker, no systemd and no engine source — and two runs on the same file print the same lines.
+    if args.duplicates {
+        return duplicates(&root, &queue_prefixes(&args.queue), args.json);
+    }
     let today_text = args
         .today
         .clone()
@@ -1448,7 +1503,16 @@ pub fn run_cli(argv: &[String]) -> i32 {
                 return 1;
             }
         },
-        None => Facts::gather(&root, args.engine.as_deref(), &args.repo),
+        None => {
+            let facts = Facts::gather(&root, args.engine.as_deref(), &args.repo);
+            // Fail closed: a `--repo` the detector cannot open is a missing evidence base, not a
+            // row with no object. Auditing anyway would print `no-object` and an empty TSV.
+            if !args.repo.is_empty() && facts.repos.is_empty() {
+                eprintln!("--repo names no git checkout: nothing audited");
+                return 1;
+            }
+            facts
+        }
     };
     let audited = audit(&root, &queue_prefixes(&args.queue), &facts, today);
     // GB-695: `--only-obsolete` filters what is printed, never what is counted. The footer is the
@@ -1548,7 +1612,122 @@ fn tsv_field(text: &str) -> String {
     text.replace(['\t', '\n', '\r'], " ")
 }
 
+// ── Duplicate candidates (GB-716/GB-718, GB-725) ───────────────────────────────────────────
+
+/// The candidate rows of the selected queues, read without touching the host.
+fn candidate_rows(root: &Path, only: &[String]) -> Vec<artefact::Candidate> {
+    let mut rows = Vec::new();
+    for queue in present_queues(root) {
+        if !selected(&queue, only) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(queue.active()) else {
+            continue;
+        };
+        rows.extend(
+            open_rows(&text, &queue.prefix)
+                .into_iter()
+                .map(|row| artefact::Candidate {
+                    id: row.id,
+                    title: row.title,
+                    text: row.item,
+                }),
+        );
+    }
+    rows
+}
+
+/// `backlog ghost --duplicates`: the pairs, and the exit code the interference gate speaks
+/// (2 = something to look at, 0 = nothing).
+fn duplicates(root: &Path, only: &[String], json: bool) -> i32 {
+    let rows = candidate_rows(root, only);
+    let report = artefact::report(&rows);
+    print!("{}", render_candidates(&report, rows.len(), json));
+    if report.pairs.is_empty() { 0 } else { 2 }
+}
+
+/// One run's candidate pairs, as text or as one JSON object per line. Sorted and pure, so two runs
+/// over the same queue print the same bytes.
+///
+/// Each pair carries the same `overlap` line the interference detector prints, with `artefact=` and
+/// `rows=` in place of `path=` and `workers=`: a row whose cited file is also cited by another row
+/// belongs in the panorama, and this is the line the coordinator pastes into its OVERLAP section.
+fn render_candidates(report: &artefact::Report, open: usize, json: bool) -> String {
+    let mut out = String::new();
+    if json {
+        for pair in &report.pairs {
+            let shared: Vec<_> = pair
+                .shared
+                .iter()
+                .map(|c| json!({"kind": c.kind.as_str(), "artefact": c.label}))
+                .collect();
+            out.push_str(&format!(
+                "{}\n",
+                json!({
+                    "pair": [pair.left, pair.right],
+                    "titles": [pair.left_title, pair.right_title],
+                    "similarity": (pair.similarity * 100.0).round() / 100.0,
+                    "shared": shared,
+                })
+            ));
+        }
+        for (label, holders) in &report.hubs {
+            out.push_str(&format!("{}\n", json!({"hub": label, "rows": holders})));
+        }
+        return out;
+    }
+    if report.pairs.is_empty() {
+        out.push_str(&format!(
+            "no duplicate candidate: no two of {open} open row(s) cite the same artefact\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "{} candidate pair(s) among {open} open row(s):\n",
+            report.pairs.len()
+        ));
+        for pair in &report.pairs {
+            let best = pair.strongest();
+            out.push_str(&format!(
+                "{} <> {} | {} {} | title {:.2}\n",
+                pair.left,
+                pair.right,
+                best.map(|c| c.kind.as_str()).unwrap_or("artefact"),
+                best.map(|c| c.label.as_str()).unwrap_or(""),
+                pair.similarity
+            ));
+            let cited = match pair.path() {
+                Some(c) => c.label.clone(),
+                None => best
+                    .map(|c| format!("{}:{}", c.kind.as_str(), c.label))
+                    .unwrap_or_default(),
+            };
+            if !cited.is_empty() {
+                out.push_str(&format!(
+                    "  overlap artefact=\"{cited}\" rows=\"{},{}\"\n",
+                    pair.left, pair.right
+                ));
+            }
+        }
+    }
+    if !report.hubs.is_empty() {
+        let listed: Vec<String> = report
+            .hubs
+            .iter()
+            .map(|(label, holders)| format!("{label} ({holders} rows)"))
+            .collect();
+        out.push_str(&format!(
+            "\nhub(s) not paired, cited by more than {} open rows: {}\n",
+            artefact::MAX_FANOUT,
+            listed.join(", ")
+        ));
+    }
+    out
+}
+
 fn print_table(shown: &[&Finding], audited: &[Finding]) {
+    // GB-695: the footer counts the audited census (`total_open`), never the printed subset, so a
+    // quiet week with `--only-obsolete` reads `0 of 347 open row(s) shown`, never `0 open row(s)`.
+    let total_open = audited.len();
     println!(
         "id         object                             exists?   class     age  verdict proof"
     );
@@ -1568,10 +1747,9 @@ fn print_table(shown: &[&Finding], audited: &[Finding]) {
     }
     let by = |v: Verdict| audited.iter().filter(|f| f.verdict == v).count();
     println!(
-        "\n{} of {} open row(s) shown: alive {} · pending {} · obsolete {} + unclassed \
+        "\n{} of {total_open} open row(s) shown: alive {} · pending {} · obsolete {} + unclassed \
          {} · merged-on-main {} · stale-file-ref {} · keep {} · unproven {} · no-object {}",
         shown.len(),
-        audited.len(),
         by(Verdict::Alive),
         by(Verdict::Pending),
         by(Verdict::Obsolete),
@@ -1688,10 +1866,11 @@ mod tests {
         chrono::NaiveDate::parse_from_str("2026-01-12", "%Y-%m-%d").expect("fixture date")
     }
 
+    /// One fixture directory per process: the fixture holds a git checkout the verdict depends on,
+    /// so two runs of this binary — two merges audited at once — must never share the path. Every
+    /// other fixture in the engine already names its directory by process id.
     fn fixture(name: &str, rows: &[&str], services: &[&str]) -> PathBuf {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/ghost-fixtures")
-            .join(name);
+        let root = std::env::temp_dir().join(format!("stenio-ghost-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("governance")).expect("fixture queue dir");
         let mut text = String::from(
@@ -1730,6 +1909,21 @@ mod tests {
         let root = fixture(name, &refs, services);
         let facts = Facts::from_file(&root.join("facts.json")).expect("fixture facts");
         audit(&root, &[], &facts, today())
+    }
+
+    /// Runs `ghost --emit-tsv` over `root`, judging the cited fixes against `repo`.
+    fn emit_tsv(root: &Path, repo: &Path) -> i32 {
+        run_cli(&[
+            "stenio backlog ghost".into(),
+            "--path".into(),
+            root.display().to_string(),
+            "--repo".into(),
+            repo.display().to_string(),
+            "--today".into(),
+            "2026-01-12".into(),
+            "--emit-tsv".into(),
+            root.join("closes.tsv").display().to_string(),
+        ])
     }
 
     /// Case 1: a row about a rule that exists is alive and never closable.
@@ -1904,6 +2098,120 @@ mod tests {
         assert!(command.contains("--date 2026-01-12"));
     }
 
+    /// The two rows filed minutes apart on 2026-12-06, as they were written: neither title
+    /// contains the other, and the token guard needs 60% to pair them.
+    fn gb716_718() -> Vec<String> {
+        vec![
+            row(
+                "GB-716",
+                "**Stenio: BACKLOG-GHOST-REPO-NAME-AS-RULE.** Evidence: one code path in src/backlog/ghost.rs: `rule_like` (line 372) accepts any ALL-CAPS hyphenated token as a rule id, and `stenio backlog ghost --queue GB --json` reported GB-438 alive.",
+                "2026-12-06",
+            ),
+            row(
+                "GB-718",
+                "**Stenio: BACKLOG-GHOST-OBJECT-CLASS.** Evidence: stenio backlog ghost --queue HB read the iptables chain DOCKER-FORWARD as a rule id and returned pending; 15 of the 40 rows fell to no-object.",
+                "2026-12-06",
+            ),
+        ]
+    }
+
+    fn candidates(name: &str, rows: &[String]) -> Vec<artefact::Candidate> {
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        candidate_rows(&fixture(name, &refs, &[]), &[])
+    }
+
+    /// The pair the guard missed today: same file, same function, same subcommand, 50% of words.
+    #[test]
+    fn the_pair_the_title_guard_missed_is_a_candidate_by_citation() {
+        let report = artefact::report(&candidates("gb716", &gb716_718()));
+        assert_eq!(report.pairs.len(), 1, "{:?}", report.pairs);
+        let pair = &report.pairs[0];
+        assert_eq!(
+            (pair.left.as_str(), pair.right.as_str()),
+            ("GB-716", "GB-718")
+        );
+        assert!(
+            pair.similarity < 0.6,
+            "the title guard needed 0.60 to see it: {}",
+            pair.similarity
+        );
+        let rendered = render_candidates(&report, 2, false);
+        assert!(rendered.contains("GB-716 <> GB-718"), "{rendered}");
+        assert!(rendered.contains("overlap artefact="), "{rendered}");
+    }
+
+    /// Two rows that name the same `file:line` and nothing else are a pair.
+    #[test]
+    fn two_rows_that_cite_the_same_line_are_a_pair() {
+        let items: Vec<String> = [
+            "**Stenio: ALPHA-THING.** Evidence: src/backlog/ghost.rs:372 decides it.",
+            "**Stenio: BETA-OTHER.** Evidence: the file src/backlog/ghost.rs:372 turns it into pending.",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, item)| row(&format!("GB-92{n}"), item, "2026-12-01"))
+        .collect();
+        let report = artefact::report(&candidates("dup-line", &items));
+        assert_eq!(report.pairs.len(), 1, "{:?}", report.pairs);
+        let pair = &report.pairs[0];
+        assert!(
+            pair.strongest()
+                .is_some_and(|c| c.kind == artefact::Kind::Line)
+        );
+        assert_eq!(
+            pair.path().map(|c| c.label.clone()).as_deref(),
+            Some("src/backlog/ghost.rs:372")
+        );
+        assert!(pair.similarity < 0.2, "{}", pair.similarity);
+    }
+
+    /// The false positive the citation signal must not make: shared vocabulary, no shared place.
+    #[test]
+    fn rows_that_only_share_words_are_not_a_pair() {
+        let items: Vec<String> = [
+            "**Stenio: GHOST-TOKEN-SHAPE.** Evidence: the token is read as a rule id.",
+            "**Stenio: GHOST-RULE-ORDER.** Evidence: a token read as a rule id before the probe.",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, item)| row(&format!("GB-93{n}"), item, "2026-12-01"))
+        .collect();
+        let report = artefact::report(&candidates("dup-words", &items));
+        assert!(report.pairs.is_empty(), "{:?}", report.pairs);
+        assert!(
+            render_candidates(&report, 2, false).contains("no duplicate candidate"),
+            "an empty run says so"
+        );
+    }
+
+    /// A coordinator compares two runs: the same queue must print the same bytes.
+    #[test]
+    fn duplicates_output_is_stable_across_two_runs() {
+        let first = render_candidates(
+            &artefact::report(&candidates("dup-stable", &gb716_718())),
+            2,
+            false,
+        );
+        let second = render_candidates(
+            &artefact::report(&candidates("dup-stable", &gb716_718())),
+            2,
+            false,
+        );
+        assert_eq!(first, second);
+        let one = render_candidates(
+            &artefact::report(&candidates("dup-json", &gb716_718())),
+            2,
+            true,
+        );
+        let two = render_candidates(
+            &artefact::report(&candidates("dup-json", &gb716_718())),
+            2,
+            true,
+        );
+        assert_eq!(one, two);
+        assert!(one.contains("\"pair\":[\"GB-716\",\"GB-718\"]"), "{one}");
+    }
+
     /// The queue the owner still writes by hand must parse: a `Classe` column wins over a marker.
     #[test]
     fn class_column_is_read_from_the_header() {
@@ -1944,6 +2252,10 @@ mod tests {
         git_run(root, &["config", "user.email", "ghost@example.invalid"]);
         git_run(root, &["config", "user.name", "Ghost Fixture"]);
         git_run(root, &["config", "commit.gpgsign", "false"]);
+        assert!(
+            Repo::open(root).is_some(),
+            "the fixture checkout must be a worktree the detector can open"
+        );
     }
 
     fn commit_all(root: &Path, message: &str) -> String {
@@ -2151,20 +2463,9 @@ mod tests {
             .replace("COMMIT_SHA", &sha[..9]);
         fs::write(root.join("governance/backlog.md"), queue).expect("queue");
 
-        let tsv = root.join("closes.tsv");
-        let code = run_cli(&[
-            "stenio backlog ghost".into(),
-            "--path".into(),
-            root.display().to_string(),
-            "--repo".into(),
-            repo.display().to_string(),
-            "--today".into(),
-            "2026-01-12".into(),
-            "--emit-tsv".into(),
-            tsv.display().to_string(),
-        ]);
+        let code = emit_tsv(&root, &repo);
         assert_eq!(code, 0);
-        let text = fs::read_to_string(&tsv).expect("tsv");
+        let text = fs::read_to_string(root.join("closes.tsv")).expect("tsv");
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some("id\tclass\tevidence\tcommand-to-replay"));
         let ids: Vec<&str> = lines
@@ -2183,5 +2484,27 @@ mod tests {
             .and_then(|l| l.split('\t').nth(3))
             .unwrap_or_default();
         assert!(command.starts_with("stenio backlog close GB-926"));
+    }
+
+    /// A `--repo` that names no checkout is refused. The closable row of `emit-tsv` is proved by
+    /// ancestry in that checkout; without it the row silently read `no-object` and the TSV came
+    /// out empty. An absent evidence base must stop the run, never pass for "nothing to close".
+    #[test]
+    fn repo_flag_naming_no_checkout_is_refused() {
+        let root = fixture_rows(
+            "no-checkout",
+            &[row(
+                "GB-929",
+                "**Fixed upstream.** Evidence: fixed in commit 0123abcde.",
+                "2025-12-01",
+            )],
+            &[],
+        );
+        let code = emit_tsv(&root, &root.join("repo"));
+        assert_eq!(code, 1, "a --repo that cannot be opened must refuse");
+        assert!(
+            !root.join("closes.tsv").exists(),
+            "a refused run writes no TSV"
+        );
     }
 }

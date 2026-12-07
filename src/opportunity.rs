@@ -12,7 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::backlog::{self, queue_index::present_queues};
+use crate::backlog::merge::{self, Rewrite, RowOp, Snapshot};
+use crate::backlog::{self, artefact, queue_index::present_queues};
 use crate::engine::Violation;
 use crate::hub::{HubError, guard::Written};
 use crate::rule::Severity;
@@ -264,21 +265,13 @@ fn build_row(id: &str, a: &AddRequest, link: &str) -> String {
 
 /// True for a table row of the queue `prefix`.
 fn is_row(line: &str, prefix: &str) -> bool {
-    line.starts_with(&format!("| **{prefix}-")) || line.starts_with(&format!("| {prefix}-"))
-}
-
-/// Inserts `row` after the last table row of the queue; None when there is no such row.
-fn insert_row(content: &str, prefix: &str, row: &str) -> Option<String> {
-    let lines: Vec<&str> = content.split('\n').collect();
-    let last = lines.iter().rposition(|l| is_row(l, prefix))?;
-    let mut out: Vec<&str> = lines[..=last].to_vec();
-    out.push(row);
-    out.extend_from_slice(&lines[last + 1..]);
-    Some(out.join("\n"))
+    merge::is_row(line, prefix)
 }
 
 /// Title of a row: the leading bold text of its item cell. A `GB` row must carry `Stenio:`.
-fn row_title<'a>(row: &'a str, prefix: &str) -> Option<&'a str> {
+/// Shared with `backlog ghost --duplicates`, which reports the title similarity of a pair exactly
+/// as `opportunity add` computes it.
+pub(crate) fn row_title<'a>(row: &'a str, prefix: &str) -> Option<&'a str> {
     let cell = row.split('|').nth(2)?.trim().strip_prefix("**")?;
     let rest = if prefix == DEFAULT_QUEUE {
         cell.strip_prefix("Stenio:")?.trim_start()
@@ -343,37 +336,85 @@ fn overlap(
     (shared, ratio)
 }
 
-/// The `Evidence:` text of a row, up to `Desired behaviour:`.
+/// The `Evidence:` text of a row's item cell, up to `Desired behaviour:`.
 fn row_evidence(row: &str) -> &str {
     let rest = row.split("Evidence:").nth(1).unwrap_or("");
     rest.split("Desired behaviour:").next().unwrap_or(rest)
 }
 
+/// The title score the guard reports, so `opportunity add` and `backlog ghost --duplicates` can
+/// never disagree about how similar two rows are.
+pub(crate) fn similarity(a: &str, b: &str) -> f64 {
+    overlap(&tokens(&title_key(a), 3), &tokens(&title_key(b), 3)).1
+}
+
+/// The open rows of the queue as both duplicate signals see them: id, title and item cell.
+/// The archive is not read: an archived problem that comes back is a new item linked with
+/// `Recurrence:` (§4).
+fn open_candidates(content: &str, prefix: &str) -> Vec<artefact::Candidate> {
+    content
+        .lines()
+        .filter(|line| is_row(line, prefix))
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.split('|').collect();
+            let state = cells.get(5).map_or("", |c| c.trim());
+            if state.contains("closed") || state.contains("done") {
+                return None;
+            }
+            Some(artefact::Candidate {
+                id: cells.get(1)?.trim().trim_matches('*').to_string(),
+                title: row_title(line, prefix).unwrap_or_default().to_string(),
+                text: cells
+                    .get(2)
+                    .map(|c| c.trim())
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
 /// Open rows that look like the new one (GB-265): at least two shared title tokens covering
 /// at least 60% of the shorter title, or at least six shared evidence words (5+ chars) covering
-/// at least half of the shorter evidence. Returns `(id, reason)` pairs; the archive is not read.
-fn similar_rows(content: &str, prefix: &str, title: &str, evidence: &str) -> Vec<(String, String)> {
+/// at least half of the shorter evidence. Returns `(id, reason)` pairs.
+fn similar_rows(
+    rows: &[artefact::Candidate],
+    title: &str,
+    evidence: &str,
+) -> Vec<(String, String)> {
     let nt = tokens(&title_key(title), 3);
     let ne = tokens(evidence, 5);
     let mut out = Vec::new();
-    for line in content.lines().filter(|l| is_row(l, prefix)) {
-        let cells: Vec<&str> = line.split('|').collect();
-        let state = cells.get(5).map_or("", |c| c.trim());
-        if state.contains("closed") || state.contains("done") {
-            continue;
-        }
-        let Some(id) = cells.get(1).map(|c| c.trim().trim_matches('*').to_string()) else {
-            continue;
-        };
-        let (ts, tr) = overlap(&nt, &tokens(row_title(line, prefix).unwrap_or(""), 3));
-        let (es, er) = overlap(&ne, &tokens(row_evidence(line), 5));
+    for row in rows {
+        let (ts, tr) = overlap(&nt, &tokens(&title_key(&row.title), 3));
+        let (es, er) = overlap(&ne, &tokens(row_evidence(&row.text), 5));
         if ts >= 2 && tr >= 0.6 {
-            out.push((id, format!("title shares {ts} word(s)")));
+            out.push((row.id.clone(), format!("title shares {ts} word(s)")));
         } else if es >= 6 && er >= 0.5 {
-            out.push((id, format!("evidence shares {es} word(s)")));
+            out.push((row.id.clone(), format!("evidence shares {es} word(s)")));
         }
     }
     out
+}
+
+/// The open row the new one collides with on a cited artefact (GB-716): the second, independent
+/// signal of the duplicate guard. `BACKLOG-GHOST-REPO-NAME-AS-RULE` and `BACKLOG-GHOST-OBJECT-CLASS`
+/// share two title tokens of four — 50%, under the 60% the token guard needs — while both name
+/// `src/backlog/ghost.rs` and the same subcommand, which the row text states and the engine reads.
+fn cited_pair(rows: &[artefact::Candidate], id: &str, req: &AddRequest) -> Option<artefact::Pair> {
+    let mut all = rows.to_vec();
+    all.push(artefact::Candidate {
+        id: id.to_string(),
+        title: req.title.clone(),
+        text: format!(
+            "{} {} {} {}",
+            req.title, req.evidence, req.desired, req.acceptance
+        ),
+    });
+    artefact::report(&all)
+        .pairs
+        .into_iter()
+        .find(|pair| pair.left == id || pair.right == id)
 }
 
 fn validate(req: &AddRequest) -> Result<(), String> {
@@ -431,7 +472,23 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
             ));
         }
     } else {
-        let similar = similar_rows(&original, prefix, &req.title, &req.evidence);
+        let open = open_candidates(&original, prefix);
+        if let Some(pair) = cited_pair(&open, &id, req) {
+            let other = if pair.left == id {
+                &pair.right
+            } else {
+                &pair.left
+            };
+            let shared = pair.path().or_else(|| pair.strongest());
+            let artefact = shared
+                .map(|c| format!("{} {}", c.kind.as_str(), c.label))
+                .unwrap_or_default();
+            return Err(format!(
+                "duplicate candidate: {id} and {other} cite the same {artefact} (title similarity {:.2}); nothing written. Rerun with --duplicate-of {other} to record Related:, or extend that row",
+                pair.similarity
+            ));
+        }
+        let similar = similar_rows(&open, &req.title, &req.evidence);
         if !similar.is_empty() {
             let names: Vec<String> = similar
                 .iter()
@@ -459,13 +516,24 @@ pub fn add(root: &Path, req: &AddRequest, dry_run: bool) -> Result<Added, String
             files: vec![bpath],
         });
     }
-    let new = insert_row(&original, prefix, &row).ok_or_else(|| {
-        format!(
+    // A queue with no row of this prefix is not a queue this verb may create a row in; the check
+    // reads, it does not write.
+    if merge::append_row(&original, prefix, &row).is_none() {
+        return Err(format!(
             "no {prefix} row found in {}; nothing written",
             bpath.display()
-        )
-    })?;
-    guarded_write(&bpath, &original, &new)?;
+        ));
+    }
+    // Read at plan time, merged into the file read inside the lock: a row another worker added
+    // while this one was prepared survives the write.
+    let snapshot = Snapshot::of(&bpath, original.clone());
+    let rewrite = Rewrite::rows(vec![RowOp::Append {
+        prefix: format!("{prefix}-"),
+        new: row.clone(),
+    }]);
+    if let Some(note) = merge::commit(&snapshot, &rewrite)?.note() {
+        println!("{note}");
+    }
     let mut files = vec![bpath];
 
     if !backlog::queue_index::is_linked(prefix) {
@@ -654,13 +722,60 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     let broken = row.replace("Acceptance:", "Accept:");
     let table = "| ID |\n| **GB-001** | a |\n| **GB-002** | b |\n\ntext\n";
     let backlog = "| **GB-247** | **Stenio: RELEASE-ENGINE-FMT-BEFORE-TAG.** Evidence: v4.30.0 was tagged and pushed with cargo fmt --check red in the CI step Check Formatting after the release workflow finished. Desired behaviour: x. Acceptance: y. | r | 🟡 | open | o | — |\n| **GB-100** | **Stenio: OTHER-THING.** Evidence: unrelated words entirely. Desired behaviour: x. | r | 🟡 | open | o | — |\n";
+    let rows = open_candidates(backlog, DEFAULT_QUEUE);
     let names = |t: &str, e: &str| -> Vec<String> {
-        similar_rows(backlog, DEFAULT_QUEUE, t, e)
+        similar_rows(&rows, t, e)
             .into_iter()
             .map(|(i, _)| i)
             .collect()
     };
+    // The pair filed minutes apart on 2026-12-06 (GB-716/GB-718), replayed from the two rows as
+    // they were written: 50% title overlap, both naming src/backlog/ghost.rs and the same
+    // subcommand. The token guard must stay silent on them — the citation is what sees the pair.
+    let g716 = "| **GB-716** | **Stenio: BACKLOG-GHOST-REPO-NAME-AS-RULE.** Evidence: 2026-12-06, engine 5.10.1, one code path in src/backlog/ghost.rs: `rule_like` (line 372) accepts any ALL-CAPS hyphenated token as a rule id, and `stenio backlog ghost --queue GB --json` reported GB-438 alive. Desired behaviour: x. Acceptance: y. Origin: o. Status: open. | r | 🟡 | open | o | — |\n";
+    // The title literals keep the `Stenio: ` prefix every GB row carries: `add` strips it, the
+    // token score is case-insensitive (so 50% is unchanged), and a bare ALL-CAPS token here would
+    // be an id the registry must know (registry_matches_the_id_literals_of_the_sources).
+    let g718_title = "Stenio: BACKLOG-GHOST-OBJECT-CLASS";
+    let g718_evidence = "2026-12-06 HB queue triage: stenio backlog ghost --queue HB read the iptables chain DOCKER-FORWARD (HB-059) and the algorithm HMAC-SHA256 (HB-081) as rule ids and returned pending; 15 of the 40 rows fell to no-object";
+    let replayed = open_candidates(g716, DEFAULT_QUEUE);
+    let twin = AddRequest {
+        evidence: g718_evidence.to_string(),
+        ..args(g718_title)
+    };
+    let pair = cited_pair(&replayed, "GB-718", &twin);
     vec![
+        (
+            "opportunity add pairs the rows that cite the same artefact (GB-716/GB-718)"
+                .to_string(),
+            pair.as_ref()
+                .is_some_and(|p| p.left == "GB-716" && p.right == "GB-718")
+                && pair.as_ref().is_some_and(|p| p.similarity < 0.6)
+                && similar_rows(&replayed, g718_title, g718_evidence).is_empty(),
+        ),
+        (
+            "opportunity add does not pair rows that only share words".to_string(),
+            cited_pair(
+                &rows,
+                "GB-901",
+                &AddRequest {
+                    title: "SWEEP-OWNERS".into(),
+                    evidence: "gh repo list covered only the personal account".into(),
+                    ..args("SWEEP-OWNERS")
+                },
+            )
+            .is_none()
+                && cited_pair(
+                    &rows,
+                    "GB-902",
+                    &AddRequest {
+                        title: "FMT-BEFORE-TAG".into(),
+                        evidence: "cargo fmt --check before the tag".into(),
+                        ..args("FMT-BEFORE-TAG")
+                    },
+                )
+                .is_none(),
+        ),
         (
             "opportunity add flags a semantic duplicate naming the row".to_string(),
             names("FMT-BEFORE-TAG", "cargo fmt --check before the tag") == ["GB-247"],
@@ -703,10 +818,10 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         ),
         (
             "opportunity row inserted after last GB row".to_string(),
-            insert_row(table, "GB", "| NEW |").as_deref()
+            merge::append_row(table, "GB", "| NEW |").as_deref()
                 == Some("| ID |\n| **GB-001** | a |\n| **GB-002** | b |\n| NEW |\n\ntext\n")
-                && insert_row("no rows", "GB", "x").is_none()
-                && insert_row(table, "HB", "x").is_none(),
+                && merge::append_row("no rows", "GB", "x").is_none()
+                && merge::append_row(table, "HB", "x").is_none(),
         ),
         (
             "opportunity add links a document from the queue file (GB-520)".to_string(),
@@ -754,7 +869,11 @@ mod tests {
     }
 
     fn seed(v: &Vault, archive: &str) -> bool {
-        fs::write(v.0.join("governance/backlog.md"), BACKLOG).is_ok()
+        seed_queue(v, BACKLOG, archive)
+    }
+
+    fn seed_queue(v: &Vault, queue: &str, archive: &str) -> bool {
+        fs::write(v.0.join("governance/backlog.md"), queue).is_ok()
             && fs::write(v.0.join("governance/backlog-archive.md"), archive).is_ok()
             && fs::write(
                 v.0.join("governance/area.md"),
@@ -835,6 +954,51 @@ mod tests {
         assert!(done.row.contains("Related: GB-002"), "{}", done.row);
         r.duplicate_of = Some("GB-777".to_string());
         assert!(add(&v.0, &r, true).is_err());
+    }
+
+    /// Two rows that share a `file:line` and nothing else are a pair: the artifact, not the title.
+    const CITED: &str = "| ID | Item | Ref | Sev | State | Origin | Recurrence |\n\
+|---|---|---|---|---|---|---|\n\
+| **GB-002** | **Stenio: GHOST-TOKEN-SHAPE.** Evidence: src/backlog/ghost.rs:372 accepts any ALL-CAPS token as a rule id. Desired behaviour: y. Acceptance: z. Origin: a. Status: open. | [`area.md`](area.md) | 🟡 | open | a | — |\n\
+\nFooter kept.\n";
+
+    #[test]
+    fn add_refuses_a_row_that_cites_the_same_line() {
+        let v = vault("cited");
+        assert!(seed_queue(&v, CITED, "| **GB-040** | archived |\n"));
+        let mut r = request("Stenio: VERDICT-BRANCH");
+        r.evidence = "the same statement src/backlog/ghost.rs:372 decides the verdict".to_string();
+        let Err(err) = add(&v.0, &r, false) else {
+            panic!("citation duplicate accepted");
+        };
+        assert!(
+            err.contains("GB-002") && err.contains("GB-041"),
+            "the refusal names both ids: {err}"
+        );
+        assert!(err.contains("src/backlog/ghost.rs"), "{err}");
+        assert!(
+            err.contains("0.00"),
+            "the refusal names the title score: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(v.0.join("governance/backlog.md")).unwrap_or_default(),
+            CITED,
+            "a refusal writes nothing"
+        );
+    }
+
+    #[test]
+    fn add_accepts_two_rows_that_share_words_but_no_artefact() {
+        let v = vault("words");
+        assert!(seed_queue(&v, CITED, "| **GB-040** | archived |\n"));
+        let mut r = request("Stenio: VERDICT-BRANCH");
+        r.evidence = "the same statement decides the verdict of a token".to_string();
+        let Ok(done) = add(&v.0, &r, false) else {
+            panic!("a word-only neighbour must not refuse the row");
+        };
+        assert_eq!(done.id, "GB-041");
+        let after = fs::read_to_string(v.0.join("governance/backlog.md")).unwrap_or_default();
+        assert!(after.contains("**Stenio: VERDICT-BRANCH.**"), "{after}");
     }
 
     #[test]

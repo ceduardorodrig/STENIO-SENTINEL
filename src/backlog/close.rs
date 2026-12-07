@@ -4,8 +4,11 @@
 //!
 //! The command is all-or-nothing: every id is validated and every file is computed in memory
 //! before the first write. The archive is written before the active queue, so an interrupted run
-//! leaves a duplicated id (which `DOC-BACKLOG-DRIFT` reports) and never a lost row. Each write is
-//! refused when the file changed after it was read.
+//! leaves a duplicated id (which `DOC-BACKLOG-DRIFT` reports) and never a lost row.
+//!
+//! The write is a set of row operations merged into the file read inside the lock (`merge`), not a
+//! document snapshot written back: a row another worker wrote after the plan was made is kept, and
+//! a row the plan itself moves refuses by name when it changed in the meantime.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,6 +17,7 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 
 use super::integrity::cells;
+use super::merge::{Fingerprint, Rewrite, RowOp, Snapshot};
 use super::{
     ARCHIVE_REL, BACKLOG_REL, CLOSED_STATES, Queue, audit_queue, extract_id, normalize_header,
     registry, remove_pending, resolve_queue_dir,
@@ -30,12 +34,30 @@ pub struct CloseItem {
     pub note: String,
 }
 
-/// A computed file change.
+/// A computed file change: the row operations, never a document to overwrite.
 #[derive(Clone, Debug)]
 pub struct Change {
     pub path: PathBuf,
+    /// The file as the plan read it.
     pub before: String,
+    /// The file the plan expects to write; the merge is recomputed at write time.
     pub after: String,
+    /// What the write merges into the file it finds, addressed by row id.
+    pub rewrite: Rewrite,
+    /// The fingerprint of the file at plan time.
+    pub fingerprint: Fingerprint,
+}
+
+/// One queue as the plan read it, with the row operations the write must merge.
+struct QueueFiles {
+    queue: Queue,
+    dir: PathBuf,
+    active: Snapshot,
+    active_lines: Vec<String>,
+    archive: Snapshot,
+    archive_lines: Vec<String>,
+    remove: Vec<RowOp>,
+    append: Vec<RowOp>,
 }
 
 /// What [`plan`] computed.
@@ -180,9 +202,8 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     // GB-673: a discarded note names the row that absorbs it; that id is resolved before anything
     // is planned, so a mother that closed, vanished or cannot absorb refuses the whole batch.
     let checks = super::mother::check(root, items)?;
-    // queue prefix -> (queue, dir, active before, active lines, archive before, archive lines)
-    type Files = (Queue, PathBuf, String, Vec<String>, String, Vec<String>);
-    let mut files: BTreeMap<String, Files> = BTreeMap::new();
+    // One entry per queue: what it read, and the row operations the write will merge.
+    let mut files: BTreeMap<String, QueueFiles> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
 
@@ -208,19 +229,27 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
             let dir = resolve_queue_dir(root, &q).ok_or_else(|| {
                 format!("{id}: queue {} not found under {}", q.name, root.display())
             })?;
-            let read = |name: &str| {
-                let p = dir.join(name);
-                fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))
-            };
-            let active = read(BACKLOG_REL)?;
-            let archive = read(ARCHIVE_REL)?;
-            let al = active.split('\n').map(str::to_string).collect();
-            let hl = archive.split('\n').map(str::to_string).collect();
-            files.insert(q.prefix.clone(), (q.clone(), dir, active, al, archive, hl));
+            let active = Snapshot::read(&dir.join(BACKLOG_REL))?;
+            let archive = Snapshot::read(&dir.join(ARCHIVE_REL))?;
+            files.insert(
+                q.prefix.clone(),
+                QueueFiles {
+                    active_lines: active.text.split('\n').map(str::to_string).collect(),
+                    archive_lines: archive.text.split('\n').map(str::to_string).collect(),
+                    active,
+                    archive,
+                    remove: Vec::new(),
+                    append: Vec::new(),
+                    queue: q.clone(),
+                    dir,
+                },
+            );
         }
-        let Some((_, _, _, active, _, archive)) = files.get_mut(&q.prefix) else {
+        let Some(f) = files.get_mut(&q.prefix) else {
             return Err(format!("{id}: queue not loaded"));
         };
+        let active = &mut f.active_lines;
+        let archive = &mut f.archive_lines;
 
         let archived = rows_of(archive, &id, &q.prefix);
         if let Some(i) = archived.first() {
@@ -257,7 +286,15 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
             .ok_or_else(|| format!("{id}: {ARCHIVE_REL} has no '| ID |' table; nothing written"))?;
         let new_row = archive_row(&table.header, &active_header, &row, item, date);
         archive.insert(table.last + 1, new_row.clone());
-        active.remove(at);
+        let expect = active.remove(at);
+        f.append.push(RowOp::Append {
+            prefix: q.prefix.clone(),
+            new: new_row.clone(),
+        });
+        f.remove.push(RowOp::Remove {
+            id: id.clone(),
+            expect: expect.clone(),
+        });
         let rec = active_header
             .iter()
             .position(|h| h.starts_with("recurr") || h.starts_with("recorr"))
@@ -277,24 +314,37 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     let mut docs = Vec::new();
     let mut handled = BTreeSet::new();
     let mut queues = Vec::new();
-    for (q, dir, active_before, active, archive_before, archive) in files.into_values() {
-        let apath = dir.join(BACKLOG_REL);
-        let hpath = dir.join(ARCHIVE_REL);
-        // The queue files may carry their own `pending:` frontmatter: edit it in the same buffer.
-        let unlink = |text: String| remove_pending(&text, &ids).unwrap_or(text);
+    for f in files.into_values() {
+        let apath = f.dir.join(BACKLOG_REL);
+        let hpath = f.dir.join(ARCHIVE_REL);
+        // The queue files may carry their own `pending:` frontmatter: take the closed ids off it
+        // in the same write, and only those the plan saw there.
+        let queued = |text: &str| super::merge::present_pending(text, &ids);
         archives.push(Change {
             path: hpath.clone(),
-            before: archive_before,
-            after: unlink(archive.join("\n")),
+            after: remove_pending(&f.archive_lines.join("\n"), &ids)
+                .unwrap_or_else(|| f.archive_lines.join("\n")),
+            before: f.archive.text.clone(),
+            fingerprint: f.archive.fingerprint.clone(),
+            rewrite: Rewrite {
+                rows: f.append,
+                drop_pending: queued(&f.archive.text),
+            },
         });
         actives.push(Change {
             path: apath.clone(),
-            before: active_before,
-            after: unlink(active.join("\n")),
+            after: remove_pending(&f.active_lines.join("\n"), &ids)
+                .unwrap_or_else(|| f.active_lines.join("\n")),
+            before: f.active.text.clone(),
+            fingerprint: f.active.fingerprint.clone(),
+            rewrite: Rewrite {
+                rows: f.remove,
+                drop_pending: queued(&f.active.text),
+            },
         });
         handled.insert(apath);
         handled.insert(hpath);
-        queues.push((q, dir));
+        queues.push((f.queue, f.dir));
     }
     let mut candidates = documents(root);
     for (_, dir) in &queues {
@@ -310,11 +360,16 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
             continue;
         };
         match remove_pending(&before, &ids) {
-            Some(after) if after != before => docs.push(Change {
-                path,
-                before,
-                after,
-            }),
+            Some(after) if after != before => {
+                let drop = super::merge::present_pending(&before, &ids);
+                docs.push(Change {
+                    fingerprint: Fingerprint::for_text(&path, &before),
+                    path,
+                    before,
+                    after,
+                    rewrite: Rewrite::drop_pending(drop),
+                });
+            }
             Some(_) => {}
             None => warnings.push(format!(
                 "{}: block-style `pending:` list, remove the closed ids by hand",
@@ -334,26 +389,31 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     })
 }
 
-/// Writes the plan; on a failure the files already written are restored.
-pub fn apply(plan: &Plan) -> Result<(), String> {
+/// Writes the plan. Every rewrite is merged into the file read on disk first, so a refusal leaves
+/// every file untouched and a row another worker wrote is kept; on a write failure the files
+/// already written are restored.
+pub fn apply(plan: &Plan) -> Result<Vec<String>, String> {
+    let mut prepared = Vec::new();
     for c in &plan.changes {
-        let now = fs::read_to_string(&c.path)
-            .map_err(|e| format!("cannot re-read {}: {e}", c.path.display()))?;
-        if now != c.before {
-            return Err(format!(
-                "{} changed while the move was prepared; nothing written, retry",
-                c.path.display()
-            ));
-        }
+        let snapshot = Snapshot {
+            path: c.path.clone(),
+            text: c.before.clone(),
+            fingerprint: c.fingerprint.clone(),
+        };
+        prepared.push(super::merge::prepare(&snapshot, &c.rewrite)?);
     }
-    for (n, c) in plan.changes.iter().enumerate() {
-        if c.before == c.after {
+    let mut notes = Vec::new();
+    for (n, merged) in prepared.iter().enumerate() {
+        if merged.unchanged() {
             continue;
         }
-        if let Err(e) = guarded_write(&c.path, &c.before, &c.after) {
+        if let Err(e) = guarded_write(&merged.path, &merged.fresh, &merged.text) {
             let mut left = Vec::new();
-            for done in plan.changes[..n].iter().rev() {
-                if guarded_write(&done.path, &done.after, &done.before).is_err() {
+            for done in prepared[..n].iter().rev() {
+                if done.unchanged() {
+                    continue;
+                }
+                if guarded_write(&done.path, &done.text, &done.fresh).is_err() {
                     left.push(done.path.display().to_string());
                 }
             }
@@ -363,8 +423,11 @@ pub fn apply(plan: &Plan) -> Result<(), String> {
                 format!("{e}; could NOT restore: {}", left.join(", "))
             });
         }
+        if let Some(note) = merged.note() {
+            notes.push(note);
+        }
     }
-    Ok(())
+    Ok(notes)
 }
 
 #[derive(Parser, Debug)]
@@ -547,9 +610,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
     let written =
         crate::hub::guard::guarded(&root, &prefixes, a.worker.as_deref(), a.dry_run, || {
             let p = plan(&root, &items, &date)?;
-            if !a.dry_run {
-                apply(&p)?;
-            }
+            let notes = if a.dry_run { Vec::new() } else { apply(&p)? };
             let changed = crate::hub::guard::Written {
                 rows: p.rows.iter().map(|(id, _)| id.clone()).collect(),
                 files: p
@@ -559,9 +620,9 @@ pub fn run_cli(argv: &[String]) -> i32 {
                     .map(|c| c.path.clone())
                     .collect(),
             };
-            Ok((p, changed))
+            Ok(((p, notes), changed))
         });
-    let p = match written {
+    let (p, notes) = match written {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{}", crate::hub::guard::failure_text(&e));
@@ -569,6 +630,9 @@ pub fn run_cli(argv: &[String]) -> i32 {
         }
     };
     let verb = if a.dry_run { "would close" } else { "closed" };
+    for note in &notes {
+        println!("{note}");
+    }
     for line in &p.checks {
         println!("check {line}");
     }

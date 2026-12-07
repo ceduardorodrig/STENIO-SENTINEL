@@ -13,8 +13,8 @@ use clap::Parser;
 
 use super::close::{clean_note, rows_of};
 use super::integrity::cells;
+use super::merge::{Rewrite, RowOp, Snapshot};
 use super::{BACKLOG_REL, extract_id, normalize_header, registry, resolve_queue_dir};
-use crate::opportunity::guarded_write;
 
 /// States this verb may write. Closing a row belongs to `backlog close`.
 const ACTIVE_CHOICES: [&str; 4] = ["open", "in-progress", "in progress", "blocked"];
@@ -57,15 +57,16 @@ struct SetStateArgs {
 /// The computed in-place change of one row.
 #[derive(Clone, Debug)]
 pub struct StateChange {
-    pub path: PathBuf,
-    pub before: String,
-    pub after: String,
+    /// The file as the plan read it, with its fingerprint.
+    pub snapshot: Snapshot,
     /// The state cell as it was.
     pub old: String,
     /// The state cell as it will be written.
     pub new: String,
     /// The whole row after the change.
     pub row: String,
+    /// The row's line before the change; the write refuses when it no longer reads so.
+    pub expect: String,
 }
 
 /// The canonical cell for a state word accepted on the command line.
@@ -100,7 +101,7 @@ pub fn plan_set_state(
     let path = dir.join(BACKLOG_REL);
     let before =
         fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut lines: Vec<String> = before.split('\n').map(str::to_string).collect();
+    let lines: Vec<String> = before.split('\n').map(str::to_string).collect();
     let at = match rows_of(&lines, &id, &q.prefix).as_slice() {
         [one] => *one,
         [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
@@ -139,14 +140,13 @@ pub fn plan_set_state(
     }
     row[state_col] = new.to_string();
     let updated_row = format!("| {} |", row.join(" | "));
-    lines[at] = updated_row.clone();
+    let expect = lines[at].clone();
     Ok(StateChange {
-        path,
-        before,
-        after: lines.join("\n"),
+        snapshot: Snapshot::of(&path, before),
         old,
         new: new.to_string(),
         row: updated_row,
+        expect,
     })
 }
 
@@ -183,14 +183,21 @@ pub fn run_cli(argv: &[String]) -> i32 {
         a.dry_run,
         || {
             let change = plan_set_state(&root, &id, &a.state, &a.note)?;
-            if !a.dry_run && change.before != change.after {
-                guarded_write(&change.path, &change.before, &change.after)
-                    .map_err(|e| format!("cannot write {}: {e}", change.path.display()))?;
+            if !a.dry_run {
+                let op = RowOp::Replace {
+                    id: id.clone(),
+                    expect: change.expect.clone(),
+                    new: change.row.clone(),
+                };
+                let merged = super::merge::commit(&change.snapshot, &Rewrite::rows(vec![op]))?;
+                if let Some(note) = merged.note() {
+                    println!("{note}");
+                }
             }
-            let files = if change.before != change.after {
-                vec![change.path.clone()]
-            } else {
+            let files = if a.dry_run {
                 Vec::new()
+            } else {
+                vec![change.snapshot.path.clone()]
             };
             Ok((
                 change,
@@ -208,7 +215,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
             } else {
                 "set-state"
             };
-            println!("{verb} {id} in {}", change.path.display());
+            println!("{verb} {id} in {}", change.snapshot.path.display());
             println!("  State: {} -> {}", change.old, change.new);
             println!("  Why: {note}");
             if a.dry_run {
@@ -258,6 +265,18 @@ mod tests {
         dir
     }
 
+    /// The text the write merges into the file, computed the way every write does it.
+    fn written(change: &StateChange, id: &str) -> String {
+        let op = RowOp::Replace {
+            id: id.to_string(),
+            expect: change.expect.clone(),
+            new: change.row.clone(),
+        };
+        super::super::merge::prepare(&change.snapshot, &Rewrite::rows(vec![op]))
+            .map(|m| m.text)
+            .unwrap_or_default()
+    }
+
     #[test]
     fn rewrites_only_the_state_cell_and_keeps_the_row() {
         let dir = seeded("cell");
@@ -269,15 +288,14 @@ mod tests {
             change.row,
             "| GB-999 | Blocked work | `area.md` | 🟡 | blocked | test | — |"
         );
-        assert!(change.after.contains(&change.row));
+        let after = written(&change, "GB-999");
+        assert!(after.contains(&change.row));
         // The other row and every other cell are untouched.
         assert!(
-            change
-                .after
-                .contains("| GB-998 | Another row | `area.md` | 🔵 | in progress | test | — |")
+            after.contains("| GB-998 | Another row | `area.md` | 🔵 | in progress | test | — |")
         );
-        assert_eq!(change.after.lines().count(), INITIAL.lines().count());
-        assert!(!change.after.contains("| open |"));
+        assert_eq!(after.lines().count(), INITIAL.lines().count());
+        assert!(!after.contains("| open |"));
     }
 
     #[test]
