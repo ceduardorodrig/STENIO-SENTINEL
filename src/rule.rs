@@ -977,7 +977,65 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
     ));
 
-    // ── 43. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
+    // ── 43. Batch pr151: rules the fleet kept finding by hand ──
+
+    // GB-756: a merge conflict cannot land as content.
+    rules.push(Rule::new(
+        "CODE-MERGE-CONFLICT-MARKERS",
+        "gov",
+        Severity::Error,
+        "Merge Conflict Marker Committed",
+        "A line of seven '<', '=' or '>' is a conflict marker: the file was added to the index with the unresolved conflict inside it, so the repository ships a document that renders garbage.",
+        r"(?m)^(<{7}|={7}|>{7})( |$)",
+        &["md", "rs", "ts", "tsx", "js", "py", "sh", "yml", "yaml", "toml", "json"],
+        Some("Resolve the conflict, delete the marker lines and both sides you did not keep, then stage the file again."),
+    ));
+    // GB-764 / GB-758 / GB-762: a temp path whose only uniqueness is the pid collides in a sandbox.
+    rules.push(Rule::new(
+        "RUST-PID-ONLY-TEMP-PATH",
+        "rust",
+        Severity::Warning,
+        "Temporary Path Unique Only By Process Id",
+        "A temp directory or file named from std::process::id() alone is unique per process only where a process has its own pid (GB-758/GB-762): in an agent sandbox every process reports pid 1, two runs share one path and one of them deletes the other's tree.",
+        r#"\.join\(format!\("[^"]*\{\}"\s*,\s*std::process::id\(\)\s*\)"#,
+        &["rs"],
+        Some("Add entropy that is not the pid (a counter, a nonce, the test's own label) or use a crate that creates the exclusive directory for you."),
+    ));
+    // GB-745: a release must fail naming the engine major that has no action track.
+    rules.push(Rule::new(
+        "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
+        "ci",
+        Severity::Error,
+        "Release Track Map Defaults Without Naming The Major",
+        "The release workflow maps the engine major to the action track; a default arm that exits silently makes a new major fail at 'Move major tag', after the binary is published and the number burnt (GB-745).",
+        r"(?m)^\s*\*\)\s*exit\s+[1-9]+\s*;;?\s*$",
+        &["yml", "yaml"],
+        Some("Name the missing major in the default arm: `*) echo \"no action track declared for $major\" >&2; exit 1 ;;`."),
+    ));
+    // GB-771: the deny list must not pre-deny a verb that needs no terminal.
+    rules.push(Rule::new(
+        "GATE-POLICY-DENIES-OWNER-FREE-VERB",
+        "gov",
+        Severity::Warning,
+        "Agent Deny List Refuses An Owner-Free Verb",
+        "`stenio backlog adopt` needs no terminal since PR #137 (README: it records a backlog_adopt event with --why); a GATE-SELF pattern on the bare command refuses an agent shell that changes nothing, and the pattern cannot be satisfied because it matches the command text before the process runs.",
+        r#""stenio backlog adopt !--help""#,
+        &["toml"],
+        Some("Deny only the acceptance of a changed file: `\"stenio backlog adopt --force !--help\"`."),
+    ));
+    // GB-763: counting systemctl --failed raw starts from a floor of dead session scopes.
+    rules.push(Rule::new(
+        "HOMELAB-FAILED-UNITS-RAW-COUNT",
+        "infra",
+        Severity::Warning,
+        "Failed Units Counted Without Excluding Session Scopes",
+        "A pipeline that counts `systemctl --failed` directly mixes dead ssh session-*.scope units with real failures: kuaray answers 42, of which 41 are session scopes, so the one real failure is invisible (GB-763).",
+        r"(?m)^[^\n]*systemctl\s+--failed(?:\s+-[-a-z=0-9]+)*\s*\|\s*(?:wc\s+-l|rg\s+-c)",
+        &["sh"],
+        Some("Filter the transient scopes before counting (`| rg -v 'session-.*\\.scope'`) and print the excluded count, or report through `stenio health`."),
+    ));
+
+    // ── 44. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
     if let Some(custom_rules) = &config.custom_rules {
         for cr in custom_rules {
