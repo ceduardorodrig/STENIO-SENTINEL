@@ -27,8 +27,8 @@ struct Vault(PathBuf);
 
 impl Vault {
     fn new(name: &str, active: &str, archive: &str, pending: &str) -> Vault {
-        let root = std::env::temp_dir().join(format!("stenio-bl-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root =
+            crate::scratch::scratch_dir(&format!("stenio-bl-{name}")).expect("scratch directory");
         let v = Vault(root);
         v.queue(active);
         v.archive(archive);

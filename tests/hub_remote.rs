@@ -1,5 +1,7 @@
 //! The served ledger, driven through the built binary: a server on a loopback port and clients
 //! that reach it with their own tokens.
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -43,23 +45,22 @@ fn finish(mut c: Command) -> Made<(i32, Value)> {
 
 impl Fixture {
     fn new(label: &str) -> Made<Self> {
-        Self::with_server_path(label, None)
+        Self::with_server_path(label, false)
     }
 
     /// A ledger host with no `gh` on its PATH, as the owner's server has none.
     fn without_gh(label: &str) -> Made<Self> {
-        let root =
-            std::env::temp_dir().join(format!("stenio-remote-{}-{label}", std::process::id()));
-        Self::with_server_path(label, Some(root.join("server-path")))
+        Self::with_server_path(label, true)
     }
 
-    fn with_server_path(label: &str, server_path: Option<PathBuf>) -> Made<Self> {
+    fn with_server_path(label: &str, without_gh: bool) -> Made<Self> {
         let root =
-            std::env::temp_dir().join(format!("stenio-remote-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-remote-{label}")).expect("scratch directory");
         let gov = root.join("vault/governance");
         fs::create_dir_all(&gov)?;
         fs::create_dir_all(root.join("home"))?;
+        // Inside the fixture root, so the one `Drop` removes it with the rest.
+        let server_path = without_gh.then(|| root.join("server-path"));
         if let Some(path) = &server_path {
             fs::create_dir_all(path)?;
         }

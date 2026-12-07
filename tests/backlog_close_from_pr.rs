@@ -3,6 +3,9 @@
 //! that cites the merge commit; an unproved row stays open and says why; a body that cites
 //! nothing does nothing; a drifted archive is refused until the owner adopts it.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -38,8 +41,7 @@ impl Drop for Place {
 impl Place {
     fn new(label: &str) -> Self {
         let root =
-            std::env::temp_dir().join(format!("stenio-close-pr-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-close-pr-{label}")).expect("scratch directory");
         for dir in ["home", "bin", "governance"] {
             fs::create_dir_all(root.join(dir)).expect("fixture directory");
         }

@@ -135,10 +135,8 @@ fn literal_cases(dir: &Path) -> Option<(bool, bool)> {
 }
 
 pub fn self_test_cases() -> Vec<(String, bool)> {
-    let dir = std::env::temp_dir().join(format!("stenio-sentinel-selftest-{}", std::process::id()));
-    let literals = std::fs::create_dir_all(&dir)
-        .ok()
-        .and_then(|()| literal_cases(&dir));
+    let dir = crate::scratch::scratch_path("stenio-sentinel-selftest");
+    let literals = literal_cases(&dir);
     let removed = std::fs::remove_dir_all(&dir).is_ok();
     let (new_literal, ratchet) = literals.unwrap_or((false, false));
     let slow = probe::run("sleep", &["5"], Duration::from_millis(100));

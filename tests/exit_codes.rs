@@ -1,5 +1,8 @@
 //! GB-306 (5.0.0): a run with at least one ERROR exits non-zero without `--strict`.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -16,8 +19,8 @@ impl Drop for Tree {
 
 impl Tree {
     fn new(label: &str, source: &str) -> std::io::Result<Self> {
-        let root = std::env::temp_dir().join(format!("stenio-exit-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root =
+            scratch::scratch_dir(&format!("stenio-exit-{label}")).expect("scratch directory");
         fs::create_dir_all(root.join("src"))?;
         fs::write(root.join("src/a.rs"), source)?;
         Ok(Tree(root))

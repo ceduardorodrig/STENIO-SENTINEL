@@ -55,9 +55,8 @@ fn code<T>(result: HubResult<T>) -> &'static str {
 }
 
 fn fresh(label: &str) -> (Store, String, std::path::PathBuf) {
-    let dir =
-        std::env::temp_dir().join(format!("stenio-owner-test-{}-{label}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::scratch::scratch_dir(&format!("stenio-owner-test-{label}"))
+        .expect("scratch directory");
     let mut store = Store::open(&dir.join("hub.db")).expect("ledger");
     let join = Join {
         harness: "t".to_string(),

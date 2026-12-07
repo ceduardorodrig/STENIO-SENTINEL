@@ -3,6 +3,9 @@
 //! address (which the sandbox would reach directly). Both are checked against the real binary,
 //! so a change that moves the refusal after bubblewrap fails here as well.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,8 +17,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str) -> Self {
         let root =
-            std::env::temp_dir().join(format!("stenio-run-net-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-run-net-{name}")).expect("scratch directory");
         assert!(std::fs::create_dir_all(&root).is_ok());
         Scratch(root)
     }
@@ -29,10 +31,8 @@ impl Scratch {
     }
 
     fn home(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("stenio-run-net-home-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        assert!(std::fs::create_dir_all(&home).is_ok());
+        let home = scratch::scratch_dir(&format!("stenio-run-net-home-{name}"))
+            .expect("scratch directory");
         Scratch(home)
     }
 }

@@ -4,7 +4,7 @@
 
 use chrono::{NaiveDateTime, Utc};
 use serde_json::{Value, json};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::store::{self, Store};
@@ -80,15 +80,8 @@ fn shrink_warning(previous: Option<usize>, current: usize) -> Option<Value> {
 /// audit report with the event export. The backup folder itself may be synchronised or remote,
 /// where a ledger is never opened.
 fn restore_test(snapshot: &Path) -> HubResult<(Value, String)> {
-    let scratch = std::env::temp_dir().join(format!(
-        "stenio-restore-test-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_micros()
-    ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&scratch)
-        .map_err(|e| io("create", &scratch, e))?;
+    let scratch = crate::scratch::scratch_dir("stenio-restore-test")
+        .map_err(|e| HubError::Store(format!("cannot create the restore scratch: {e}")))?;
     let result = (|| {
         let copy = scratch.join("hub.db");
         std::fs::copy(snapshot, &copy).map_err(|e| io("restore", snapshot, e))?;
@@ -317,9 +310,7 @@ mod tests {
     /// that snapshot passed: a missing export means no comparison instead of a false alarm.
     #[test]
     fn the_previous_count_comes_from_the_export_beside_the_snapshot() {
-        let dir = std::env::temp_dir().join(format!("stenio-backup-guard-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
+        let dir = crate::scratch::scratch_dir("stenio-backup-guard").expect("scratch directory");
         let snapshot = dir.join("hub-20261204T000000000Z.db");
         std::fs::write(&snapshot, b"snapshot").expect("snapshot");
         assert_eq!(sibling_events(&snapshot), None);

@@ -791,8 +791,8 @@ mod tests {
     use super::*;
 
     fn fixture(tag: &str, files: &[(&str, &str)]) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("stenio-build-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root =
+            crate::scratch::scratch_dir(&format!("stenio-build-{tag}")).expect("scratch directory");
         for (name, body) in files {
             let file = root.join(name);
             if let Some(parent) = file.parent() {

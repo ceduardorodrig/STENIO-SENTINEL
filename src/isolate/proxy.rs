@@ -331,9 +331,7 @@ mod tests {
     /// second connection before it reaches the service.
     #[test]
     fn read_only_relay_forwards_a_read_and_refuses_a_write() -> std::io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("stenio-relay-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::scratch_dir("stenio-relay").expect("scratch directory");
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let target = listener.local_addr()?;
         let hits = Arc::new(AtomicUsize::new(0));

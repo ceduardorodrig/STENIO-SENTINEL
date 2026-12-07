@@ -2,6 +2,9 @@
 //! the configuration of that tree resolves the same way everywhere. `STENIO_TEST_BIN` points the
 //! suite at another build.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
@@ -22,9 +25,7 @@ impl Drop for Tree {
 
 impl Tree {
     fn new(label: &str) -> std::io::Result<Self> {
-        let root = std::env::temp_dir().join(format!("stenio-op-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root)?;
+        let root = scratch::scratch_dir(&format!("stenio-op-{label}")).expect("scratch directory");
         Ok(Self(root))
     }
 

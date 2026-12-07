@@ -1810,8 +1810,7 @@ hl-infer
 
     #[test]
     fn reads_the_data_file_from_the_repo_root_and_cleans_up() {
-        let root =
-            std::env::temp_dir().join(format!("stenio-gpu-consumers-{}", std::process::id()));
+        let root = crate::scratch::scratch_dir("stenio-gpu-consumers").expect("scratch directory");
         let dir = root.join("mnemocine/network");
         if fs::create_dir_all(&dir).is_err() {
             return; // no writable temp dir in this environment: nothing to verify

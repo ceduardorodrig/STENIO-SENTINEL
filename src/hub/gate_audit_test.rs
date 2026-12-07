@@ -35,31 +35,12 @@ fn at() -> String {
     )
 }
 
-/// A directory no other process can be holding. The name carries the pid, the counter and the
-/// clock, and it is created with `create_dir`: an agent's sandboxes all report pid 1, so a name
-/// built on the pid alone hands two test processes the same record and the same ledger, and the
-/// chains of one get read as the broken chain of the other.
+/// A directory no other process can be holding: `crate::scratch` makes the name from the clock
+/// and a counter and creates it with `create_dir`, so a name already taken is skipped. An agent's
+/// sandboxes all report pid 1, so a name built on the pid alone hands two test processes the same
+/// record and the same ledger, and the chains of one get read as the broken chain of the other.
 fn private_dir() -> PathBuf {
-    let root = std::env::temp_dir();
-    std::fs::create_dir_all(&root).expect("the scratch root");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    for _ in 0..64 {
-        let name = format!(
-            "stenio-gate-audit-{}-{}-{nanos}",
-            std::process::id(),
-            COUNT.fetch_add(1, Ordering::SeqCst)
-        );
-        let dir = root.join(name);
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return dir,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => panic!("a private scratch dir: {e}"),
-        }
-    }
-    panic!("a private scratch dir: 64 names were all taken");
+    crate::scratch::scratch_dir("stenio-gate-audit").expect("a private scratch dir")
 }
 
 /// One local line, written the way the gate writes it: the chain field, the anchor, the hash last.
@@ -92,7 +73,6 @@ fn write_line(
     Ok((path, entry))
 }
 
-static COUNT: AtomicU32 = AtomicU32::new(0);
 static CLOCK: AtomicU32 = AtomicU32::new(0);
 
 struct Fixture {

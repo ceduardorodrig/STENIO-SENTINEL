@@ -3,6 +3,9 @@
 //! instead of findings. The binary is exercised end to end, because the rule has to survive the
 //! pipeline's filters (`--only`, `--tag`) to be worth anything.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -19,12 +22,8 @@ impl Tree {
     fn new(label: &str, files: &[(&str, &str)]) -> std::io::Result<Self> {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "stenio-build-paths-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root)?;
+        let root = scratch::scratch_dir(&format!("stenio-build-paths-{label}-{n}"))
+            .expect("scratch directory");
         let tree = Self(root);
         for (name, body) in files {
             tree.put(name, body)?;

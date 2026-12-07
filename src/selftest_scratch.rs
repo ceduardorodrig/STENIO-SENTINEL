@@ -176,9 +176,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn test_tree(tag: &str) -> io::Result<PathBuf> {
-        let dir = env::temp_dir().join(format!("{PREFIX}case-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::scratch_dir(&format!("{PREFIX}case-{tag}"))?;
         Ok(dir)
     }
 

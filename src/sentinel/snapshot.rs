@@ -264,7 +264,11 @@ pub fn write(dir: &Path, snapshot: &Snapshot) -> Result<PathBuf, String> {
     let body = super::scrub::json(document).to_string();
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("{}.json", snapshot.host));
-    let part = dir.join(format!(".{}.{}.part", snapshot.host, std::process::id()));
+    let part = dir.join(format!(
+        ".{}.{}.part",
+        snapshot.host,
+        crate::scratch::nonce()
+    ));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

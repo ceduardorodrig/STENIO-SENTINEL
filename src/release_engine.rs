@@ -809,7 +809,7 @@ fn check_install(r: &dyn Runner, a: &RelArgs, version: &str) -> Line {
     }
     // Write next to the target and rename: a running binary cannot be overwritten in place
     // (ETXTBSY), and the rename swaps the inode atomically.
-    let tmp = dir.join(format!(".stenio.new.{}", std::process::id()));
+    let tmp = dir.join(format!(".stenio.new.{}", crate::scratch::nonce()));
     let written = std::fs::copy(&fresh, &tmp).and_then(|_| std::fs::rename(&tmp, &installed));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -1378,7 +1378,7 @@ fn fd_prev_count(dir: &Path) -> usize {
 /// A throwaway repo/install tree, so the install step copies real files it owns.
 fn fixture_tree(old: &str, new: &str) -> (RelArgs, PathBuf) {
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!("stenio-releng-{}-{n}", std::process::id()));
+    let root = crate::scratch::scratch_path(&format!("stenio-releng-{n}"));
     let repo = root.join("repo");
     let install = root.join("install");
     let _ = std::fs::create_dir_all(repo.join("target/release"));

@@ -1,6 +1,9 @@
 //! Findings of an outside review of the command gate. Every command here is only text handed to
 //! `stenio gate`; nothing in it is executed.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,9 +15,7 @@ struct Home(PathBuf);
 
 impl Home {
     fn new(label: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!("stenio-gr-{}-{label}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temporary home");
+        let dir = scratch::scratch_dir(&format!("stenio-gr-{label}")).expect("scratch directory");
         Home(dir)
     }
 

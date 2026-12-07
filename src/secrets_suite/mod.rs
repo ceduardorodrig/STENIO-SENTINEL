@@ -120,9 +120,7 @@ pub(crate) fn violation(
 
 /// Throw-away fixture tree for the self tests.
 pub(crate) fn fixture(tag: &str, files: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("stenio-ss-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = crate::scratch::scratch_path(&format!("stenio-ss-{tag}"));
     for (name, body) in files {
         let p = dir.join(name);
         if let Some(parent) = p.parent() {

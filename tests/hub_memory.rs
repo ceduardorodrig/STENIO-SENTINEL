@@ -1,6 +1,9 @@
 //! Shared memory and model routing through the built binary: command line, join, guide and stdio
 //! MCP, against a throwaway vault and ledger.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -20,8 +23,7 @@ impl Drop for Fixture {
 impl Fixture {
     fn new(label: &str) -> std::io::Result<Self> {
         let root =
-            std::env::temp_dir().join(format!("stenio-memory-it-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-memory-it-{label}")).expect("scratch directory");
         let gov = root.join("vault/governance");
         fs::create_dir_all(&gov)?;
         fs::create_dir_all(root.join("home"))?;

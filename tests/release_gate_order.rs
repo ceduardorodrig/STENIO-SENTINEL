@@ -7,6 +7,9 @@
 //! decides — including the `version` line — while origin carries no tag at all. These cases pin
 //! that property, so a later change to the git checks cannot quietly reintroduce the ordering.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -47,8 +50,7 @@ fn git(dir: &Path, args: &[&str]) -> bool {
 /// A release-ready repository: one app, one commit on `main` pushed to a bare origin, and (when
 /// `tag` is set) the release tag created **locally only**.
 fn fixture(label: &str, version: &str, tag: bool) -> Option<Repo> {
-    let base = std::env::temp_dir().join(format!("stenio-gate-{}-{label}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let base = scratch::scratch_dir(&format!("stenio-gate-{label}")).expect("scratch directory");
     let (work, origin) = (base.join("work"), base.join("origin.git"));
     fs::create_dir_all(work.join("miracena")).ok()?;
     fs::create_dir_all(&origin).ok()?;

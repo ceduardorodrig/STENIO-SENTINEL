@@ -1,6 +1,9 @@
 //! GB-522: a blind diff-review (Goldfish) receipt binds a pull request, its exact head and the
 //! diff the reviewer read. This exercises the stage through the built binary.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -28,8 +31,7 @@ fn config_head() -> &'static str {
 impl Fixture {
     fn new(label: &str) -> std::io::Result<Self> {
         let root =
-            std::env::temp_dir().join(format!("stenio-review-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-review-{label}")).expect("scratch directory");
         fs::create_dir_all(root.join("home"))?;
         fs::create_dir_all(root.join("state"))?;
         fs::write(root.join("hub.toml"), config_head())?;

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Dispatcher, Harness, IsolationRunner, Runner, Session, Settings, proven, stop};
 use crate::hub::store::Store;
-use crate::hub::{ledger, mcp, now_ms};
+use crate::hub::{ledger, mcp};
 
 const GOOD_PROBE: &str = "probe: 40 passed, 0 failed, complete: true";
 
@@ -85,10 +85,8 @@ struct Seen {
 }
 
 fn run(label: &str, case: &Case) -> Result<Seen, String> {
-    let dir = Scratch(std::env::temp_dir().join(format!(
-        "stenio-dispatch-selftest-{}-{label}-{}",
-        std::process::id(),
-        now_ms()
+    let dir = Scratch(crate::scratch::scratch_path(&format!(
+        "stenio-dispatch-selftest-{label}"
     )));
     let root = &dir.0;
     let queue = root.join("governance");
@@ -209,10 +207,8 @@ fn run(label: &str, case: &Case) -> Result<Seen, String> {
 /// The real runner against stand-ins for the engine binary; only `run probe` answers.
 fn probe_of(label: &str, body: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    let dir = Scratch(std::env::temp_dir().join(format!(
-        "stenio-dispatch-probe-{}-{label}-{}",
-        std::process::id(),
-        now_ms()
+    let dir = Scratch(crate::scratch::scratch_path(&format!(
+        "stenio-dispatch-probe-{label}"
     )));
     let engine = dir.0.join("engine");
     let script = format!("#!/bin/sh\n[ \"$1 $2\" = 'run probe' ] || exit 2\n{body}\n");

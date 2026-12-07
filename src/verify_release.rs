@@ -1297,11 +1297,7 @@ const HOST_COMPOSE_DRIFT: &str =
 /// runner (CI, 2026-12-05). The file is ~100 bytes in the system temp directory.
 fn compose_fixture(text: &str) -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
-    let path = PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("stenio-vr-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        dir.join("compose.yml")
-    });
+    let path = PATH.get_or_init(|| crate::scratch::scratch_path("stenio-vr").join("compose.yml"));
     let _ = std::fs::write(path, text);
     path.clone()
 }
@@ -1331,7 +1327,7 @@ fn fixture_opts() -> Opts {
         wait_secs: 0,
         site: "frontend".into(),
         dir: "/srv/acme".into(),
-        repo: std::env::temp_dir().join(format!("stenio-vr-{}", std::process::id())),
+        repo: crate::scratch::scratch_path("stenio-vr-repo"),
         public_url: Some("https://public.example.com".into()),
         repo_compose: Some(compose_fixture(REPO_COMPOSE)),
         host_compose: "compose.yml".into(),

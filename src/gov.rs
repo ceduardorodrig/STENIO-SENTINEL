@@ -576,9 +576,8 @@ This repo follows agent-conventions.md.
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or_default();
-        let dir =
-            std::env::temp_dir().join(format!("stenio-gb541-{tag}-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::scratch_dir(&format!("stenio-gb541-{tag}-{nanos}"))
+            .expect("scratch directory");
         dir
     }
 

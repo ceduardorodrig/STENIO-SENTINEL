@@ -3,6 +3,9 @@
 //! invalidates the approval until it is approved again. A review receipt records its stage and
 //! verdict.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -55,8 +58,8 @@ impl Fixture {
     /// A vault with a routine row (GB-001) and one explicitly marked large/risky row (GB-007),
     /// plus its own ledger and git history for receipt trees.
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!("stenio-spec-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root =
+            scratch::scratch_dir(&format!("stenio-spec-{label}")).expect("scratch directory");
         let gov = root.join("vault/governance");
         fs::create_dir_all(gov.join("specs"))?;
         fs::create_dir_all(root.join("home"))?;

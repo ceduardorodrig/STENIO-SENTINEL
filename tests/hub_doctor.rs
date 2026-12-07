@@ -1,6 +1,9 @@
 //! `stenio hub doctor` against a real binary: the wrong key is named, the token file's mode is
 //! reported without its content, and a rejected credential is not confused with an absent server.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
@@ -26,8 +29,7 @@ impl Drop for Fixture {
 impl Fixture {
     fn new(label: &str) -> Made<Self> {
         let root =
-            std::env::temp_dir().join(format!("stenio-doctor-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-doctor-{label}")).expect("scratch directory");
         fs::create_dir_all(root.join("home/.config/stenio"))?;
         Ok(Self { root })
     }

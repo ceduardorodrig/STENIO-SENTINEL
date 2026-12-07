@@ -3,6 +3,9 @@
 //! writing when a fourth tracked file still names the old version, and does nothing the second
 //! time the same version is asked for.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -60,11 +63,8 @@ fn action(version: &str) -> String {
 
 /// A checkout with the three files at `version` and one commit on `main`.
 fn fixture(label: &str, version: &str) -> Option<Fixture> {
-    let base = std::env::temp_dir().join(format!(
-        "stenio-release-bump-{}-{label}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
+    let base =
+        scratch::scratch_dir(&format!("stenio-release-bump-{label}")).expect("scratch directory");
     let work = base.join("work");
     fs::create_dir_all(work.join(".github/actions/stenio-check")).ok()?;
     fs::write(base.join("gitconfig"), "[commit]\n gpgsign = false\n").ok()?;

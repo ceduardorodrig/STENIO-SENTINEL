@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn test_reads_installer_maps() {
-        let dir = std::env::temp_dir().join("stenio-tools-test-nested");
+        let dir = crate::scratch::scratch_path("stenio-tools-test-nested");
         let scripts = dir.join("provisioning/scripts");
         let _ = fs::create_dir_all(&scripts);
         let _ = fs::write(
@@ -395,7 +395,7 @@ mod tests {
     fn test_discovers_flat_layout() {
         // The catalog must be found regardless of the directory layout
         // (e.g. a dedicated repository with `scripts/` at the root).
-        let dir = std::env::temp_dir().join("stenio-tools-test-flat");
+        let dir = crate::scratch::scratch_path("stenio-tools-test-flat");
         let scripts = dir.join("scripts");
         let _ = fs::create_dir_all(&scripts);
         let _ = fs::write(

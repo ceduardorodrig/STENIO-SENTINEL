@@ -423,12 +423,12 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     // A second home, so that the probe can declare one endpoint without touching the owner's
     // `~/.config/stenio/run.toml`. The plain runs keep the real home: its secrets are the ones
     // that must stay unseen.
-    let home = std::env::temp_dir().join(format!("stenio-probe-home-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
+    let home = crate::scratch::scratch_dir("stenio-probe-home")
+        .map_err(|e| format!("cannot create the probe home: {e}"))?;
     // Under the cache directory, which exists on every host and is not a closed tree.
     let real_root = real
         .join(".cache/stenio-probe")
-        .join(std::process::id().to_string());
+        .join(crate::scratch::nonce());
     let declared_root = home.join(".cache/stenio-probe");
     for root in [&real_root, &declared_root] {
         canaries(root).map_err(|e| format!("cannot create the canaries: {e}"))?;

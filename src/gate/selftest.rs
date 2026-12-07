@@ -428,10 +428,7 @@ fn payload_rules(policy: &policy::Policy, payload: &Value) -> Vec<&'static str> 
 }
 
 fn scratch(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("stenio-gate-{}-{label}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    crate::scratch::scratch_path(&format!("stenio-gate-{label}"))
 }
 
 /// GB-475 and GB-476: a queue file with an id table, and a host exclusion.

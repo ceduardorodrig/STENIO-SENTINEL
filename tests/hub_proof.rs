@@ -1,5 +1,8 @@
 //! GB-354 (replay receipts) and GB-355 (text hygiene) through the built binary.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -35,8 +38,7 @@ fn row(n: usize) -> String {
 impl Fixture {
     /// A temporary vault with the queue rows GB-001 to GB-006 and its own ledger.
     fn new(label: &str) -> std::io::Result<Self> {
-        let root = std::env::temp_dir().join(format!("stenio-hub-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = scratch::scratch_dir(&format!("stenio-hub-{label}")).expect("scratch directory");
         let gov = root.join("vault/governance");
         fs::create_dir_all(&gov)?;
         fs::create_dir_all(root.join("home"))?;

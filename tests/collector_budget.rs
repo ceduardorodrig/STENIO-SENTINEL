@@ -6,6 +6,9 @@
 //! its ceiling and a unit above it, plus a container above its memory ceiling and a collector that
 //! runs with no row at all.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,12 +16,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "stenio-collector-budget-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(std::fs::create_dir_all(&root).is_ok());
+        let root = scratch::scratch_dir(&format!("stenio-collector-budget-{name}"))
+            .expect("scratch directory");
         Scratch(root)
     }
 

@@ -29,8 +29,8 @@ impl Drop for Dir {
 }
 
 fn dir(label: &str) -> Dir {
-    let path = std::env::temp_dir().join(format!("stenio-memory-{}-{label}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
+    let path =
+        crate::scratch::scratch_dir(&format!("stenio-memory-{label}")).expect("scratch directory");
     Dir(path)
 }
 

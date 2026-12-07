@@ -71,6 +71,9 @@ mod rollout;
 mod rule;
 #[cfg(test)]
 mod rule_fixtures;
+mod scratch;
+#[cfg(test)]
+mod scratch_cases;
 mod secrets_guard;
 mod secrets_suite;
 mod selectors;
@@ -1379,8 +1382,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
 
     // ── Missing i18n Key Test (FRONT-I18N-MISSING-KEY) ─────────────────────
     total += 1;
-    let temp_base =
-        std::env::temp_dir().join(format!("stenio_i18n_fixture_{}", std::process::id()));
+    let temp_base = crate::scratch::scratch_dir("stenio_i18n_fixture").expect("scratch directory");
     let mock_locales = temp_base.join("src/i18n/locales/pt-br");
     let _ = std::fs::create_dir_all(&mock_locales);
     let mock_json = mock_locales.join("arandu.json");

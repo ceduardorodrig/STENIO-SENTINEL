@@ -726,7 +726,7 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     let id = format!(
         "{}-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%S"),
-        std::process::id()
+        crate::scratch::nonce()
     );
     let prepared = prepare(args, &id)?;
     let state = prepared.state.clone();

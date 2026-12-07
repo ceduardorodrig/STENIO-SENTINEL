@@ -1,6 +1,9 @@
 //! The engine defects of the acceptance rehearsal of 2026-11-28 (GB-422, GB-416, GB-417,
 //! GB-420), through the built binary and its own temporary ledger.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -20,8 +23,7 @@ impl Drop for Fixture {
 impl Fixture {
     fn new(label: &str) -> Made<Self> {
         let root =
-            std::env::temp_dir().join(format!("stenio-rehearsal-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-rehearsal-{label}")).expect("scratch directory");
         let gov = root.join("vault/governance");
         fs::create_dir_all(&gov)?;
         fs::create_dir_all(root.join("home"))?;

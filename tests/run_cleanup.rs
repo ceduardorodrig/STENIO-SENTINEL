@@ -6,6 +6,9 @@
 //! `--`. The command claims a `repo:` through the broker, exactly as an agent would before a merge,
 //! and then sleeps until `--timeout` kills it.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -48,8 +51,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str) -> Self {
         let root =
-            std::env::temp_dir().join(format!("stenio-run-cleanup-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-run-cleanup-{name}")).expect("scratch directory");
         assert!(fs::create_dir_all(&root).is_ok());
         Scratch(root)
     }

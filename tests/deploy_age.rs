@@ -1,6 +1,9 @@
 //! GB-324: a build older than the one production serves is neither advised nor deployed. The
 //! remote tools are stand-ins on `PATH`, so nothing leaves this machine.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -30,8 +33,7 @@ fn set_time(file: &Path, secs: u64) -> std::io::Result<()> {
 
 /// A frontend whose `dist` was built at `built`, and a production answering `headers`.
 fn tree(label: &str, built: u64, headers: &str) -> std::io::Result<Tree> {
-    let root = std::env::temp_dir().join(format!("stenio-deploy-{}-{label}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = scratch::scratch_dir(&format!("stenio-deploy-{label}")).expect("scratch directory");
     let fe = root.join("app/frontend-v2");
     fs::create_dir_all(fe.join("dist"))?;
     fs::create_dir_all(fe.join("src"))?;

@@ -425,8 +425,7 @@ fn net_cases() -> Vec<(&'static str, bool)> {
     // The network profile of a run: the infrastructure one needs the ledger and a row that is
     // still open in the active queue; a missing, closed or unknown row stays closed.
     let grants = (|| -> std::io::Result<bool> {
-        let root = std::env::temp_dir().join(format!("stenio-net-grant-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::scratch_dir("stenio-net-grant")?;
         let head = "| ID | Item | Ref | Sev | State | Origin | Recurrence |\n\
                     |---|---|---|---|---|---|---|\n";
         let files = [
@@ -648,7 +647,7 @@ fn home_cases() -> Vec<(&'static str, bool)> {
             .iter()
             .all(|d| l.refusal(&Path::new(HOME).join(d).join("x")).is_some())
     });
-    let root = std::env::temp_dir().join(format!("stenio-isolate-home-{}", std::process::id()));
+    let root = crate::scratch::scratch_path("stenio-isolate-home");
     let made = std::fs::create_dir_all(root.join("a"));
     let plain = plain_below(&root, &root.join("a/settings.json"));
     let linked = std::os::unix::fs::symlink("/srv/x", root.join("a/settings.json"))
@@ -670,7 +669,7 @@ fn home_cases() -> Vec<(&'static str, bool)> {
 
 /// A temporary checkout skeleton: self-contained until it borrows objects.
 fn tree_cases() -> Vec<(&'static str, bool)> {
-    let root = std::env::temp_dir().join(format!("stenio-isolate-{}", std::process::id()));
+    let root = crate::scratch::scratch_path("stenio-isolate");
     let git = root.join(".git");
     let made = ["objects/info", "refs", "hooks"]
         .iter()

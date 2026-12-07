@@ -4,6 +4,9 @@
 //! Python, while a loose `.py` in a Rust repository and a `.py` outside the app package still
 //! fail. `--scope frappe` keeps its own verdict.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -27,9 +30,7 @@ impl Drop for Tree {
 
 impl Tree {
     fn new(label: &str) -> Fallible<Self> {
-        let root = std::env::temp_dir().join(format!("stenio-fp-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root)?;
+        let root = scratch::scratch_dir(&format!("stenio-fp-{label}")).expect("scratch directory");
         Ok(Self(root))
     }
 

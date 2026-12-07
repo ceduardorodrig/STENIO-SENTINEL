@@ -1,6 +1,9 @@
 //! `stenio gate hook` as a harness runs it: payload on stdin, decision by exit code or JSON.
 //! Every command here is only text in a payload; nothing is executed.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -9,9 +12,7 @@ struct Home(PathBuf);
 
 impl Home {
     fn new(label: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!("stenio-gt-{}-{label}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temporary home");
+        let dir = scratch::scratch_dir(&format!("stenio-gt-{label}")).expect("scratch directory");
         Home(dir)
     }
 

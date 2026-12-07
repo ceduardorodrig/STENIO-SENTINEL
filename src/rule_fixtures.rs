@@ -350,11 +350,10 @@ fn plant(root: &Path, case: &Case, content: &str) -> Result<(), String> {
 }
 
 fn reported(case: &Case, content: &str, label: &str) -> Result<bool, String> {
-    let root = Tree(std::env::temp_dir().join(format!(
-        "stenio-rule-{}-{}-{label}",
-        std::process::id(),
-        case.id
-    )));
+    let root = Tree(
+        crate::scratch::scratch_dir(&format!("stenio-rule-{}-{label}", case.id))
+            .map_err(|e| format!("cannot create the rule fixture: {e}"))?,
+    );
     plant(&root.0, case, content)?;
     let request = Request {
         path: root.0.clone(),
@@ -417,11 +416,10 @@ fn the_gate_reports_what_the_scan_reports_on_every_fixture() -> Result<(), Strin
         if case.how == How::Staged {
             return Ok(wrong);
         }
-        let root = Tree(std::env::temp_dir().join(format!(
-            "stenio-parity-{}-{}",
-            std::process::id(),
-            case.id
-        )));
+        let root = Tree(
+            crate::scratch::scratch_dir(&format!("stenio-parity-{}", case.id))
+                .map_err(|e| format!("cannot create the parity fixture: {e}"))?,
+        );
         plant(&root.0, case, &case.bad)?;
         let own = match case.how {
             How::Scan(scope) => scope,

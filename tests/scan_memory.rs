@@ -1,6 +1,9 @@
 //! GB-403: a large binary file no rule reads is not loaded. Alone in its test binary, because the
 //! peak memory of children is a figure of the whole process.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::process::Command;
 
@@ -11,9 +14,7 @@ const LIMIT_KB: i64 = 128 * 1024;
 
 #[test]
 fn a_large_binary_file_does_not_enter_memory() -> Fallible {
-    let dir = std::env::temp_dir().join(format!("stenio-memory-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    let dir = scratch::scratch_dir("stenio-memory").expect("scratch directory");
     // Sparse: it takes no disk space.
     fs::File::create(dir.join("archive.tar.gz"))?.set_len(FILE_BYTES)?;
     fs::write(dir.join("a.rs"), "fn a() {}\n")?;

@@ -121,13 +121,12 @@ pub fn ssh_entry(name: &str, key: &PrivateKey, extra: &str) -> HubResult<String>
 impl Fixture {
     pub fn new() -> HubResult<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "stenio-grant-{}-{}-{}",
-            std::process::id(),
+        let dir = crate::scratch::scratch_dir(&format!(
+            "stenio-grant-{}-{}",
             now_ms(),
             NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&dir).map_err(io)?;
+        ))
+        .map_err(io)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
         let mut fixture = Fixture {
             dir,
@@ -146,7 +145,7 @@ impl Fixture {
                 harness: "test".to_string(),
                 account: Some("test".to_string()),
                 // Bound to no harness session of the machine that runs the test.
-                session: Some(format!("fixture-{}", std::process::id())),
+                session: Some(format!("fixture-{}", crate::scratch::nonce())),
                 ..Default::default()
             },
         )?;

@@ -258,11 +258,8 @@ fn push_quota(server: &Remote, cfg: &Config, account: Option<&str>) -> HubResult
     if policy.source.is_empty() {
         return Ok(json!({"ok": true, "refreshed": {}}));
     }
-    let scratch = std::env::temp_dir().join(format!(
-        "stenio-quota-{}-{}",
-        std::process::id(),
-        super::now_ms()
-    ));
+    let scratch = crate::scratch::scratch_dir("stenio-quota")
+        .map_err(|e| HubError::Store(format!("cannot create the quota scratch: {e}")))?;
     let result = (|| {
         let mut store = Store::open(&scratch.join("hub.db"))?;
         let report = quota::refresh(&mut store, &policy)?;
