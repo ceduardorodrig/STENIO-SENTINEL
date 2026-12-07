@@ -6,6 +6,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     "acl",
     "backlog",
     "binary-parity",
+    "catalogue",
     "compare-engines",
     "config",
     "digest",
@@ -39,6 +40,7 @@ Usage: stenio backlog [--path <vault>] [--search <term>]
        stenio backlog note <id> --note <text> [--date D] [--dry-run]
        stenio backlog note --repair-dates [--dry-run]
        stenio backlog repair-text <id> --queue <GB|HB|MB|SB> --text <English> [--dry-run]
+       stenio backlog reopen <ids> --why <evidence> [--file batch.tsv] [--dry-run]
        stenio backlog set-state <id> --state open|in-progress|blocked --note <why> [--dry-run]
        stenio backlog verify [--queue <P>]
        stenio backlog drift [--queue <P>] [--json]

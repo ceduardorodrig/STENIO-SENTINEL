@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::resource;
-use super::store::{NewEvent, Store, append};
+use super::store::Store;
 use super::{HubError, HubResult};
 
 /// The event recorded when the spec is first written.
@@ -165,20 +165,14 @@ pub fn record(store: &mut Store, worker: &str, kind: &str, payload: &Value) -> H
         ));
     }
     let name = format!("row:{id}");
-    store.write(|tx| {
-        super::ledger::worker(tx, worker)?;
-        append(
-            tx,
-            NewEvent {
-                worker,
-                run: None,
-                kind,
-                resource: &name,
-                payload: payload.clone(),
-            },
-        )?;
-        Ok(())
-    })
+    super::store::write_event(
+        store,
+        |tx| super::ledger::worker(tx, worker).map(|_| ()),
+        worker,
+        kind,
+        &name,
+        payload,
+    )
 }
 
 /// The newest event of `kind` for `row`.
