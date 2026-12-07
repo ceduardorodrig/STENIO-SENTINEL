@@ -1,9 +1,9 @@
 //! Every rule id the engine can emit, used to refuse an unknown `--only`. The test below reads
 //! the engine sources and fails when an id literal is missing here (or listed and gone).
 
-/// Id-shaped literals of the sources that name no rule.
-#[cfg(test)]
-const NOT_RULES: &str = r"^(GB-[0-9]+|HB-[0-9]+|MB-[0-9]+|SB-[0-9]+|XX-[0-9]+|MEM-[0-9]+|AGE-SECRET-KEY-1|YYYY-MM-DD|PF-1|UTF-8|HDMI-A-4|TS-OK|NO-ROW|NEW-RULE|X-RULE|MIRACENA-X|SEC-CUSTOM-X|SUMAENIMA-HUB|STENIO-SENTINEL|WITH-SMOOTH-MOTION|DOCKER-FORWARD|HMAC-SHA256|TEXT-ONLY|NO-KANBAN-BOARD-FIXTURE|LOG-EN|SWEEP-OWNERS|GH-SWEEP-OWNERS|VERIFY-HOST-NAME)$";
+/// Id-shaped literals of the sources that name no rule. The pre-commit catalogue check reads it
+/// too, so a fixture cannot enter `IDS` by passing through this list.
+pub(crate) const NOT_RULES: &str = r"^(GB-[0-9]+|HB-[0-9]+|MB-[0-9]+|SB-[0-9]+|XX-[0-9]+|MEM-[0-9]+|AGE-SECRET-KEY-1|YYYY-MM-DD|PF-1|UTF-8|HDMI-A-4|TS-OK|NO-ROW|NEW-RULE|X-RULE|MIRACENA-X|SEC-CUSTOM-X|SUMAENIMA-HUB|STENIO-SENTINEL|WITH-SMOOTH-MOTION|DOCKER-FORWARD|HMAC-SHA256|TEXT-ONLY|NO-KANBAN-BOARD-FIXTURE|LOG-EN|SWEEP-OWNERS|GH-SWEEP-OWNERS|VERIFY-HOST-NAME)$";
 
 pub const IDS: &[&str] = &[
     "SEC-BAN-CTRANSLATE2",

@@ -6,6 +6,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     "acl",
     "backlog",
     "binary-parity",
+    "catalogue",
     "compare-engines",
     "config",
     "digest",
