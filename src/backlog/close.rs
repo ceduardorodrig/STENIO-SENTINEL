@@ -32,6 +32,8 @@ pub struct CloseItem {
     pub state: String,
     /// How it was resolved (or why it was discarded).
     pub note: String,
+    /// Who proved it, when the ledger says: the reviewer and the hand-back it reviewed.
+    pub proof: Option<String>,
 }
 
 /// A computed file change: the row operations, never a document to overwrite.
@@ -146,6 +148,13 @@ fn archive_row(
             .cloned()
     };
     let note = clean_note(&item.note);
+    let proof = item
+        .proof
+        .as_deref()
+        .map(clean_note)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(" Proof: {p}."))
+        .unwrap_or_default();
     let origin = from(&["origin", "origem"]).unwrap_or_default();
     let out: Vec<String> = archive_header
         .iter()
@@ -161,7 +170,7 @@ fn archive_row(
                         text = format!("{text} Recurrence: {rec}.");
                     }
                 }
-                format!("{text} Closed {date} ({}): {note}.", item.state)
+                format!("{text} Closed {date} ({}): {note}.{proof}", item.state)
             }
             "ref" => from(&["ref"]).unwrap_or_default(),
             "sev" | "severity" | "severidade" => {
@@ -517,6 +526,7 @@ pub fn parse_batch(text: &str, default_state: &str) -> Result<Vec<CloseItem>, St
             id: id.to_string(),
             state: state.to_string(),
             note: note.to_string(),
+            proof: None,
         });
     }
     Ok(out)
@@ -538,6 +548,7 @@ fn collect_items(a: &CloseArgs) -> Result<Vec<CloseItem>, String> {
             id: id.clone(),
             state: a.state.clone(),
             note: note.clone(),
+            proof: None,
         }));
     }
     items
@@ -588,7 +599,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         .date
         .clone()
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
-    let items = match collect_items(&a) {
+    let mut items = match collect_items(&a) {
         Ok(items) => items,
         Err(e) => {
             eprintln!("{e}");
@@ -604,13 +615,19 @@ pub fn run_cli(argv: &[String]) -> i32 {
     prefixes.dedup();
     // GB-354: a recorded proof that the tree has left behind does not close a row.
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-    let unverified = match crate::hub::receipt::refuse_invalid(&ids) {
+    let gate = match crate::hub::receipt::refuse_invalid(&ids) {
         Ok(found) => found.unwrap_or_default(),
         Err(e) => {
             eprintln!("{e}");
             return e.exit_code();
         }
     };
+    // The archive names who proved the row and the hand-back it reviewed, read from the ledger and
+    // never from the note the caller wrote.
+    for item in &mut items {
+        item.proof = gate.proofs.get(&item.id).cloned();
+    }
+    let unverified = gate.unverified;
     // A queue another worker holds is said first.
     if let Err(e) = crate::hub::guard::guarded(&root, &prefixes, a.worker.as_deref(), true, || {
         Ok(((), crate::hub::guard::Written::default()))
