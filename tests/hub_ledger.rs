@@ -1493,3 +1493,78 @@ fn gb414_the_shipped_policy_refuses_only_an_exhausted_window() -> Fallible {
     );
     Ok(())
 }
+
+/// A19: a merge claim protects one pull request, not the repository. Two workers hold two
+/// different pull requests of the same repository at the same time; the second ask for one of
+/// them is refused `held`.
+#[test]
+fn a19_two_workers_hold_two_pull_request_claims_of_one_repository() -> Fallible {
+    let f = Fixture::new("merge-claims")?;
+    let (w1, w2, w3) = (f.join("claude")?, f.join("hermes")?, f.join("opencode")?);
+    let one = "merge:ceduardorodrig/stenio-sentinel#1";
+    let two = "merge:ceduardorodrig/stenio-sentinel#2";
+    let first = f.claim(&w1, one)?;
+    let second = f.claim(&w2, two)?;
+    assert!(first > 0 && second > 0);
+    let no = f.refused(&["claim", "--worker", &w3, one], "held")?;
+    assert_eq!(no["holder"], w1.as_str());
+    assert_eq!(no["resource"], one);
+    // Another spelling of the same pull request is the same claim.
+    f.refused(
+        &[
+            "claim",
+            "--worker",
+            &w3,
+            "merge:CeduardoRodrig/Stenio-Sentinel#001",
+        ],
+        "held",
+    )?;
+    // `hub status` says which unit each claim protects.
+    let status = f.ok(&["status"])?;
+    let items = status["items"].as_array().ok_or("no items")?;
+    let held = items
+        .iter()
+        .find(|i| i["resource"] == one)
+        .ok_or("the pull-request claim is not in status")?;
+    assert_eq!(held["claim_scope"], "pull_request");
+    assert_eq!(held["claim_target"], "ceduardorodrig/stenio-sentinel#1");
+    assert!(
+        held["claim_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("one pull request")),
+        "{held}"
+    );
+    Ok(())
+}
+
+/// A20: the repository-wide claim stays for what genuinely conflicts. It excludes every merge
+/// claim of that repository, a merge claim excludes it, and two repository claims still exclude
+/// each other (the tag cut path).
+#[test]
+fn a20_a_repository_claim_still_excludes_the_merges_of_that_repository() -> Fallible {
+    let f = Fixture::new("merge-repo-claim")?;
+    let (w1, w2) = (f.join("claude")?, f.join("hermes")?);
+    let repo = "repo:ceduardorodrig/stenio-sentinel";
+    let merge = "merge:ceduardorodrig/stenio-sentinel#7";
+    let fence = f.claim(&w1, repo)?;
+    let no = f.refused(&["claim", "--worker", &w2, merge], "held")?;
+    assert_eq!(no["resource"], repo);
+    // The repository claim is still shown as such, with what it waits on.
+    let status = f.ok(&["status"])?.to_string();
+    assert!(
+        status.contains("\"claim_scope\":\"repository\""),
+        "{status}"
+    );
+    assert!(status.contains("tag cut"), "{status}");
+    f.ok(&["release", "--worker", &w1, "--fence", &fence.to_string()])?;
+    // The merge claim now stands, and the repository-wide claim (a tag cut) waits for it.
+    let fence = f.claim(&w2, merge)?;
+    let no = f.refused(&["claim", "--worker", &w1, repo], "held")?;
+    assert_eq!(no["resource"], merge);
+    f.ok(&["release", "--worker", &w2, "--fence", &fence.to_string()])?;
+    // With both released, the old repository-wide claim is exclusive exactly as before.
+    let fence = f.claim(&w1, repo)?;
+    f.refused(&["claim", "--worker", &w2, repo], "held")?;
+    f.ok(&["release", "--worker", &w1, "--fence", &fence.to_string()])?;
+    Ok(())
+}

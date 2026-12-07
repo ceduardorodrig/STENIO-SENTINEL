@@ -47,7 +47,7 @@ fn host_form(ip: IpAddr) -> String {
 }
 
 /// The `Host` header without its port, keeping the brackets of an IPv6 literal.
-fn host_name(value: &str) -> &str {
+pub(crate) fn host_name(value: &str) -> &str {
     if value.starts_with('[') {
         return value.find(']').map_or(value, |end| &value[..=end]);
     }

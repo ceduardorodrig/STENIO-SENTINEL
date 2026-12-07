@@ -17,6 +17,7 @@ pub mod cli;
 pub mod config;
 pub mod digest;
 pub mod dispatch;
+pub mod doctor;
 pub mod exclusions;
 pub mod grant;
 pub mod grant_cli;
@@ -38,6 +39,7 @@ pub mod receipt;
 pub mod remote;
 pub mod resource;
 pub mod route;
+mod schema;
 mod selftest;
 pub mod server;
 pub mod signers;
@@ -45,6 +47,7 @@ pub mod skill;
 pub mod spec;
 pub mod store;
 pub mod view;
+pub mod wave_report;
 
 use serde_json::{Map, Value, json};
 
@@ -70,6 +73,9 @@ pub enum HubError {
     Usage(String),
     /// The ledger cannot be read or written, so nothing may be assumed (exit 3).
     Store(String),
+    /// The ledger asked for does not exist. An audit never creates what it was asked to check:
+    /// an empty file would say "nothing is wrong" while nothing was looked at (exit 3).
+    MissingStore(std::path::PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +115,7 @@ impl HubError {
         match self {
             HubError::Refused(_) => 1,
             HubError::Usage(_) => 2,
-            HubError::Store(_) => 3,
+            HubError::Store(_) | HubError::MissingStore(_) => 3,
         }
     }
 
@@ -118,6 +124,7 @@ impl HubError {
             HubError::Refused(r) => r.code,
             HubError::Usage(_) => "usage",
             HubError::Store(_) => "store_unavailable",
+            HubError::MissingStore(_) => "nothing_to_verify",
         }
     }
 
@@ -135,6 +142,11 @@ impl HubError {
                 "next": "stenio hub --help"}),
             HubError::Store(m) => json!({"ok": false, "code": "store_unavailable", "message": m,
                 "next": "claim nothing; check `stenio hub audit` and the database path"}),
+            HubError::MissingStore(path) => json!({"ok": false, "verdict": "UNKNOWN",
+                "code": "nothing_to_verify", "path": path.display().to_string(),
+                "message": format!("UNKNOWN: no ledger at {}: nothing to verify, and it was not created",
+                    path.display()),
+                "next": "run `stenio hub join` first, or audit the path you meant"}),
         }
     }
 }
@@ -147,6 +159,11 @@ impl std::fmt::Display for HubError {
             }
             HubError::Usage(m) => write!(f, "usage: {m}"),
             HubError::Store(m) => write!(f, "ledger unavailable: {m}"),
+            HubError::MissingStore(path) => write!(
+                f,
+                "UNKNOWN: no ledger at {}: nothing to verify, and it was not created",
+                path.display()
+            ),
         }
     }
 }

@@ -180,6 +180,24 @@ pub fn status(
             let mut item = claim.to_json();
             item["kind"] = json!("claim");
             item["harness"] = json!(ledger::worker(conn, &claim.holder)?.harness);
+            // Say which unit the claim protects, and what it excludes: a merge claim covers one
+            // pull request, while a repository claim covers the repository-wide operations.
+            if let Some((repo, pr)) = super::resource::merge_parts(&claim.resource) {
+                item["claim_scope"] = json!("pull_request");
+                item["claim_target"] = json!(format!("{repo}#{pr}"));
+                item["claim_note"] = json!(
+                    "one pull request; other pull requests of this repository may be merged at the same time"
+                );
+            } else if let Some(repo) = claim.resource.strip_prefix("repo:") {
+                item["claim_scope"] = json!("repository");
+                item["claim_target"] = json!(repo);
+                item["claim_note"] = json!(
+                    "repository-wide: a tag cut, a release, a deploy or a force-push; every pull-request merge claim of this repository waits while it is held"
+                );
+            } else {
+                item["claim_scope"] = json!("resource");
+                item["claim_target"] = json!(claim.resource);
+            }
             items.push(item);
         }
         for run in &wanted {
@@ -214,9 +232,11 @@ pub fn status(
             );
         }
         let (page, next) = paginate(items, cursor);
+        // A count of zero is only meaningful beside the total it was counted from.
+        let counted_from = store::size(conn)?.to_json();
         Ok(
-            json!({"ok": true, "open_runs": runs.len(), "counts": counts, "items": page,
-            "next_cursor": next}),
+            json!({"ok": true, "open_runs": runs.len(), "counts": counts,
+            "counted_from": counted_from, "items": page, "next_cursor": next}),
         )
     })
 }

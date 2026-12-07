@@ -194,8 +194,8 @@ pub fn cited(body: &str) -> Vec<String> {
 }
 
 /// Whether the ledger proves `id`: an authoritative replay receipt that still matches its tree.
-fn receipt_state(id: &str) -> Result<(), String> {
-    match receipt::refuse_invalid(&[id.to_string()]) {
+fn receipt_state(batch: &receipt::Batch, id: &str) -> Result<(), String> {
+    match receipt::refuse_invalid_in(batch, &[id.to_string()]) {
         Ok(Some(found)) if found.is_empty() => Ok(()),
         Ok(Some(_)) => Err(format!(
             "no authoritative replay receipt in the ledger for {id}: the pull request asks for \
@@ -227,9 +227,17 @@ fn where_open(root: &Path, id: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("{id}: cannot read {}: {e}", path.display()))?;
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     match close::rows_of(&lines, id, &queue.prefix).as_slice() {
-        [] => Err(format!(
-            "{id} is not in {BACKLOG_REL}: already closed, or never opened"
-        )),
+        [] => {
+            let near = super::ids::nearest(id, &[&text]);
+            let hint = if near.is_empty() {
+                String::new()
+            } else {
+                format!("; nearest existing ids: {}", near.join(", "))
+            };
+            Err(format!(
+                "{id} is not in {BACKLOG_REL}: already closed, or never opened{hint}"
+            ))
+        }
         [_] => Ok(dir),
         many => Err(format!(
             "{id} identifies {} rows of {BACKLOG_REL}: renumber before closing",
@@ -242,8 +250,10 @@ fn where_open(root: &Path, id: &str) -> Result<PathBuf, String> {
 fn split(cited: &[String], root: &Path) -> (Vec<String>, Vec<Value>) {
     let mut close_now = Vec::new();
     let mut left = Vec::new();
+    // One batch for the run: every cited row is judged against the same tree, read once.
+    let batch = receipt::Batch::new();
     for id in cited {
-        match receipt_state(id).and_then(|()| where_open(root, id).map(|_| ())) {
+        match receipt_state(&batch, id).and_then(|()| where_open(root, id).map(|_| ())) {
             Ok(()) => close_now.push(id.clone()),
             Err(why) => left.push(json!({"id": id, "why": why})),
         }
@@ -294,9 +304,11 @@ fn commit(
         return Err(guard::failure_text(&e));
     }
     let plan = guard::guarded(root, &prefixes, worker, dry_run, || {
-        let plan = close::plan(root, &items, date)?;
+        let mut plan = close::plan(root, &items, date)?;
         if !dry_run {
-            close::apply(&plan)?;
+            // The merge reports what another worker changed on the way; it is not an error.
+            let notes = close::apply(&plan)?;
+            plan.warnings.extend(notes);
         }
         let written = guard::Written {
             rows: plan.rows.iter().map(|(id, _)| id.clone()).collect(),
