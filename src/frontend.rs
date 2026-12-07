@@ -374,9 +374,14 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
             || content.contains("pointermove"))
     {
         for (line_idx, line) in content.lines().enumerate() {
+            // GB-467: the same read in bracket notation (`el["getBoundingClientRect"]()`).
+            let squashed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            let bracket_read = squashed.contains("[\"getBoundingClientRect\"]")
+                || squashed.contains("['getBoundingClientRect']");
             let calls_geometry = line.contains(".getBoundingClientRect()")
                 || line.contains(".offsetWidth")
-                || line.contains(".offsetHeight");
+                || line.contains(".offsetHeight")
+                || bracket_read;
 
             // Permitted if explicit hover/cache check exists on same line or in file
             let is_cached = line.contains("boundsRef")

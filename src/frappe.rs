@@ -42,6 +42,11 @@ pub const RULES: &[(&str, &str, Severity)] = &[
         Severity::Error,
     ),
     (
+        "FRAPPE-HOOK-NEEDS-SITE-TEST",
+        "Hook Override Without A Site Test",
+        Severity::Error,
+    ),
+    (
         "FRAPPE-HOOK-TARGETS",
         "Hook Path Does Not Resolve",
         Severity::Error,
@@ -1061,6 +1066,85 @@ fn rule_hooks(c: &Ctx) -> Vec<Violation> {
                 ));
             }
         }
+    }
+    out
+}
+
+// ── FRAPPE-HOOK-NEEDS-SITE-TEST (GB-463) ───────────────────────────────────
+// A controller that overrides `on_trash` or `has_permission` decides what the LIVE site does with
+// a row; a test with a fake frappe passes whatever the real permission model does. MB1: the pure
+// test of `group_delete` was green while the live delete failed. So the app must carry a test
+// module for that DocType that is not a `_pure` one — the suffix the apps use for the fake-frappe
+// battery. An app with no `tests/` directory is judged by FRAPPE-TEST-* instead, not here.
+
+fn rule_hook_site_test(c: &Ctx) -> Vec<Violation> {
+    let tests = c.pkg.join("tests");
+    let Ok(hook) = Regex::new(r"(?m)^\s*def\s+(on_trash|has_permission)\s*\(") else {
+        return Vec::new();
+    };
+    // A module counts as a site test when it names the DocType and is not part of the `_pure`
+    // (fake frappe) battery, whose whole point is to run without a site.
+    let site_module = |snake: &str, stem: &str| !stem.ends_with("_pure") && stem.contains(snake);
+    let modules: Vec<(String, String)> = c
+        .files
+        .iter()
+        .filter(|p| p.parent() == Some(tests.as_path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "py"))
+        .filter_map(|p| {
+            let stem = p.file_stem()?.to_str()?.to_string();
+            Some((stem.to_ascii_lowercase(), stem))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for p in &c.files {
+        if p.extension().is_none_or(|e| e != "py") {
+            continue;
+        }
+        let dir = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if dir.is_empty() || p.file_stem().and_then(|s| s.to_str()) != Some(dir) {
+            continue;
+        }
+        let snake = dir.to_ascii_lowercase().replace('-', "_");
+        let text = read(p);
+        let Some((i, line)) = text
+            .lines()
+            .enumerate()
+            .find(|(_, l)| hook.is_match(&strip_comment(l)))
+        else {
+            continue;
+        };
+        if modules.iter().any(|(low, _)| site_module(&snake, low)) {
+            continue;
+        }
+        let pure: Vec<&str> = modules
+            .iter()
+            .filter(|(low, _)| low.contains(&snake) && low.ends_with("_pure"))
+            .map(|(_, stem)| stem.as_str())
+            .collect();
+        let detail = if pure.is_empty() {
+            "no test module in `tests/` names the DocType".to_string()
+        } else {
+            format!(
+                "only `{}` covers the DocType, and a `_pure` module runs a fake frappe",
+                pure.join("`, `")
+            )
+        };
+        out.push(viol(
+            "FRAPPE-HOOK-NEEDS-SITE-TEST",
+            &rel(&c.root, p),
+            i + 1,
+            line.trim(),
+            format!(
+                "`{dir}` overrides a hook a fake frappe cannot prove, and {detail}: the live site is the only judge of this branch."
+            ),
+            &format!(
+                "Add a site test for the DocType (a module in `tests/` named after `{snake}` without the `_pure` suffix) and run it in the rehearsal."
+            ),
+        ));
     }
     out
 }
@@ -5487,6 +5571,7 @@ pub fn audit(root: &Path, cfg: &FrappeConfig) -> Result<Vec<Violation>, String> 
         rule_link_title,
         rule_patches,
         rule_hooks,
+        rule_hook_site_test,
         rule_published_content,
         rule_desk_web_only_api,
         rule_tests,
@@ -5694,7 +5779,13 @@ pub fn fixture_files(bad: bool) -> Vec<(String, String)> {
         f("demoapp/demo/doctype/team_member/__init__.py", ""),
         f(
             "demoapp/demo/doctype/team_member/team_member.py",
-            "class TeamMember:\n    pass\n",
+            // FRAPPE-HOOK-NEEDS-SITE-TEST: the bad tree overrides `on_trash` with no site test;
+            // the good tree leaves the controller to Frappe.
+            if bad {
+                "class TeamMember:\n    def on_trash(self):\n        pass\n"
+            } else {
+                "class TeamMember:\n    pass\n"
+            },
         ),
         // FRAPPE-FETCH-PARITY: the bad tree drops `fetch_from` from the child row's `role`.
         f(
@@ -5980,6 +6071,10 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     ));
     cases.push(("FRAPPE-HOOK-LIST-FORM".to_string(), hook_list_form_agrees()));
     cases.push((
+        "FRAPPE-HOOK-NEEDS-SITE-TEST".to_string(),
+        hook_site_test_agrees(),
+    ));
+    cases.push((
         "FRAPPE-CURRENCY-ZERO-TEST-WRAPPED".to_string(),
         wrapped_zero_test_agrees(),
     ));
@@ -6027,6 +6122,58 @@ pub(crate) fn hook_list_form_agrees() -> bool {
         && lines(list, good) == Some(vec![])
         && lines("HANDLERS", bad) == Some(vec![])
         && lines("\"app.session.sync_members\"", bad) == Some(vec![5])
+}
+
+/// GB-463 mutation proof: a controller that overrides `on_trash` and carries only a `_pure` test
+/// module is reported; the same tree with a site test module naming the DocType is silent; a
+/// controller without the hook is silent whatever the tests are.
+pub(crate) fn hook_site_test_agrees() -> bool {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let cfg = FrappeConfig {
+        app: Some("app".into()),
+        ..FrappeConfig::default()
+    };
+    let judge = |hook: bool, module: &str| -> Option<usize> {
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let files: Vec<(String, String)> = vec![
+            (
+                "repo/app/__init__.py".into(),
+                "__version__ = \"0.1.0\"\n".into(),
+            ),
+            ("repo/app/hooks.py".into(), "app_name = \"app\"\n".into()),
+            (
+                "repo/app/demo/doctype/group/__init__.py".into(),
+                String::new(),
+            ),
+            (
+                "repo/app/demo/doctype/group/group.json".into(),
+                "{\"doctype\":\"DocType\",\"name\":\"Group\",\"module\":\"Demo\",\"field_order\":[],\"fields\":[],\"permissions\":[]}".into(),
+            ),
+            (
+                "repo/app/demo/doctype/group/group.py".into(),
+                if hook {
+                    "class Group:\n\tdef on_trash(self):\n\t\tpass\n".to_string()
+                } else {
+                    "class Group:\n\tpass\n".to_string()
+                },
+            ),
+            (
+                format!("repo/app/tests/{module}"),
+                "def run():\n\tpass\n".to_string(),
+            ),
+        ];
+        let base = write_fixture(&format!("hook-site-{n}"), &files)?;
+        let got = audit(&base.join("repo"), &cfg).ok();
+        let _ = fs::remove_dir_all(&base);
+        Some(
+            got?.iter()
+                .filter(|v| v.rule_id == "FRAPPE-HOOK-NEEDS-SITE-TEST")
+                .count(),
+        )
+    };
+    judge(true, "group_delete_pure.py") == Some(1)
+        && judge(true, "group_delete.py") == Some(0)
+        && judge(false, "group_delete_pure.py") == Some(0)
 }
 
 /// GB-161 mutation proof: `float(x) > 0` / `flt(x) <= 0` are emptiness tests (silent), the same
