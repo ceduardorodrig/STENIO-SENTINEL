@@ -625,13 +625,15 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
     ));
 
     // ── 22. Frontend & GPU: Prohibition of Layout Thrashing in Events ──────
+    // GB-467: the same geometry read written as bracket notation (`el["getBoundingClientRect"]()`)
+    // is the same forced reflow; matching only the dot form left a silent way through.
     rules.push(Rule::new(
         "PERF-NO-LAYOUT-THRASH",
         "frontend",
         Severity::Warning,
         "Layout Thrashing in Event Handlers",
-        "Synchronous geometry queries (getBoundingClientRect / offset*) in mouse handlers trigger forced synchronous reflows at 1000Hz.",
-        r"\.getBoundingClientRect\(\)",
+        "Synchronous geometry queries (getBoundingClientRect / offset*) in mouse handlers trigger forced synchronous reflows at 1000Hz. Matched in dot and bracket notation (GB-467).",
+        r#"(?:\.getBoundingClientRect\s*\(|\[\s*["']getBoundingClientRect["']\s*\]\s*\()"#,
         &["ts", "tsx"],
         Some("Cache client rects in a useRef on onMouseEnter or buffer coordinates and process on requestAnimationFrame ticks."),
     ));
@@ -728,6 +730,25 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
                 .unwrap_or_default(),
         ),
     );
+
+    // ── 29.1 Host: udev rule that grants write access to everyone (GB-427) ──
+    // A MODE whose other-write bit is set (`0666`, `0777`, `666`) lets any local user write the
+    // device node. Rules shipped by a package are excluded: the package owns its own mode, and
+    // rewriting it in the mirror changes nothing on the device.
+    let mut udev = Rule::new(
+        "INFRA-UDEV-WORLD-WRITABLE",
+        "infra",
+        Severity::Error,
+        "udev Rule World-Writable Device Mode",
+        "A udev rule outside the package directories grants the other (world) write bit through MODE, so every local user can write the device node (GB-427).",
+        r#"(?im)\bMODE\s*(?::|\+=|=)\s*"?0?[0-7]{2}[67]\b"?"#,
+        &["rules"],
+        Some(
+            "Grant the group, not everyone: `MODE=\"0660\", GROUP=\"plugdev\"`; a mode shipped by a package belongs to the package.",
+        ),
+    );
+    udev.path_excludes = vec!["lib/udev/rules.d/".to_string()];
+    rules.push(udev);
 
     // ── 30. Rust: Prohibition of Unbounded Asynchronous Channels ───────────
     rules.push(Rule::new(
@@ -875,8 +896,71 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Filter the transient scopes before counting (`| rg -v 'session-.*\\.scope'`) and print the excluded count, or report through `stenio health`."),
     ));
 
+    // ── 37. Governance: Shell Redirection into a Protected Instruction File ──
+    rules.push(Rule::new(
+        "GATE-PROTECTED-SHELL-WRITE",
+        "gov",
+        Severity::Error,
+        "Shell Redirection into a Protected Instruction File",
+        "A shell redirection or `tee` that writes AGENTS.md, SOUL.md, CLAUDE.md or GEMINI.md bypasses the approval guard the file tools honour (GB-560): the same content reaches the instruction file with no consent and no audit line.",
+        r"(?m)(?:>>?|\btee\s+(?:-a\s+)?)\s*[^\s|;&]*\b(?:AGENTS|SOUL|CLAUDE|GEMINI)\.md\b",
+        &["sh", "bash"],
+        Some("Write the instruction file with the file tool, so the approval guard and the audit see the change, and keep the note in the commit message instead."),
+    ));
 
-    // ── 37. GB-577..613 batch: five deterministic shapes the fleet kept finding by hand ──
+    // ── 38. Observability: Publisher Discards the Response Body Read ─────────
+    rules.push(Rule::new(
+        "NTFY-PUBLISHER-READ-DISCARDED",
+        "infra",
+        Severity::Warning,
+        "Publisher Discards the Response Body Read Error",
+        "`let _ = ...read_to_end(...)` throws away the transport error, so 'the server did not answer' and 'the server answered with an empty body' are reported as the same failure (GB-540); the publisher then blames the wrong side.",
+        r"let\s+_\s*=[^;\n]*read_to_end\(",
+        &["rs"],
+        Some("Bind the result and report it: `let n = body.read_to_end(&mut buf)?;` or log the transport error beside the HTTP status."),
+    ));
+
+    // ── 39. Observability: Publish Whose Result Is Muted ────────────────────
+    rules.push(Rule::new(
+        "NTFY-PUBLISH-MUTED",
+        "infra",
+        Severity::Warning,
+        "ntfy Publish Muted with a Discarded Exit Status",
+        "A publish whose output is discarded and whose exit status is forced to zero reports a delivery it never observed (GB-553): an HTTP 400 or 413 is logged as 'sent'.",
+        r"(?m)^[^\n]*(?:curl|\bxh\b)[^\n]*(?:ntfy|NTFY_)[^\n]*(?:>\s*/dev/null|2>&1)[^\n]*(?:\|\||;|&&|\s)true\b",
+        &["sh", "bash"],
+        Some("Keep the status: request it (`curl -fsS -w '%{http_code}'`, `xh --check-status`), log 'FAILED <code>' and exit non-zero."),
+    ));
+
+    // ── 40. Infrastructure: DoT Forward Zone Without a Certificate Bundle ───
+    rules.push(Rule {
+        must_match: true,
+        requires_pattern: Some(r"forward-tls-upstream:\s*(?:yes|true)|@853".to_string()),
+        ..Rule::new(
+            "DNS-FORWARD-DOT-CERT",
+            "infra",
+            Severity::Error,
+            "DNS-over-TLS Forward Zone Without a Certificate Bundle",
+            "An unbound forward-zone that asks for TLS (`forward-tls-upstream: yes` or `@853`) without `tls-cert-bundle` in the server clause is accepted by unbound-checkconf and fails at runtime with a certificate verify error (GB-565).",
+            r"tls-cert-bundle\s*:",
+            &["conf"],
+            Some("Add `tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt` to the server clause, then restart unbound."),
+        )
+    });
+
+    // ── 41. Observability: Prometheus Rule with a Bare `up` Selector ────────
+    rules.push(Rule::new(
+        "PROM-UP-BROAD-SELECTOR",
+        "infra",
+        Severity::Warning,
+        "Prometheus Alert Rule with a Bare `up` Selector",
+        "`up == 0` with no job or instance matcher is a superset of every scoped `up{job=...}` rule, so demoting the narrower rule changes nothing: the broad one still pages for the same targets (GB-537).",
+        r"(?m)^\s*-?\s*expr:\s*up\s*==\s*0\s*$",
+        &["yml", "yaml"],
+        Some("Scope the broad rule to the targets it owns (`up{job!~\"a|b\"} == 0`) or delete it and keep the per-job rules."),
+    ));
+
+    // ── 42. GB-577..613 batch: five deterministic shapes the fleet kept finding by hand ──
 
     // GB-607: a documented command substitution cut by the output redaction layer names a path
     // that no longer exists on disk, so a verifier reads the fix as unapplied.
@@ -955,8 +1039,7 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
     ));
 
-
-    // ── 38. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
+    // ── 43. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
     if let Some(custom_rules) = &config.custom_rules {
         for cr in custom_rules {
@@ -1088,6 +1171,47 @@ fn declares_doctype(folder: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod udev_and_layout_tests {
+    use super::*;
+
+    /// GB-427: the rule refuses a world-writable mode and never judges a rule a package ships.
+    #[test]
+    fn a_package_udev_rule_is_out_of_scope() {
+        let rules = get_rules_from_config(&SteniocheckConfig::default());
+        let Some(udev) = rules.iter().find(|r| r.id == "INFRA-UDEV-WORLD-WRITABLE") else {
+            panic!("INFRA-UDEV-WORLD-WRITABLE is not in the rule set");
+        };
+        assert!(udev.covers_path("etc/udev/rules.d/99-local.rules"));
+        assert!(udev.covers_path("/mnt/mirror/kavure/etc/udev/rules.d/50-x.rules"));
+        assert!(!udev.covers_path("usr/lib/udev/rules.d/60-persistent-input.rules"));
+        let Ok(re) = regex::Regex::new(&udev.pattern) else {
+            panic!("pattern does not compile");
+        };
+        assert!(re.is_match("KERNEL==\"ttyUSB[0-9]*\", MODE=\"0666\""));
+        assert!(re.is_match("MODE=\"0777\""));
+        assert!(re.is_match("MODE=0666"));
+        assert!(!re.is_match("KERNEL==\"ttyUSB[0-9]*\", MODE=\"0660\""));
+        assert!(!re.is_match("MODE=\"0644\""));
+    }
+
+    /// GB-467: bracket notation is the same forced reflow as the dot form.
+    #[test]
+    fn layout_thrash_matches_both_notations() {
+        let rules = get_rules_from_config(&SteniocheckConfig::default());
+        let Some(layout) = rules.iter().find(|r| r.id == "PERF-NO-LAYOUT-THRASH") else {
+            panic!("PERF-NO-LAYOUT-THRASH is not in the rule set");
+        };
+        let Ok(re) = regex::Regex::new(&layout.pattern) else {
+            panic!("pattern does not compile");
+        };
+        assert!(re.is_match("const r = el.getBoundingClientRect();"));
+        assert!(re.is_match("const r = el[\"getBoundingClientRect\"]();"));
+        assert!(re.is_match("const r = el[ 'getBoundingClientRect' ]()"));
+        assert!(!re.is_match("const r = cachedRect.current;"));
+    }
 }
 
 #[cfg(test)]
