@@ -75,7 +75,7 @@ pub fn judge_with(diff: &str, subcommands: &[&str], ids: &[&str]) -> Vec<Finding
         if in_test(change, &test_start) {
             continue;
         }
-        if change.file == "src/main.rs" && is_dispatch_arm(&change.text) {
+        if change.file == "src/lib.rs" && is_dispatch_arm(&change.text) {
             for name in subcommand_literals(&change.text) {
                 if !known_subcommands.contains(&name) {
                     record(
@@ -344,9 +344,9 @@ fn record(
 mod tests {
     use super::*;
 
-    const DISPATCH: &str = "diff --git a/src/main.rs b/src/main.rs\n\
---- a/src/main.rs\n\
-+++ b/src/main.rs\n\
+    const DISPATCH: &str = "diff --git a/src/lib.rs b/src/lib.rs\n\
+--- a/src/lib.rs\n\
++++ b/src/lib.rs\n\
 @@ -2398,0 +2399,1 @@\n\
 +        Some(\"land\") => std::process::exit(land::run_cli(&argv[2..])),\n";
 
