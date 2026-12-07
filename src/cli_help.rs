@@ -40,8 +40,12 @@ Usage: stenio backlog [--path <vault>] [--search <term>]
        stenio backlog note --repair-dates [--dry-run]
        stenio backlog repair-text <id> --queue <GB|HB|MB|SB> --text <English> [--dry-run]
        stenio backlog set-state <id> --state open|in-progress|blocked --note <why> [--dry-run]
+       stenio backlog verify [--queue <P>]
+       stenio backlog drift [--queue <P>] [--json]
 
-`stenio opportunity add` writes a new row; `stenio backlog close --help` lists its options.";
+`stenio opportunity add` writes a new row; `stenio backlog close --help` lists its options.
+`verify` compares file hashes; `drift` compares rows with the ledger and exits 1 on any
+disagreement, 3 when the ledger cannot be read.";
 
 const PREFLIGHT: &str = "The static part of the release gate of a Frappe app repository.
 

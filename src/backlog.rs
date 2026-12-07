@@ -38,6 +38,7 @@
 pub mod artefact;
 pub mod close;
 pub mod close_from_pr;
+pub mod drift;
 pub mod ghost;
 pub mod ids;
 pub mod integrity;
@@ -244,6 +245,18 @@ pub fn active_row_state(root: &Path, id: &str) -> Option<String> {
 /// True when a row in `state` is still being worked (in the active queue).
 pub fn is_active_state(state: &str) -> bool {
     ACTIVE_STATES.contains(&state)
+}
+
+/// The flags of a backlog verb and the root they name, from one place: `--help` and `--version`
+/// exit 0, a bad flag exits 2, and the root defaults to the vault found from the cwd. A usage
+/// error is already printed, so the caller only returns the code.
+pub fn start<T: clap::Parser>(
+    argv: &[String],
+    path: impl FnOnce(&T) -> &Option<PathBuf>,
+) -> Result<(T, PathBuf), i32> {
+    let args = crate::util::parse_cli::<T>(argv)?;
+    let root = crate::opportunity::vault_root(path(&args).as_deref());
+    Ok((args, root))
 }
 
 /// Directory of a queue under `repo_root`, if the audited path contains it.
