@@ -11,7 +11,7 @@ use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
     HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner, quota,
-    receipt, remote, route, server, skill, spec, view,
+    receipt, remote, route, server, signers::Trust, skill, spec, view, wave_report,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -498,6 +498,17 @@ enum Cmd {
         #[arg(long, help = "Also fail while a row of the run has no final state")]
         require_final: bool,
     },
+    /// What one dispatch moved: live closes, rows opened, and every silent child
+    WaveReport {
+        #[arg(long, default_value = "24h", help = "Window start, e.g. 24h ago")]
+        since: String,
+        #[arg(long, help = "Window end as a duration ago (default: now)")]
+        until: Option<String>,
+        #[arg(long, help = "Only the children of this coordinator worker")]
+        parent: Option<String>,
+        #[arg(long, help = "Only work recorded in this run")]
+        run: Option<String>,
+    },
     /// Print the events as JSON lines
     Export {
         #[arg(long)]
@@ -515,6 +526,10 @@ enum Cmd {
         port: u16,
         #[arg(long = "allow-host", help = "Extra accepted Host name (repeatable)")]
         allow_host: Vec<String>,
+        /// Verify owner grants against this signer file instead of the system one. Only a
+        /// development build honours it; a release build refuses the flag.
+        #[arg(long, hide = true, value_name = "FILE")]
+        signers: Option<PathBuf>,
     },
     /// Create a client token in a new private file and print the entry for the client list
     Token {
@@ -765,6 +780,28 @@ fn before_ledger(cmd: &Cmd) -> HubResult<Value> {
     ))
 }
 
+/// The signer file a served ledger verifies owner grants against. A development build may name
+/// its own, so a fixture never depends on the file of the machine running it (GB-623); a release
+/// build refuses the flag, because no command line selects the anchor the installed server uses.
+fn trust_root(named: Option<&std::path::Path>) -> HubResult<Trust> {
+    use std::os::unix::fs::MetadataExt;
+    match named {
+        None => Ok(Trust::system()),
+        Some(_) if !cfg!(debug_assertions) => Err(HubError::Usage(
+            "--signers is a development-build flag; a release build reads the system signer file"
+                .to_string(),
+        )),
+        Some(path) => {
+            let uid = path
+                .parent()
+                .and_then(|dir| std::fs::metadata(dir).ok())
+                .map(|meta| meta.uid())
+                .unwrap_or(0);
+            Ok(Trust::at(path, uid))
+        }
+    }
+}
+
 /// The declared server decides where a command runs; serving and its tokens are always here.
 fn execute(command: Cmd) -> HubResult<Value> {
     match command {
@@ -773,8 +810,10 @@ fn execute(command: Cmd) -> HubResult<Value> {
             bind,
             port,
             allow_host,
+            signers,
         } => {
-            server::serve(config::db_path()?, clients, bind, port, &allow_host)?;
+            let trust = trust_root(signers.as_deref())?;
+            server::serve_with_trust(config::db_path()?, clients, bind, port, &allow_host, trust)?;
             Ok(json!({"ok": true}))
         }
         Cmd::Token { client, out } => server::mint(&client, &out),
@@ -816,6 +855,34 @@ fn execute(command: Cmd) -> HubResult<Value> {
                 &events,
                 &crate::gate::default_audit_dir(),
                 parse_ttl(&since)?,
+            )
+        }
+        Cmd::WaveReport {
+            since,
+            until,
+            parent,
+            run,
+        } => {
+            let now = super::now_ms();
+            let ago = |raw: &str| -> HubResult<i64> {
+                let secs = i64::try_from(parse_ttl(raw)?)
+                    .map_err(|_| HubError::Usage("the window is too large".to_string()))?;
+                Ok(now.saturating_sub(secs.saturating_mul(1000)))
+            };
+            let since_ms = ago(&since)?;
+            let until_ms = match until.as_deref() {
+                Some(raw) => ago(raw)?,
+                None => now,
+            };
+            if until_ms < since_ms {
+                return Err(HubError::Usage("--until is before --since".to_string()));
+            }
+            wave_report::run(
+                wave_report::Window {
+                    since: since_ms,
+                    until: until_ms,
+                },
+                wave_report::Scope { parent, run },
             )
         }
         Cmd::Skill { check: false } => Ok(Value::String(skill::SKILL.to_string())),
@@ -1004,6 +1071,9 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Receipt(a) => record_receipt(&mut receipt::Ledger::Served(server), &a.who.id()?, &a),
         Cmd::Spec { command } => spec_remote(send, command),
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Served(server), &row),
+        Cmd::WaveReport { .. } => Err(HubError::Usage(
+            "wave-report reads the local ledger: run it where $STENIO_HUB_DB lives".to_string(),
+        )),
         Cmd::Quota { command } => match command {
             QuotaCmd::Refresh => send("quota_refresh", json!({})),
             QuotaCmd::Put {
@@ -1323,6 +1393,9 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             }
         },
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Local(&mut open()?), &row),
+        Cmd::WaveReport { .. } => Err(HubError::Usage(
+            "wave-report is handled before the ledger choice".to_string(),
+        )),
         Cmd::ResetAttempts { row, reason } => {
             owner::at_owner_terminal()?;
             ledger::reset_attempts(&mut open()?, &row, &reason, true)

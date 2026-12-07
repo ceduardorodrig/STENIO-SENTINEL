@@ -1084,9 +1084,6 @@ pub struct Proof<'a> {
 /// Runs `command` in `dir` and records the receipt of that run for the row. `stage` and
 /// `verdict` name a Goldfish review stage; `spec` pins the receipt to one spec file (otherwise
 /// the spec named by the row's `requires_spec` metadata is used when it is visible here).
-/// Runs `command` in `dir` and records the receipt of that run for the row. `stage` and
-/// `verdict` name a Goldfish review stage; `spec` pins the receipt to one spec file (otherwise
-/// the spec named by the row's `requires_spec` metadata is used when it is visible here).
 pub fn run(book: &mut Ledger<'_>, worker: &str, row: &str, proof: &Proof<'_>) -> HubResult<Value> {
     let name = row_name(row)?;
     book.check_holder(worker, &name)?;
@@ -1544,7 +1541,7 @@ fn measure_with(dir: &Path, cwd: &Path, command: &[String], scope: &[String]) ->
     }))
 }
 
-fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
+pub(super) fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
     let found: Option<String> = conn
         .query_row(
             "SELECT payload FROM events WHERE type = ?1 AND resource = ?2 \
@@ -1716,12 +1713,12 @@ fn refuse_hidden(dir: &Path) -> HubResult<()> {
 }
 
 /// Whether the newest receipt still proves its tree.
-fn judge(receipt: &Value) -> HubResult<()> {
+pub(super) fn judge(receipt: &Value) -> HubResult<()> {
     judge_in(&Batch::new(), receipt)
 }
 
 /// The same judgement, reading each tree once for the whole run ([`Batch`]).
-fn judge_in(batch: &Batch, receipt: &Value) -> HubResult<()> {
+pub(super) fn judge_in(batch: &Batch, receipt: &Value) -> HubResult<()> {
     check_shape(receipt)?;
     let text = |key: &str| receipt[key].as_str().unwrap_or_default().to_string();
     let again = "run `stenio hub receipt` again on the final tree";
