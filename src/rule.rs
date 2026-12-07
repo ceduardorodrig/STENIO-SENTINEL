@@ -630,79 +630,13 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Isolate responsibilities: develop product features in sumaenimahub/ and governance sentinel engine changes in governance/stenio in separate tasks and commits."),
     ));
 
-    // ── 21. Frontend & GPU: Zero-Repaint in 3D Animations & Hovers ─────────
-    rules.push(Rule::new(
-        "PERF-GPU-ZERO-REPAINT",
-        "frontend",
-        Severity::Warning,
-        "Paint Transition in 3D Container / Hover",
-        "Transitions on 'box-shadow', 'backdrop-filter', or 'background-color' force expensive GPU repaints every frame.",
-        r"(?m)(transition:.*(box-shadow|backdrop-filter)|magic-card-tilt-container.*transition-(colors|all))",
-        &["css", "tsx"],
-        Some("Animate opacity (0 -> 1) on an isolated ::after pseudo-element on the GPU Compositor instead of transitioning shadows or filters."),
-    ));
-
-    // ── 22. Frontend & GPU: Prohibition of Layout Thrashing in Events ──────
-    // GB-467: the same geometry read written as bracket notation (`el["getBoundingClientRect"]()`)
-    // is the same forced reflow; matching only the dot form left a silent way through.
-    rules.push(Rule::new(
-        "PERF-NO-LAYOUT-THRASH",
-        "frontend",
-        Severity::Warning,
-        "Layout Thrashing in Event Handlers",
-        "Synchronous geometry queries (getBoundingClientRect / offset*) in mouse handlers trigger forced synchronous reflows at 1000Hz. Matched in dot and bracket notation (GB-467).",
-        r#"(?:\.getBoundingClientRect\s*\(|\[\s*["']getBoundingClientRect["']\s*\]\s*\()"#,
-        &["ts", "tsx"],
-        Some("Cache client rects in a useRef on onMouseEnter or buffer coordinates and process on requestAnimationFrame ticks."),
-    ));
-
-    // ── 23. Frontend & GPU: Arandu Card Grid Containment (.card-cell) ──────
-    rules.push(Rule::new(
-        "PERF-GPU-CONTAINMENT",
-        "frontend",
-        Severity::Warning,
-        "Card Grid Missing CSS Containment",
-        "Dense card grids with 3D tilt/hover require CSS containment (.card-cell) to prevent layout invalidation of sibling cards.",
-        r"<MagicCard",
-        &["tsx"],
-        Some("Wrap each MagicCard in a container: <div className=\"card-cell\"><MagicCard ... /></div>."),
-    ));
-
-    // ── 24. Frontend & GPU: will-change Restricted to Interactive States ───
-    rules.push(Rule::new(
-        "PERF-GPU-WILL-CHANGE",
-        "frontend",
-        Severity::Warning,
-        "Static will-change at Rest",
-        "Static 'will-change' consumes persistent GPU textures at rest. Restrict strictly to :hover / interaction selectors.",
-        r"will-change:\s*(transform|opacity)",
-        &["css"],
-        Some("Apply 'will-change: transform' strictly under interactive selectors (:hover, .is-hovered) and release at rest."),
-    ));
-
-    // ── 25. Frontend: Decoupling Network Calls from Pages ──────────────────
-    rules.push(Rule::new(
-        "FRONT-MODULAR-HOOKS",
-        "frontend",
-        Severity::Warning,
-        "Direct Network Invocation in Page Layer",
-        "Pages are pure layout orchestrators (<400 lines). Direct API or WebSocket calls violate architectural decoupling.",
-        r"(fetch\(|axios\.|new WebSocket\()",
-        &["tsx"],
-        Some("Extract API calls and mutation logic into a Custom Hook in 'src/features/<domain>/hooks/'."),
-    ));
-
-    // ── 26. Frontend: Prohibition of Silenced Errors without Visual Feedback
-    rules.push(Rule::new(
-        "FRONT-FEEDBACK-ON-ERROR",
-        "frontend",
-        Severity::Warning,
-        "UI Error without Visual Feedback",
-        "Catch blocks that only log to console leave users without visual feedback when an action fails.",
-        r"console\.(error|warn)\(",
-        &["tsx", "ts"],
-        Some("Add notification via toast.error('Message') or update component error state for visual feedback."),
-    ));
+    // ── 21-26. Frontend & GPU rules: one implementation, in `frontend.rs` ──
+    // PERF-GPU-ZERO-REPAINT, PERF-NO-LAYOUT-THRASH, PERF-GPU-CONTAINMENT,
+    // PERF-GPU-WILL-CHANGE, FRONT-MODULAR-HOOKS and FRONT-FEEDBACK-ON-ERROR are
+    // context-aware detectors (path, cache ref, containment wrapper, hover scope, visual
+    // feedback) that this regex table cannot express. They are emitted by
+    // `frontend::audit_frontend_file`; a second regex copy here reported each finding
+    // twice with a different predicate, so the copy was removed.
 
     // ── 27. Frontend: Prohibition of Hardcoded Localhost URLs ─────────────
     rules.push(Rule::new(
@@ -1486,20 +1420,15 @@ mod udev_and_layout_tests {
         assert!(!re.is_match("MODE=\"0644\""));
     }
 
-    /// GB-467: bracket notation is the same forced reflow as the dot form.
+    /// GB-467: bracket notation is the same forced reflow as the dot form. The rule now has a
+    /// single detector; `frontend.rs` tests pin both notations and the cached exemption.
     #[test]
-    fn layout_thrash_matches_both_notations() {
+    fn bracket_notation_has_one_home() {
         let rules = get_rules_from_config(&SteniocheckConfig::default());
-        let Some(layout) = rules.iter().find(|r| r.id == "PERF-NO-LAYOUT-THRASH") else {
-            panic!("PERF-NO-LAYOUT-THRASH is not in the rule set");
-        };
-        let Ok(re) = regex::Regex::new(&layout.pattern) else {
-            panic!("pattern does not compile");
-        };
-        assert!(re.is_match("const r = el.getBoundingClientRect();"));
-        assert!(re.is_match("const r = el[\"getBoundingClientRect\"]();"));
-        assert!(re.is_match("const r = el[ 'getBoundingClientRect' ]()"));
-        assert!(!re.is_match("const r = cachedRect.current;"));
+        assert!(
+            !rules.iter().any(|r| r.id == "PERF-NO-LAYOUT-THRASH"),
+            "a second regex copy would emit the rule twice"
+        );
     }
 }
 

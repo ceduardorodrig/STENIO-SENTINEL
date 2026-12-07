@@ -682,6 +682,22 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
     let mut passed = 0;
     let mut total = 0;
 
+    /// One line per case, shared by the regex-table and the specialized-scanner macros.
+    fn report_case(name: &str, pattern_id: &str, found: bool, expected: bool) -> bool {
+        if found == expected {
+            println!("   ✅ Test {:<24} [{}] - OK", name, pattern_id.cyan());
+            true
+        } else {
+            println!(
+                "   ❌ Test {:<24} [{}] - FAILED (expected match={})",
+                name,
+                pattern_id.red(),
+                expected
+            );
+            false
+        }
+    }
+
     macro_rules! check_case {
         ($name:expr, $pattern_id:expr, $sample:expr, $expected_match:expr) => {
             total += 1;
@@ -689,21 +705,31 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
             if let Some(rule) = rule_opt {
                 let re = regex::Regex::new(&rule.pattern)?;
                 let is_m = re.is_match($sample);
-                if is_m == $expected_match {
+                if report_case($name, $pattern_id, is_m, $expected_match) {
                     passed += 1;
-                    println!("   ✅ Test {:<24} [{}] - OK", $name, $pattern_id.cyan());
-                } else {
-                    println!(
-                        "   ❌ Test {:<24} [{}] - FAILED (expected match={})",
-                        $name,
-                        $pattern_id.red(),
-                        $expected_match
-                    );
                 }
             } else {
                 println!("   ⚠️ Rule {} not found", $pattern_id.yellow());
             }
         };
+    }
+
+    /// A rule whose single implementation is `frontend::audit_frontend_file` runs its case
+    /// through that scanner, which is also the path the engine takes.
+    macro_rules! check_frontend_case {
+        ($name:expr, $path:expr, $pattern_id:expr, $sample:expr, $expected_match:expr) => {{
+            total += 1;
+            let found = frontend::audit_frontend_file(
+                &PathBuf::from($path),
+                $sample,
+                &Whitelist::default(),
+            )
+            .iter()
+            .any(|v| v.rule_id == $pattern_id);
+            if report_case($name, $pattern_id, found, $expected_match) {
+                passed += 1;
+            }
+        }};
     }
 
     check_case!("Banned Python", "ARCH-NO-PYTHON", "print('hello')", true);
@@ -1163,38 +1189,44 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         r#"Json(serde_json::json!({ "error": "DATABASE_ERROR", "detail": "Database offline" }))"#,
         false
     );
-    check_case!(
+    check_frontend_case!(
         "Zero-Repaint Box-Shadow",
+        "a.css",
         "PERF-GPU-ZERO-REPAINT",
-        "transition: box-shadow 0.3s ease;", // stenio-ignore: PERF-GPU-ZERO-REPAINT
+        "transition: box-shadow 0.3s ease;",
         true
     );
-    check_case!(
+    check_frontend_case!(
         "Zero-Repaint Opacity OK",
+        "a.css",
         "PERF-GPU-ZERO-REPAINT",
         "transition: opacity 0.25s ease;",
         false
     );
-    check_case!(
+    check_frontend_case!(
         "Layout Thrashing rect",
+        "a.tsx",
         "PERF-NO-LAYOUT-THRASH",
         "const rect = el.getBoundingClientRect();",
         true
     );
-    check_case!(
+    check_frontend_case!(
         "Static will-change",
+        "a.css",
         "PERF-GPU-WILL-CHANGE",
         "will-change: transform;",
         true
     );
-    check_case!(
+    check_frontend_case!(
         "Front Modular Hooks",
+        "src/pages/a.tsx",
         "FRONT-MODULAR-HOOKS",
         "const res = await fetch('/api/cards');",
         true
     );
-    check_case!(
+    check_frontend_case!(
         "Feedback on Error",
+        "src/components/a.tsx",
         "FRONT-FEEDBACK-ON-ERROR",
         "console.error(\"erro\");",
         true
