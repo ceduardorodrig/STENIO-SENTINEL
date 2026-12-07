@@ -185,24 +185,6 @@ impl Rule {
         }
         self.file_extensions.iter().any(|e| e == ext)
     }
-    /// Limits the rule to files whose path contains one of these fragments (e.g. `Dockerfile`).
-    pub fn only_in(mut self, fragments: &[&str]) -> Self {
-        self.path_includes = fragments.iter().map(|f| f.to_string()).collect();
-        self
-    }
-    /// Inverts the rule: the file must contain the pattern, and is reported at line 1 when it
-    /// does not. `must_match` was reachable only from `steniocheck.toml` custom rules before.
-    pub fn must_contain(mut self) -> Self {
-        self.must_match = true;
-        self
-    }
-    /// Reports only inside a file that also matches `context`; elsewhere the rule is silent.
-    /// (Different from `with_context`, which keeps a weaker severity outside the context.)
-    pub fn only_within(mut self, context: &str) -> Self {
-        self.requires_pattern = Some(context.to_string());
-        self.severity_without_requires = None;
-        self
-    }
 }
 
 /// `security.banned_python_packages` when the key is absent.
@@ -852,68 +834,6 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Rename directory to lowercase kebab-case (e.g. sumaenima-hub, stirps-petri)."),
     ));
 
-    // ── 36.1 Batch GB-740..771: five invariants that only a by-hand check found ──
-
-    // GB-756: a merge conflict cannot land as content.
-    rules.push(Rule::new(
-        "CODE-MERGE-CONFLICT-MARKERS",
-        "gov",
-        Severity::Error,
-        "Merge Conflict Marker Committed",
-        "A line of seven '<', '=' or '>' is a conflict marker: the file was added to the index with the unresolved conflict inside it, so the repository ships a document that renders garbage.",
-        r"(?m)^(<{7}|={7}|>{7})( |$)",
-        &["md", "rs", "ts", "tsx", "js", "py", "sh", "yml", "yaml", "toml", "json"],
-        Some("Resolve the conflict, delete the marker lines and both sides you did not keep, then stage the file again."),
-    ));
-
-    // GB-764 / GB-758 / GB-762: a temp path whose only uniqueness is the pid collides in a sandbox.
-    rules.push(Rule::new(
-        "RUST-PID-ONLY-TEMP-PATH",
-        "rust",
-        Severity::Warning,
-        "Temporary Path Unique Only By Process Id",
-        "A temp directory or file named from std::process::id() alone is unique per process only where a process has its own pid (GB-758/GB-762): in an agent sandbox every process reports pid 1, two runs share one path and one of them deletes the other's tree.",
-        r#"\.join\(format!\("[^"]*\{\}"\s*,\s*std::process::id\(\)\s*\)"#,
-        &["rs"],
-        Some("Add entropy that is not the pid (a counter, a nonce, the test's own label) or use a crate that creates the exclusive directory for you."),
-    ));
-
-    // GB-745: a release must fail naming the engine major that has no action track.
-    rules.push(Rule::new(
-        "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
-        "ci",
-        Severity::Error,
-        "Release Track Map Defaults Without Naming The Major",
-        "The release workflow maps the engine major to the action track; a default arm that exits silently makes a new major fail at 'Move major tag', after the binary is published and the number burnt (GB-745).",
-        r"(?m)^\s*\*\)\s*exit\s+[1-9]+\s*;;?\s*$",
-        &["yml", "yaml"],
-        Some("Name the missing major in the default arm: `*) echo \"no action track declared for $major\" >&2; exit 1 ;;`."),
-    ));
-
-    // GB-771: the deny list must not pre-deny a verb that needs no terminal.
-    rules.push(Rule::new(
-        "GATE-POLICY-DENIES-OWNER-FREE-VERB",
-        "gov",
-        Severity::Warning,
-        "Agent Deny List Refuses An Owner-Free Verb",
-        "`stenio backlog adopt` needs no terminal since PR #137 (README: it records a backlog_adopt event with --why); a GATE-SELF pattern on the bare command refuses an agent shell that changes nothing, and the pattern cannot be satisfied because it matches the command text before the process runs.",
-        r#""stenio backlog adopt !--help""#,
-        &["toml"],
-        Some("Deny only the acceptance of a changed file: `\"stenio backlog adopt --force !--help\"`."),
-    ));
-
-    // GB-763: counting systemctl --failed raw starts from a floor of dead session scopes.
-    rules.push(Rule::new(
-        "HOMELAB-FAILED-UNITS-RAW-COUNT",
-        "infra",
-        Severity::Warning,
-        "Failed Units Counted Without Excluding Session Scopes",
-        "A pipeline that counts `systemctl --failed` directly mixes dead ssh session-*.scope units with real failures: kuaray answers 42, of which 41 are session scopes, so the one real failure is invisible (GB-763).",
-        r"(?m)^[^\n]*systemctl\s+--failed(?:\s+-[-a-z=0-9]+)*\s*\|\s*(?:wc\s+-l|rg\s+-c)",
-        &["sh"],
-        Some("Filter the transient scopes before counting (`| rg -v 'session-.*\\.scope'`) and print the excluded count, or report through `stenio health`."),
-    ));
-
     // ── 37. Governance: Shell Redirection into a Protected Instruction File ──
     rules.push(Rule::new(
         "GATE-PROTECTED-SHELL-WRITE",
@@ -1057,7 +977,65 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
     ));
 
-    // ── 43. Batch pr153: rules the fleet kept finding by hand ──
+    // ── 43. Batch pr151: rules the fleet kept finding by hand ──
+
+    // GB-756: a merge conflict cannot land as content.
+    rules.push(Rule::new(
+        "CODE-MERGE-CONFLICT-MARKERS",
+        "gov",
+        Severity::Error,
+        "Merge Conflict Marker Committed",
+        "A line of seven '<', '=' or '>' is a conflict marker: the file was added to the index with the unresolved conflict inside it, so the repository ships a document that renders garbage.",
+        r"(?m)^(<{7}|={7}|>{7})( |$)",
+        &["md", "rs", "ts", "tsx", "js", "py", "sh", "yml", "yaml", "toml", "json"],
+        Some("Resolve the conflict, delete the marker lines and both sides you did not keep, then stage the file again."),
+    ));
+    // GB-764 / GB-758 / GB-762: a temp path whose only uniqueness is the pid collides in a sandbox.
+    rules.push(Rule::new(
+        "RUST-PID-ONLY-TEMP-PATH",
+        "rust",
+        Severity::Warning,
+        "Temporary Path Unique Only By Process Id",
+        "A temp directory or file named from std::process::id() alone is unique per process only where a process has its own pid (GB-758/GB-762): in an agent sandbox every process reports pid 1, two runs share one path and one of them deletes the other's tree.",
+        r#"\.join\(format!\("[^"]*\{\}"\s*,\s*std::process::id\(\)\s*\)"#,
+        &["rs"],
+        Some("Add entropy that is not the pid (a counter, a nonce, the test's own label) or use a crate that creates the exclusive directory for you."),
+    ));
+    // GB-745: a release must fail naming the engine major that has no action track.
+    rules.push(Rule::new(
+        "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
+        "ci",
+        Severity::Error,
+        "Release Track Map Defaults Without Naming The Major",
+        "The release workflow maps the engine major to the action track; a default arm that exits silently makes a new major fail at 'Move major tag', after the binary is published and the number burnt (GB-745).",
+        r"(?m)^\s*\*\)\s*exit\s+[1-9]+\s*;;?\s*$",
+        &["yml", "yaml"],
+        Some("Name the missing major in the default arm: `*) echo \"no action track declared for $major\" >&2; exit 1 ;;`."),
+    ));
+    // GB-771: the deny list must not pre-deny a verb that needs no terminal.
+    rules.push(Rule::new(
+        "GATE-POLICY-DENIES-OWNER-FREE-VERB",
+        "gov",
+        Severity::Warning,
+        "Agent Deny List Refuses An Owner-Free Verb",
+        "`stenio backlog adopt` needs no terminal since PR #137 (README: it records a backlog_adopt event with --why); a GATE-SELF pattern on the bare command refuses an agent shell that changes nothing, and the pattern cannot be satisfied because it matches the command text before the process runs.",
+        r#""stenio backlog adopt !--help""#,
+        &["toml"],
+        Some("Deny only the acceptance of a changed file: `\"stenio backlog adopt --force !--help\"`."),
+    ));
+    // GB-763: counting systemctl --failed raw starts from a floor of dead session scopes.
+    rules.push(Rule::new(
+        "HOMELAB-FAILED-UNITS-RAW-COUNT",
+        "infra",
+        Severity::Warning,
+        "Failed Units Counted Without Excluding Session Scopes",
+        "A pipeline that counts `systemctl --failed` directly mixes dead ssh session-*.scope units with real failures: kuaray answers 42, of which 41 are session scopes, so the one real failure is invisible (GB-763).",
+        r"(?m)^[^\n]*systemctl\s+--failed(?:\s+-[-a-z=0-9]+)*\s*\|\s*(?:wc\s+-l|rg\s+-c)",
+        &["sh"],
+        Some("Filter the transient scopes before counting (`| rg -v 'session-.*\\.scope'`) and print the excluded count, or report through `stenio health`."),
+    ));
+
+    // ── 44. Batch pr153: rules the fleet kept finding by hand ──
 
     // ── 38. Infrastructure: A Data Mount That Cannot Survive A Dead Disk ────
     // GB-706: /mnt/storage (sdb1) was unmounted since 2026-11-15, mnt-storage.mount failed
@@ -1143,93 +1121,6 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         &["md"],
         Some("Pick a canary domain neither deny list carries, and prove it with `dig` on every resolver before documenting it."),
     ));
-
-    // ── 44. Batch pr154: rules the fleet kept finding by hand ──
-
-    // ── 37. Infra: a container image pinned by tag alone (GB-331) ──────────
-    // An upstream base tag moved between two builds (local and registry images of one tag held
-    // different framework versions) and a third-party stack image moved under its tag before a
-    // production deploy. A pull that must be reproducible names a digest; the em dash here is
-    // the end of the line, so `image:tag@sha256:…` and `FROM scratch` stay silent.
-    rules.push(
-        Rule::new(
-            "IMAGE-PIN-DIGEST",
-            "infra",
-            Severity::Error,
-            "Container Image Pinned by Tag Without a Digest",
-            "A published tag can be re-pointed at any time. An image named by tag alone gives two builds of the same commit two different runtimes.",
-            r"(?m)^\s*FROM\s+(?:--platform=\S+\s+)?[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+\s*(?:[Aa][Ss]\s+\w+)?\s*$",
-            &["", "dockerfile", "prod"],
-            Some("Name the digest: FROM image:tag@sha256:<64 hex>; `docker buildx imagetools inspect image:tag` prints it."),
-        )
-        .only_in(&["Dockerfile"]),
-    );
-    // ── 38. Infra: a docker socket proxy with POST enabled (GB-323) ────────
-    // Three of five socket proxies ran with POST and CONTAINERS enabled and no authentication —
-    // root over the docker socket, reachable from the tailnet. The rule judges a file that
-    // actually runs the proxy, so a read-only proxy and an unrelated compose stay silent.
-    rules.push(
-        Rule::new(
-            "SOCKET-PROXY-POST",
-            "infra",
-            Severity::Error,
-            "Docker Socket Proxy Allows POST",
-            "A socket proxy with POST=1 hands root-equivalent control of the host to anything that can reach it; it is a write path to every container and volume.",
-            r#"(?m)^\s*POST\s*[:=]\s*["']?(?:1|true)\s*$"#,
-            &["yml", "yaml", "env"],
-            Some("Keep the proxy read-only: POST: 0 and CONTAINERS: 0. A verb enabled for a named consumer is a declared exception, not a default."),
-        )
-        .only_within("docker-socket-proxy"),
-    );
-    // ── 39. Governance: a repository copy of a built-in rule (GB-382) ──────
-    // The GOV-LOG-EN custom rule is a copy in ten repository files in three versions, so a fix
-    // in one repository never reaches the others. The built-in rule is the one definition.
-    rules.push(
-        Rule::new(
-            "CONF-CUSTOM-RULE-COPIES-BUILTIN",
-            "gov",
-            Severity::Error,
-            "Custom Rule Re-declares a Built-in Rule Id",
-            "A steniocheck.toml that declares an id the engine already ships is a drifting copy: it overrides the built-in rule in that repository and nowhere else.",
-            r#"(?m)^\s*id\s*=\s*"GOV-LOG-EN"\s*$"#,
-            &["toml"],
-            Some("Delete the [[rule]] block: GOV-LOG-EN ships with the engine. Change the built-in rule once, in the engine."),
-        )
-        .only_in(&["steniocheck.toml"]),
-    );
-    // ── 40. Governance: the OpenCode guard ignores the patch tool (GB-359) ─
-    // The plugin's tool switch lists write and edit only, so a config clobber made through
-    // `patch` never reaches the clobber guard. The file must name the tool it judges.
-    rules.push(
-        Rule::new(
-            "HOOK-PATCH-UNGUARDED",
-            "gov",
-            Severity::Error,
-            "Guard Plugin Does Not Judge the Patch Tool",
-            "A guard that lists the tools it judges and omits one of them fails open for that tool: the edit lands and no hook sees it.",
-            r"\bpatch\b",
-            &["ts"],
-            Some("Pass every file of a patch to the clobber guard before it is written."),
-        )
-        .only_in(&["rust-tools-guard"])
-        .must_contain(),
-    );
-    // ── 41. Governance: a queue row that leaves its directory (GB-344) ─────
-    // A published queue row pointed at ../agents/ and the vault scan said nothing, while the
-    // published copy reported three errors. A published queue is self-contained or it is red.
-    rules.push(
-        Rule::new(
-            "PUBLISHED-REF-OUTSIDE-TREE",
-            "gov",
-            Severity::Error,
-            "Queue Row Links Outside Its Directory",
-            "A queue row whose link starts with ../ resolves only in the tree it was written in; the published copy ships a broken reference.",
-            r"(?m)^\|\s*[*`]*\*\*[A-Z]{2}-\d+\*\*[*`]*\s*\|.*\]\(\.\./",
-            &["md"],
-            Some("Link inside the queue directory, or move the note with it. A published queue is self-contained."),
-        )
-        .only_in(&["backlog.md"]),
-    );
 
     // ── 45. Batch pr156: rules the fleet kept finding by hand ──
 
