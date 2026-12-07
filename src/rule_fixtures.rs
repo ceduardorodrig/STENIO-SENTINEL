@@ -445,6 +445,8 @@ fn reported(case: &Case, content: &str, label: &str) -> Result<bool, String> {
 fn every_rule_of_the_registry_fires_on_its_fixture_and_only_there() -> Result<(), String> {
     let rules = get_rules_from_config(&SteniocheckConfig::default());
     let cases = cases();
+    // A case whose id is not in the regex table is emitted by a specialized scanner
+    // (`frontend::audit_frontend_file`); its id still has to be a real rule of the registry.
     let uncovered: Vec<&str> = rules
         .iter()
         .map(|r| r.id.as_str())
@@ -456,7 +458,7 @@ fn every_rule_of_the_registry_fires_on_its_fixture_and_only_there() -> Result<()
     );
     let mut wrong = Vec::new();
     for case in &cases {
-        if !rules.iter().any(|r| r.id == case.id) {
+        if !rules.iter().any(|r| r.id == case.id) && !crate::registry::IDS.contains(&case.id) {
             wrong.push(format!("{}: fixture of a rule that is gone", case.id));
         }
         if !reported(case, &case.bad, "bad")? {

@@ -1877,6 +1877,35 @@ pub fn self_test_cases() -> Vec<(&'static str, bool)> {
     cases
 }
 
+/// SEC-WORDPRESS-HARDENING: an absent `DISALLOW_FILE_EDIT`, or one declared `false`, leaves
+/// WordPress's in-dashboard file editor open, which is code execution for a compromised admin.
+///
+/// The declaration is matched with whitespace and quote style normalised, so
+/// `define( 'DISALLOW_FILE_EDIT', FALSE );` is not mistaken for the hardened form.
+fn wordpress_hardening_violation(path_str: &str, content: &str) -> Option<Violation> {
+    let squashed: String = content
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let declared = squashed.contains("disallow_file_edit");
+    let disabled = squashed.contains("'disallow_file_edit',false")
+        || squashed.contains("\"disallow_file_edit\",false");
+    if declared && !disabled {
+        return None;
+    }
+    Some(Violation {
+        rule_id: "SEC-WORDPRESS-HARDENING".to_string(),
+        rule_name: "WordPress In-Dashboard File Editing Enabled".to_string(),
+        severity: Severity::Error,
+        file_path: path_str.to_string(),
+        line_number: 1,
+        snippet: "wp-config.php".to_string(),
+        message: "WordPress configuration is missing DISALLOW_FILE_EDIT=true. In-dashboard file editing allows code execution on compromised admin accounts (Incident 2026-10).".to_string(),
+        suggestion: Some("Add \"define( 'DISALLOW_FILE_EDIT', true );\" to wp-config.php.".to_string()),
+    })
+}
+
 /// `code_debt` gates the rules that only make sense for code WE own.
 ///
 /// `homelab` passes `true`: a loose `.py` in our own tree is debt to migrate.
@@ -2069,25 +2098,19 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                 {
                     violations.push(violation);
                 }
+            }
+        }
 
-                // ── 4. WordPress Hardening Guard (SEC-WORDPRESS-HARDENING) ────
-                if file_name == "wp-config.php" {
-                    if !content.contains("DISALLOW_FILE_EDIT")
-                        || content.contains("define('DISALLOW_FILE_EDIT', false)")
-                        || content.contains("define( 'DISALLOW_FILE_EDIT', false )")
-                    {
-                        violations.push(Violation {
-                            rule_id: "SEC-WORDPRESS-HARDENING".to_string(),
-                            rule_name: "WordPress In-Dashboard File Editing Enabled".to_string(),
-                            severity: Severity::Error,
-                            file_path: path_str.clone(),
-                            line_number: 1,
-                            snippet: "wp-config.php".to_string(),
-                            message: "WordPress configuration is missing DISALLOW_FILE_EDIT. In-dashboard file editing allows code execution on compromised admin accounts (Incident 2026-10).".to_string(),
-                            suggestion: Some("Add \"define( 'DISALLOW_FILE_EDIT', true );\" to wp-config.php.".to_string()),
-                        });
-                    }
-                }
+        // ── 4. WordPress Hardening Guard (SEC-WORDPRESS-HARDENING) ───────────
+        // `wp-config.php` is a PHP file, not a systemd unit. Judged here, beside the
+        // unit branch, because inside it the `.service`/`.timer` extension gate above
+        // meant the check could never run (the rule was dead).
+        if file_name == "wp-config.php" {
+            scanned_count += 1;
+            if let Ok(content) = fs::read_to_string(&path)
+                && let Some(violation) = wordpress_hardening_violation(&path_str, &content)
+            {
+                violations.push(violation);
             }
         }
 
@@ -2988,5 +3011,29 @@ services:
             1,
             "a token as the value stays a finding"
         );
+    }
+
+    /// SEC-WORDPRESS-HARDENING: a `wp-config.php` is a PHP file, never a `.service`/`.timer`.
+    /// The check used to live inside the systemd extension branch and could not fire at all;
+    /// this plants the real tree and proves both directions.
+    #[test]
+    fn wordpress_config_without_the_constant_is_reported_and_a_hardened_one_is_not() {
+        let root = std::env::temp_dir().join(format!("stenio-wp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        assert!(fs::create_dir_all(&root).is_ok());
+        let file = root.join("wp-config.php");
+        let hits = |content: &str| {
+            assert!(fs::write(&file, content).is_ok());
+            audit_infrastructure(&root, false)
+                .violations
+                .iter()
+                .filter(|v| v.rule_id == "SEC-WORDPRESS-HARDENING")
+                .count()
+        };
+        assert_eq!(hits("<?php\ndefine( 'DISALLOW_FILE_EDIT', false );\n"), 1);
+        assert_eq!(hits("<?php\n// no editor constant at all\n"), 1);
+        assert_eq!(hits("<?php\ndefine( 'DISALLOW_FILE_EDIT', true );\n"), 0);
+        assert_eq!(hits("<?php\ndefine(\"DISALLOW_FILE_EDIT\", TRUE);\n"), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }
