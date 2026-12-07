@@ -577,10 +577,10 @@ fn scopes_in_text(text: &str, default_scope: Option<&str>) -> Vec<String> {
     if frappe_command_re().is_some_and(|re| re.is_match(text)) {
         out.push(FRAPPE_SCOPE.to_string());
     }
-    if out.is_empty() {
-        if let Some(d) = default_scope.filter(|d| !d.is_empty()) {
-            out.push(d.to_lowercase());
-        }
+    if out.is_empty()
+        && let Some(d) = default_scope.filter(|d| !d.is_empty())
+    {
+        out.push(d.to_lowercase());
     }
     out
 }
@@ -606,10 +606,12 @@ fn scan_called_scripts<T>(run: &str, root: &Path, mut scan: impl FnMut(&str) -> 
         let f = tok
             .trim_matches(|c| c == '"' || c == '\'')
             .trim_start_matches("./");
-        if f.ends_with(".sh") && !f.contains("..") && !f.starts_with('/') {
-            if let Ok(body) = fs::read_to_string(root.join(f)) {
-                out.extend(scan(&body));
-            }
+        if f.ends_with(".sh")
+            && !f.contains("..")
+            && !f.starts_with('/')
+            && let Ok(body) = fs::read_to_string(root.join(f))
+        {
+            out.extend(scan(&body));
         }
     }
     out
@@ -643,7 +645,7 @@ fn calls_in_text(text: &str, default_scope: Option<&str>) -> Vec<Call> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for seg in text.split(|c| matches!(c, '\n' | ';' | '|' | '&')) {
+    for seg in text.split(['\n', ';', '|', '&']) {
         if !seg.contains("stenio") {
             continue;
         }

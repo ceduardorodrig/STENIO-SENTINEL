@@ -118,13 +118,14 @@ pub fn audit_homelab(repo_root: &Path) -> HomelabReport {
         }
 
         // Validation B: NFS Mounts in /etc/fstab or scripts
-        if ext == "sh" || ext == "md" || file_name == "fstab" {
-            if let Ok(content) = fs::read_to_string(&path) {
-                for (line_idx, line) in content.lines().enumerate() {
-                    if (line.contains("nfs") || line.contains("nfs4"))
-                        && (line.contains(",hard") || line.contains("hard,"))
-                    {
-                        violations.push(Violation {
+        if (ext == "sh" || ext == "md" || file_name == "fstab")
+            && let Ok(content) = fs::read_to_string(&path)
+        {
+            for (line_idx, line) in content.lines().enumerate() {
+                if (line.contains("nfs") || line.contains("nfs4"))
+                    && (line.contains(",hard") || line.contains("hard,"))
+                {
+                    violations.push(Violation {
                             rule_id: "HOMELAB-NFS-SOFT".to_string(),
                             rule_name: "Prohibition of Hard NFS Mounts".to_string(),
                             severity: Severity::Error,
@@ -134,7 +135,6 @@ pub fn audit_homelab(repo_root: &Path) -> HomelabReport {
                             message: "NFS mounts over VPN/Tailscale must never use 'hard' (risk of kernel deadlock).".to_string(),
                             suggestion: Some("Replace 'hard' with 'soft,timeo=30,retrans=2,_netdev,x-systemd.automount'.".to_string()),
                         });
-                    }
                 }
             }
         }

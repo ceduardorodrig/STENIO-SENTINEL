@@ -143,7 +143,7 @@ pub fn audit_migrations(root: &Path) -> MigrationAuditResult {
     }
 
     // Sort by version
-    sql_files.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    sql_files.sort_by_key(|a| (a.0, a.1));
 
     let total = sql_files.len();
     if errors.is_empty() {

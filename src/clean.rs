@@ -150,80 +150,77 @@ pub fn run_clean(root: &Path, mode: &str, dry_run: bool) -> Result<CleanReport> 
                 continue;
             }
 
-            if entry.file_type().map_or(false, |ft| ft.is_dir()) {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name == "target" {
-                        // Confirm if it is a Cargo target (parent directory has Cargo.toml)
-                        let parent = p.parent().unwrap_or(root);
-                        if parent.join("Cargo.toml").is_file() {
-                            let rel = p
-                                .strip_prefix(root)
-                                .unwrap_or(p)
-                                .to_string_lossy()
-                                .to_string();
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name == "target"
+            {
+                // Confirm if it is a Cargo target (parent directory has Cargo.toml)
+                let parent = p.parent().unwrap_or(root);
+                if parent.join("Cargo.toml").is_file() {
+                    let rel = p
+                        .strip_prefix(root)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .to_string();
 
-                            if deep_target_wipe {
-                                // Total target/ cleanup
-                                let sz = dir_size(p);
-                                if sz > 0 {
-                                    items.push(CleanItem {
-                                        path: p.to_path_buf(),
-                                        rel_path: rel,
-                                        bytes: sz,
-                                        is_dir: true,
-                                        category: CleanCategory::RustTarget,
-                                        description: "Complete Rust build tree (target/)"
-                                            .to_string(),
-                                    });
-                                }
-                            } else {
-                                // Safe mode: cleans target/debug and target/incremental, preserving target/release
-                                let debug_dir = p.join("debug");
-                                if debug_dir.is_dir() {
-                                    let sz = dir_size(&debug_dir);
-                                    if sz > 0 {
-                                        items.push(CleanItem {
-                                            path: debug_dir,
-                                            rel_path: format!("{}/debug", rel),
-                                            bytes: sz,
-                                            is_dir: true,
-                                            category: CleanCategory::RustTarget,
-                                            description: "Debug compilation artifacts".to_string(),
-                                        });
-                                    }
-                                }
+                    if deep_target_wipe {
+                        // Total target/ cleanup
+                        let sz = dir_size(p);
+                        if sz > 0 {
+                            items.push(CleanItem {
+                                path: p.to_path_buf(),
+                                rel_path: rel,
+                                bytes: sz,
+                                is_dir: true,
+                                category: CleanCategory::RustTarget,
+                                description: "Complete Rust build tree (target/)".to_string(),
+                            });
+                        }
+                    } else {
+                        // Safe mode: cleans target/debug and target/incremental, preserving target/release
+                        let debug_dir = p.join("debug");
+                        if debug_dir.is_dir() {
+                            let sz = dir_size(&debug_dir);
+                            if sz > 0 {
+                                items.push(CleanItem {
+                                    path: debug_dir,
+                                    rel_path: format!("{}/debug", rel),
+                                    bytes: sz,
+                                    is_dir: true,
+                                    category: CleanCategory::RustTarget,
+                                    description: "Debug compilation artifacts".to_string(),
+                                });
+                            }
+                        }
 
-                                let incr_dir = p.join("incremental");
-                                if incr_dir.is_dir() {
-                                    let sz = dir_size(&incr_dir);
-                                    if sz > 0 {
-                                        items.push(CleanItem {
-                                            path: incr_dir,
-                                            rel_path: format!("{}/incremental", rel),
-                                            bytes: sz,
-                                            is_dir: true,
-                                            category: CleanCategory::RustTarget,
-                                            description: "Incremental compilation cache"
-                                                .to_string(),
-                                        });
-                                    }
-                                }
+                        let incr_dir = p.join("incremental");
+                        if incr_dir.is_dir() {
+                            let sz = dir_size(&incr_dir);
+                            if sz > 0 {
+                                items.push(CleanItem {
+                                    path: incr_dir,
+                                    rel_path: format!("{}/incremental", rel),
+                                    bytes: sz,
+                                    is_dir: true,
+                                    category: CleanCategory::RustTarget,
+                                    description: "Incremental compilation cache".to_string(),
+                                });
+                            }
+                        }
 
-                                let doc_dir = p.join("doc");
-                                if doc_dir.is_dir() {
-                                    let sz = dir_size(&doc_dir);
-                                    if sz > 0 {
-                                        items.push(CleanItem {
-                                            path: doc_dir,
-                                            rel_path: format!("{}/doc", rel),
-                                            bytes: sz,
-                                            is_dir: true,
-                                            category: CleanCategory::RustTarget,
-                                            description: "Generated HTML documentation (rustdoc)"
-                                                .to_string(),
-                                        });
-                                    }
-                                }
+                        let doc_dir = p.join("doc");
+                        if doc_dir.is_dir() {
+                            let sz = dir_size(&doc_dir);
+                            if sz > 0 {
+                                items.push(CleanItem {
+                                    path: doc_dir,
+                                    rel_path: format!("{}/doc", rel),
+                                    bytes: sz,
+                                    is_dir: true,
+                                    category: CleanCategory::RustTarget,
+                                    description: "Generated HTML documentation (rustdoc)"
+                                        .to_string(),
+                                });
                             }
                         }
                     }
@@ -269,7 +266,7 @@ pub fn run_clean(root: &Path, mode: &str, dry_run: bool) -> Result<CleanReport> 
                 .to_string_lossy()
                 .to_string();
 
-            if entry.file_type().map_or(false, |ft| ft.is_dir()) {
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     let desc = if name == "__pycache__" && !path_str.contains("/.venv/") {
                         Some("Cached Python bytecode (__pycache__)")
@@ -290,87 +287,84 @@ pub fn run_clean(root: &Path, mode: &str, dry_run: bool) -> Result<CleanReport> 
                         });
                     }
                 }
-            } else if entry.file_type().map_or(false, |ft| ft.is_file()) {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if is_temp_file(name) {
-                        let sz = entry.metadata().map_or(0, |m| m.len());
-                        items.push(CleanItem {
-                            path: p.to_path_buf(),
-                            rel_path: rel,
-                            bytes: sz,
-                            is_dir: false,
-                            category: CleanCategory::TempJunk,
-                            description: "Residual temporary file".to_string(),
-                        });
-                    }
-                }
+            } else if entry.file_type().is_some_and(|ft| ft.is_file())
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && is_temp_file(name)
+            {
+                let sz = entry.metadata().map_or(0, |m| m.len());
+                items.push(CleanItem {
+                    path: p.to_path_buf(),
+                    rel_path: rel,
+                    bytes: sz,
+                    is_dir: false,
+                    category: CleanCategory::TempJunk,
+                    description: "Residual temporary file".to_string(),
+                });
             }
         }
     }
 
     // ── 2.5. Locate Docker Waste (Dangling images, containers, and build cache) ──
-    if clean_docker {
-        if let Ok(output) = std::process::Command::new("docker")
+    if clean_docker
+        && let Ok(output) = std::process::Command::new("docker")
             .args(["system", "df", "--format", "{{json .}}"])
             .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                        let row_type = val.get("Type").and_then(|v| v.as_str()).unwrap_or("");
-                        let active = val.get("Active").and_then(|v| v.as_str()).unwrap_or("0");
-                        let total = val
-                            .get("TotalCount")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("0");
-                        let reclaimable = val
-                            .get("Reclaimable")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let bytes = parse_docker_size(reclaimable);
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                let row_type = val.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+                let active = val.get("Active").and_then(|v| v.as_str()).unwrap_or("0");
+                let total = val
+                    .get("TotalCount")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0");
+                let reclaimable = val
+                    .get("Reclaimable")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let bytes = parse_docker_size(reclaimable);
 
-                        if bytes > 0 {
-                            match row_type {
-                                "Images" => {
-                                    items.push(CleanItem {
-                                        path: PathBuf::from("docker://images/dangling"),
-                                        rel_path: "docker/images (dangling & unused)".to_string(),
-                                        bytes,
-                                        is_dir: false,
-                                        category: CleanCategory::Docker,
-                                        description: format!(
-                                            "Disposable Docker images ({}/{} active)",
-                                            active, total
-                                        ),
-                                    });
-                                }
-                                "Containers" => {
-                                    items.push(CleanItem {
-                                        path: PathBuf::from("docker://containers/stopped"),
-                                        rel_path: "docker/containers (stopped)".to_string(),
-                                        bytes,
-                                        is_dir: false,
-                                        category: CleanCategory::Docker,
-                                        description: format!(
-                                            "Stopped containers ({}/{} active)",
-                                            active, total
-                                        ),
-                                    });
-                                }
-                                "Build Cache" if mode == "docker" || mode == "all" => {
-                                    items.push(CleanItem {
-                                        path: PathBuf::from("docker://builder/cache"),
-                                        rel_path: "docker/build-cache".to_string(),
-                                        bytes,
-                                        is_dir: false,
-                                        category: CleanCategory::Docker,
-                                        description: "Intermediate Docker build cache".to_string(),
-                                    });
-                                }
-                                _ => {}
-                            }
+                if bytes > 0 {
+                    match row_type {
+                        "Images" => {
+                            items.push(CleanItem {
+                                path: PathBuf::from("docker://images/dangling"),
+                                rel_path: "docker/images (dangling & unused)".to_string(),
+                                bytes,
+                                is_dir: false,
+                                category: CleanCategory::Docker,
+                                description: format!(
+                                    "Disposable Docker images ({}/{} active)",
+                                    active, total
+                                ),
+                            });
                         }
+                        "Containers" => {
+                            items.push(CleanItem {
+                                path: PathBuf::from("docker://containers/stopped"),
+                                rel_path: "docker/containers (stopped)".to_string(),
+                                bytes,
+                                is_dir: false,
+                                category: CleanCategory::Docker,
+                                description: format!(
+                                    "Stopped containers ({}/{} active)",
+                                    active, total
+                                ),
+                            });
+                        }
+                        "Build Cache" if mode == "docker" || mode == "all" => {
+                            items.push(CleanItem {
+                                path: PathBuf::from("docker://builder/cache"),
+                                rel_path: "docker/build-cache".to_string(),
+                                bytes,
+                                is_dir: false,
+                                category: CleanCategory::Docker,
+                                description: "Intermediate Docker build cache".to_string(),
+                            });
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -456,7 +450,7 @@ pub fn print_clean_report(report: &CleanReport) {
 
     println!("{}", "Cataloged items for hygiene (sorted by size):".bold());
     let mut sorted_items = report.items.clone();
-    sorted_items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    sorted_items.sort_by_key(|item| std::cmp::Reverse(item.bytes));
 
     let max_display = 25;
     for (idx, item) in sorted_items.iter().enumerate() {

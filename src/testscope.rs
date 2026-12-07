@@ -85,29 +85,29 @@ fn walk(stream: TokenStream, found: &mut Vec<(usize, usize)>) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut i = 0;
     while i < tokens.len() {
-        if let TokenTree::Punct(hash) = &tokens[i] {
-            if hash.as_char() == '#' {
-                let inner =
-                    matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
-                let at = i + 1 + usize::from(inner);
-                if let Some(TokenTree::Group(g)) = tokens.get(at) {
-                    if g.delimiter() == Delimiter::Bracket && is_test_attribute(g.stream()) {
-                        let start = hash.span().start().line;
-                        if inner {
-                            // `#![cfg(test)]` covers the rest of the enclosing block or file.
-                            let end = tokens.last().map_or(start, |t| t.span().end().line);
-                            found.push((start, end));
-                            return;
-                        }
-                        let rest = &tokens[at + 1..];
-                        let (end, used) = item_end(rest, start);
+        if let TokenTree::Punct(hash) = &tokens[i]
+            && hash.as_char() == '#'
+        {
+            let inner =
+                matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+            let at = i + 1 + usize::from(inner);
+            if let Some(TokenTree::Group(g)) = tokens.get(at) {
+                if g.delimiter() == Delimiter::Bracket && is_test_attribute(g.stream()) {
+                    let start = hash.span().start().line;
+                    if inner {
+                        // `#![cfg(test)]` covers the rest of the enclosing block or file.
+                        let end = tokens.last().map_or(start, |t| t.span().end().line);
                         found.push((start, end));
-                        i = at + 1 + used;
-                        continue;
+                        return;
                     }
-                    i = at + 1;
+                    let rest = &tokens[at + 1..];
+                    let (end, used) = item_end(rest, start);
+                    found.push((start, end));
+                    i = at + 1 + used;
                     continue;
                 }
+                i = at + 1;
+                continue;
             }
         }
         if let TokenTree::Group(g) = &tokens[i] {

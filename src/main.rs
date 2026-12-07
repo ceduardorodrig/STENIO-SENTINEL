@@ -34,6 +34,10 @@ mod frappe_perm;
 mod frappe_whitelist;
 mod frontend;
 mod gaming;
+#[allow(
+    clippy::question_mark,
+    reason = "src/gate/grant.rs is a GATE-TRUST file an agent may not edit: the `?` rewrite is behaviour-identical but the file is owner-gated"
+)]
 mod gate;
 mod gitfiles;
 mod gov;
@@ -974,8 +978,8 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
     let en_comment = "// user validation";
     let extracted_pt = crate::comments::extract_comment("rs", pt_comment);
     let extracted_en = crate::comments::extract_comment("rs", en_comment);
-    let is_pt_detected = extracted_pt.map_or(false, crate::comments::is_portuguese_comment);
-    let is_en_detected = extracted_en.map_or(false, crate::comments::is_portuguese_comment);
+    let is_pt_detected = extracted_pt.is_some_and(crate::comments::is_portuguese_comment);
+    let is_en_detected = extracted_en.is_some_and(crate::comments::is_portuguese_comment);
     if is_pt_detected && !is_en_detected {
         passed += 1;
         println!(

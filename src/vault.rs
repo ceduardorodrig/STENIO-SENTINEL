@@ -112,13 +112,14 @@ pub fn audit_vault(vault_root: &Path) -> VaultReport {
             // Validation 2: Valid Tags Audit against canonical taxonomy
             if let Some(frontmatter_end) = content[3..].find("---") {
                 let fm = &content[3..3 + frontmatter_end];
-                if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(fm) {
-                    if let Some(tags_val) = yaml.get("tags").and_then(|t| t.as_sequence()) {
-                        for t in tags_val {
-                            if let Some(tag_str) = t.as_str() {
-                                let clean = tag_str.trim_start_matches('#');
-                                if !valid_tags.is_empty() && !valid_tags.contains(clean) {
-                                    violations.push(Violation {
+                if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(fm)
+                    && let Some(tags_val) = yaml.get("tags").and_then(|t| t.as_sequence())
+                {
+                    for t in tags_val {
+                        if let Some(tag_str) = t.as_str() {
+                            let clean = tag_str.trim_start_matches('#');
+                            if !valid_tags.is_empty() && !valid_tags.contains(clean) {
+                                violations.push(Violation {
                                         rule_id: "VAULT-TAG-TAXONOMY".to_string(),
                                         rule_name: "Tag Outside Official Taxonomy".to_string(),
                                         severity: Severity::Warning,
@@ -128,7 +129,6 @@ pub fn audit_vault(vault_root: &Path) -> VaultReport {
                                         message: format!("Tag '{}' is not cataloged in governance/_tags.md.", clean),
                                         suggestion: Some("Use only approved tags in governance/_tags.md or formally add it there.".to_string()),
                                     });
-                                }
                             }
                         }
                     }
@@ -156,9 +156,9 @@ pub fn audit_vault(vault_root: &Path) -> VaultReport {
                             && (link_target.ends_with(".md")
                                 || link_target.ends_with(".png")
                                 || link_target.ends_with(".jpg"))
+                            && !link_resolves(&vault_base, &path, link_target)
                         {
-                            if !link_resolves(&vault_base, &path, link_target) {
-                                violations.push(Violation {
+                            violations.push(Violation {
                                     rule_id: "VAULT-BROKEN-LINK".to_string(),
                                     rule_name: "Broken Link in Markdown".to_string(),
                                     severity: Severity::Warning,
@@ -168,7 +168,6 @@ pub fn audit_vault(vault_root: &Path) -> VaultReport {
                                     message: format!("Link points to non-existent file: '{}' (tried from the citing file's folder and from the vault root {})", link_target, vault_base.display()),
                                     suggestion: Some("Update relative path or remove reference to deleted/moved file.".to_string()),
                                 });
-                            }
                         }
                         start_search = actual_open + close + 1;
                     } else {
@@ -198,23 +197,24 @@ pub fn audit_vault(vault_root: &Path) -> VaultReport {
 
     // Validation 4: Strict Directory Naming in projects/ (YYMMDD-contractor-name)
     let projects_dir = vault_root.join("projects");
-    if projects_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&projects_dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().map_or(false, |ft| ft.is_dir()) {
-                    let dir_name = entry.file_name().to_string_lossy().to_string();
-                    if dir_name == "cold-storage" {
-                        continue;
-                    }
-                    let is_valid_project_name = dir_name.len() >= 8
-                        && dir_name[0..6].chars().all(|c| c.is_ascii_digit())
-                        && dir_name.chars().nth(6) == Some('-')
-                        && dir_name
-                            .chars()
-                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if projects_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&projects_dir)
+    {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                let dir_name = entry.file_name().to_string_lossy().to_string();
+                if dir_name == "cold-storage" {
+                    continue;
+                }
+                let is_valid_project_name = dir_name.len() >= 8
+                    && dir_name[0..6].chars().all(|c| c.is_ascii_digit())
+                    && dir_name.chars().nth(6) == Some('-')
+                    && dir_name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
 
-                    if !is_valid_project_name && !dir_name.starts_with('.') {
-                        violations.push(Violation {
+                if !is_valid_project_name && !dir_name.starts_with('.') {
+                    violations.push(Violation {
                             rule_id: "PROJECT-NAMING-CONVENTION".to_string(),
                             rule_name: "Canonical Project Naming Convention (YYMMDD-...)".to_string(),
                             severity: Severity::Warning,
@@ -224,32 +224,32 @@ pub fn audit_vault(vault_root: &Path) -> VaultReport {
                             message: format!("Project directory 'projects/{}' deviates from canonical YYMMDD-contractor-name format.", dir_name),
                             suggestion: Some("Rename to YYMMDD-contractor-name format in lowercase with hyphens.".to_string()),
                         });
+                }
+
+                // Validation 5: Inactivity Alert > 30 Days (PROJECT-AUTO-COLD-STORAGE)
+                // Calculates latest modification recursively across all project files
+                let mut latest_mod_time = entry.metadata().ok().and_then(|m| m.modified().ok());
+                let project_walker = WalkBuilder::new(entry.path())
+                    .hidden(true)
+                    .parents(false)
+                    .git_ignore(true)
+                    .build();
+
+                for sub_entry in project_walker.flatten() {
+                    if let Ok(sub_meta) = sub_entry.metadata()
+                        && let Ok(sub_mtime) = sub_meta.modified()
+                        && latest_mod_time.is_none_or(|cur| sub_mtime > cur)
+                    {
+                        latest_mod_time = Some(sub_mtime);
                     }
+                }
 
-                    // Validation 5: Inactivity Alert > 30 Days (PROJECT-AUTO-COLD-STORAGE)
-                    // Calculates latest modification recursively across all project files
-                    let mut latest_mod_time = entry.metadata().ok().and_then(|m| m.modified().ok());
-                    let project_walker = WalkBuilder::new(entry.path())
-                        .hidden(true)
-                        .parents(false)
-                        .git_ignore(true)
-                        .build();
-
-                    for sub_entry in project_walker.flatten() {
-                        if let Ok(sub_meta) = sub_entry.metadata() {
-                            if let Ok(sub_mtime) = sub_meta.modified() {
-                                if latest_mod_time.map_or(true, |cur| sub_mtime > cur) {
-                                    latest_mod_time = Some(sub_mtime);
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(mod_time) = latest_mod_time {
-                        if let Ok(elapsed) = mod_time.elapsed() {
-                            let days = elapsed.as_secs() / (3600 * 24);
-                            if days > 30 {
-                                violations.push(Violation {
+                if let Some(mod_time) = latest_mod_time
+                    && let Ok(elapsed) = mod_time.elapsed()
+                {
+                    let days = elapsed.as_secs() / (3600 * 24);
+                    if days > 30 {
+                        violations.push(Violation {
                                     rule_id: "PROJECT-AUTO-COLD-STORAGE".to_string(),
                                     rule_name: "Project Inactive for More Than 30 Days".to_string(),
                                     severity: Severity::Warning,
@@ -259,8 +259,6 @@ pub fn audit_vault(vault_root: &Path) -> VaultReport {
                                     message: format!("Project 'projects/{}' has had no modifications for over {} days.", dir_name, days),
                                     suggestion: Some("Archive to projects/cold-storage/ according to governance/cold-storage.md and run stenio --scope all to validate integrity.".to_string()),
                                 });
-                            }
-                        }
                     }
                 }
             }

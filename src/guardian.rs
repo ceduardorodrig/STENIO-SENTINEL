@@ -697,14 +697,14 @@ fn audit_critical_modules(
                 let human_auth = std::env::var("STENIO_HUMAN_AUTHORIZATION").ok();
                 for required in required_strings {
                     if !anchor_present(&normalized, required) {
-                        if let Some(ref auth) = human_auth {
-                            if auth.contains(*required) || auth == "AUTHORIZED" || auth == "ALL" {
-                                override_messages.push(format!(
+                        if let Some(ref auth) = human_auth
+                            && (auth.contains(*required) || auth == "AUTHORIZED" || auth == "ALL")
+                        {
+                            override_messages.push(format!(
                                     "ℹ️ Modification/removal of '{}' [{}] authorized by human via STENIO_HUMAN_AUTHORIZATION.",
                                     required, module
                                 ));
-                                continue;
-                            }
+                            continue;
                         }
                         tamper_alerts.push(format!(
                             "🚨 CRITICAL TAMPER ALERT [{}]: mandatory invariant string '{}' was removed or altered without STENIO_HUMAN_AUTHORIZATION!",

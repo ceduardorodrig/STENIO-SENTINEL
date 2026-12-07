@@ -1213,6 +1213,10 @@ pub fn run_with(
 /// A blind review of one pull request diff (GB-522). The reviewer runs with the diff on its
 /// input, so it sees the change and nothing about the author. The receipt binds the repository,
 /// pull request, exact head and diff hash; `hub merge` judges it before merging.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per flag of `hub receipt review`: repo, pr, tree, head, diff, forced and the command are the CLI surface of a blind review"
+)]
 pub fn run_pr_diff(
     book: &mut Ledger<'_>,
     worker: &str,
@@ -1328,14 +1332,14 @@ fn review_verdict(exit: i32, stdout: &[u8], forced: Option<&str>) -> &'static st
             return "fail";
         }
     }
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout) {
-        if let Some(word) = map.get("verdict").and_then(Value::as_str) {
-            if word.eq_ignore_ascii_case("pass") {
-                return "pass";
-            }
-            if word.eq_ignore_ascii_case("fail") {
-                return "fail";
-            }
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout)
+        && let Some(word) = map.get("verdict").and_then(Value::as_str)
+    {
+        if word.eq_ignore_ascii_case("pass") {
+            return "pass";
+        }
+        if word.eq_ignore_ascii_case("fail") {
+            return "fail";
         }
     }
     if exit == 0 { "pass" } else { "fail" }

@@ -65,11 +65,11 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
 
     // ── 1. FRONT-AUDIO: AudioWorklet Firefox Compatibility ──────────────
     if file_name == "worklet-processor.js" {
-        if content.contains("globalThis.sampleRate")
-            || content.contains("typeof sampleRate !== 'undefined'")
+        if (content.contains("globalThis.sampleRate")
+            || content.contains("typeof sampleRate !== 'undefined'"))
+            && !whitelist.is_ignored(&path_str, "FRONT-AUDIO", "globalThis.sampleRate")
         {
-            if !whitelist.is_ignored(&path_str, "FRONT-AUDIO", "globalThis.sampleRate") {
-                violations.push(Violation {
+            violations.push(Violation {
                     rule_id: "FRONT-AUDIO".to_string(),
                     rule_name: "AudioWorklet Firefox Compatibility".to_string(),
                     severity: Severity::Error,
@@ -79,11 +79,11 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                     message: "AudioWorklet on Firefox breaks with globalThis.sampleRate; use this.sampleRate in the constructor.".to_string(),
                     suggestion: Some("Replace globalThis.sampleRate with this.sampleRate in the constructor.".to_string()),
                 });
-            }
         }
-        if !content.contains("this._sampleRate") {
-            if !whitelist.is_ignored(&path_str, "FRONT-AUDIO", "this._sampleRate") {
-                violations.push(Violation {
+        if !content.contains("this._sampleRate")
+            && !whitelist.is_ignored(&path_str, "FRONT-AUDIO", "this._sampleRate")
+        {
+            violations.push(Violation {
                     rule_id: "FRONT-AUDIO".to_string(),
                     rule_name: "AudioWorklet SampleRate Storage".to_string(),
                     severity: Severity::Warning,
@@ -93,15 +93,16 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                     message: "Store this.sampleRate into this._sampleRate in constructor for capture resilience.".to_string(),
                     suggestion: Some("Declare 'this._sampleRate = this.sampleRate;' in AudioWorkletProcessor constructor.".to_string()),
                 });
-            }
         }
     }
 
     // ── 2. FRONT-CLEANUP: Event and Timer Hygiene ────────────────────────
     if path_str.ends_with(".tsx") || path_str.ends_with(".ts") {
-        if content.contains("addEventListener(") && !content.contains("removeEventListener(") {
-            if !whitelist.is_ignored(&path_str, "FRONT-CLEANUP", "addEventListener") {
-                violations.push(Violation {
+        if content.contains("addEventListener(")
+            && !content.contains("removeEventListener(")
+            && !whitelist.is_ignored(&path_str, "FRONT-CLEANUP", "addEventListener")
+        {
+            violations.push(Violation {
                     rule_id: "FRONT-CLEANUP".to_string(),
                     rule_name: "EventListener Missing Cleanup".to_string(),
                     severity: Severity::Warning,
@@ -111,12 +112,13 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                     message: "Component attaches event listener without cleanup return in useEffect (memory leak risk).".to_string(),
                     suggestion: Some("Return a cleanup function in useEffect calling removeEventListener(event, handler).".to_string()),
                 });
-            }
         }
 
-        if content.contains("setInterval(") && !content.contains("clearInterval(") {
-            if !whitelist.is_ignored(&path_str, "FRONT-CLEANUP", "setInterval") {
-                violations.push(Violation {
+        if content.contains("setInterval(")
+            && !content.contains("clearInterval(")
+            && !whitelist.is_ignored(&path_str, "FRONT-CLEANUP", "setInterval")
+        {
+            violations.push(Violation {
                     rule_id: "FRONT-CLEANUP".to_string(),
                     rule_name: "setInterval Timer Missing Cleanup".to_string(),
                     severity: Severity::Warning,
@@ -126,17 +128,17 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                     message: "Timer setInterval lacks matching clearInterval on component unmount.".to_string(),
                     suggestion: Some("Store the timer ID and return '() => clearInterval(timerId)' in useEffect cleanup.".to_string()),
                 });
-            }
         }
     }
 
     // ── 3. FRONT-WAKELOCK: Screen WakeLock Release ───────────────────────
     if (path_str.ends_with(".tsx") || path_str.ends_with(".ts"))
         && content.contains("navigator.wakeLock.request(")
+        && !content.contains(".release()")
+        && !content.contains("wakeLock.release")
+        && !whitelist.is_ignored(&path_str, "FRONT-WAKELOCK", "wakeLock")
     {
-        if !content.contains(".release()") && !content.contains("wakeLock.release") {
-            if !whitelist.is_ignored(&path_str, "FRONT-WAKELOCK", "wakeLock") {
-                violations.push(Violation {
+        violations.push(Violation {
                     rule_id: "FRONT-WAKELOCK".to_string(),
                     rule_name: "Screen WakeLock Leak".to_string(),
                     severity: Severity::Warning,
@@ -146,14 +148,14 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                     message: "Screen wakeLock request must release lock in hook cleanup.".to_string(),
                     suggestion: Some("Invoke 'wakeLock.release()' inside hook cleanup function to release the screen lock.".to_string()),
                 });
-            }
-        }
     }
 
     // ── 4. FRONT-GLASSMORPHIC: Section Separation vs Glassmorphic Cards ──
-    if path_str.ends_with(".tsx") && (content.contains("<hr ") || content.contains("<hr/>")) {
-        if !whitelist.is_ignored(&path_str, "FRONT-GLASSMORPHIC", "<hr") {
-            violations.push(Violation {
+    if path_str.ends_with(".tsx")
+        && (content.contains("<hr ") || content.contains("<hr/>"))
+        && !whitelist.is_ignored(&path_str, "FRONT-GLASSMORPHIC", "<hr")
+    {
+        violations.push(Violation {
                 rule_id: "FRONT-GLASSMORPHIC".to_string(),
                 rule_name: "Glassmorphic Card Separation Law".to_string(),
                 severity: Severity::Warning,
@@ -163,7 +165,6 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                 message: "In Sumænimá design principles, avoid loose dividing lines (<hr>); isolate sections inside .sm-glass cards.".to_string(),
                 suggestion: Some("Remove <hr /> and separate content blocks using cards with the .sm-glass class.".to_string()),
             });
-        }
     }
 
     // ── 5. FRONT-HEX: Arbitrary Hex Colors in Tailwind (Rule 24) ─────────
@@ -172,9 +173,10 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
         && !path_str.contains("/themes/")
     {
         for (line_idx, line) in content.lines().enumerate() {
-            if line.contains("bg-[#") || line.contains("text-[#") || line.contains("border-[#") {
-                if !whitelist.is_ignored(&path_str, "FRONT-HEX", line) {
-                    violations.push(Violation {
+            if (line.contains("bg-[#") || line.contains("text-[#") || line.contains("border-[#"))
+                && !whitelist.is_ignored(&path_str, "FRONT-HEX", line)
+            {
+                violations.push(Violation {
                         rule_id: "FRONT-HEX".to_string(),
                         rule_name: "Arbitrary Hex Colors in Tailwind".to_string(),
                         severity: Severity::Warning,
@@ -184,7 +186,6 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                         message: "Rule 24 of AGENTS.md: Avoid loose arbitrary hex classes; use design system M3 surface and primary tokens.".to_string(),
                         suggestion: Some("Replace raw hex classes (e.g. bg-[#...]) with M3 tokens: bg-surface, text-primary, border-outline.".to_string()),
                     });
-                }
             }
         }
     }
@@ -285,9 +286,9 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                 && (line.contains("Icon") || line.contains("<svg"))
                 && !line.contains("aria-label")
                 && !line.contains("title=")
+                && !whitelist.is_ignored(&path_str, "FRONT-A11Y-BUTTON", line)
             {
-                if !whitelist.is_ignored(&path_str, "FRONT-A11Y-BUTTON", line) {
-                    violations.push(Violation {
+                violations.push(Violation {
                         rule_id: "FRONT-A11Y-BUTTON".to_string(),
                         rule_name: "Icon Button Missing aria-label".to_string(),
                         severity: Severity::Warning,
@@ -297,7 +298,6 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                         message: "Action buttons containing only icons require 'aria-label' or 'title' for screen reader accessibility.".to_string(),
                         suggestion: Some("Add aria-label=\"Action description\" or title=\"...\" attribute to <button> tag.".to_string()),
                     });
-                }
             }
         }
     }
@@ -305,9 +305,9 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     // ── 9. FRONT-AUDIO-WASM: Prohibition of Obsolete createScriptProcessor ──
     if (path_str.ends_with(".tsx") || path_str.ends_with(".ts") || path_str.ends_with(".js"))
         && content.contains("createScriptProcessor")
+        && !whitelist.is_ignored(&path_str, "FRONT-AUDIO-WASM", "createScriptProcessor")
     {
-        if !whitelist.is_ignored(&path_str, "FRONT-AUDIO-WASM", "createScriptProcessor") {
-            violations.push(Violation {
+        violations.push(Violation {
                 rule_id: "FRONT-AUDIO-WASM".to_string(),
                 rule_name: "Obsolete createScriptProcessor Usage".to_string(),
                 severity: Severity::Error,
@@ -317,7 +317,6 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                 message: "createScriptProcessor executes audio processing on the browser main rendering thread. Migrate to AudioWorkletNode and wasm-audio-dsp.".to_string(),
                 suggestion: Some("Migrate to AudioWorkletNode backed by the Rust WebAssembly module in wasm-audio.".to_string()),
             });
-        }
     }
 
     // ── 10. FRONT-COMPONENT-BUDGET: Monolithic Component Budget (>400 Lines) ──
@@ -404,14 +403,15 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 13. PERF-GPU-CONTAINMENT: CSS Containment in Dense Card Grids ───
-    if path_str.contains("features/arandu/components/") && path_str.ends_with(".tsx") {
-        if content.contains("<MagicCard")
-            && (content.contains(".map(") || content.contains("cards.map"))
-            && !content.contains("card-cell")
-            && !content.contains("contain-content")
-        {
-            if !whitelist.is_ignored(&path_str, "PERF-GPU-CONTAINMENT", "<MagicCard") {
-                violations.push(Violation {
+    if path_str.contains("features/arandu/components/")
+        && path_str.ends_with(".tsx")
+        && content.contains("<MagicCard")
+        && (content.contains(".map(") || content.contains("cards.map"))
+        && !content.contains("card-cell")
+        && !content.contains("contain-content")
+        && !whitelist.is_ignored(&path_str, "PERF-GPU-CONTAINMENT", "<MagicCard")
+    {
+        violations.push(Violation {
                     rule_id: "PERF-GPU-CONTAINMENT".to_string(),
                     rule_name: "Card Grid Missing CSS Containment (.card-cell)".to_string(),
                     severity: Severity::Warning,
@@ -421,8 +421,6 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                     message: "Component iterates over card collections without a '.card-cell' wrapper. Missing CSS containment triggers cascading repaints across neighbor cards during 3D tilt/hover.".to_string(),
                     suggestion: Some("Wrap each card inside <div className=\"card-cell\"><MagicCard ... /></div>.".to_string()),
                 });
-            }
-        }
     }
 
     // ── 14. PERF-GPU-WILL-CHANGE: Dynamic will-change vs Static Allocation ───
@@ -554,9 +552,10 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
         && (path_str.contains("frontend") || path_str.contains("web") || path_str.contains("/app/"))
     {
         // 18.1 Required <title> tag
-        if !content.contains("<title>") || !content.contains("</title>") {
-            if !whitelist.is_ignored(&path_str, "SEO-INDEX-METADATA", "<title>") {
-                violations.push(Violation {
+        if (!content.contains("<title>") || !content.contains("</title>"))
+            && !whitelist.is_ignored(&path_str, "SEO-INDEX-METADATA", "<title>")
+        {
+            violations.push(Violation {
                     rule_id: "SEO-INDEX-METADATA".to_string(),
                     rule_name: "Missing Page Title Tag".to_string(),
                     severity: Severity::Error,
@@ -566,15 +565,15 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                     message: "The document is missing an essential <title> tag. Search engines require a descriptive document title to index and rank the page.".to_string(),
                     suggestion: Some("Add a descriptive <title>Your Brand — Page Summary</title> inside <head>.".to_string()),
                 });
-            }
         }
 
         // 18.2 Required meta description
         let has_meta_description =
             content.contains("name=\"description\"") || content.contains("name='description'");
-        if !has_meta_description {
-            if !whitelist.is_ignored(&path_str, "SEO-INDEX-METADATA", "meta description") {
-                violations.push(Violation {
+        if !has_meta_description
+            && !whitelist.is_ignored(&path_str, "SEO-INDEX-METADATA", "meta description")
+        {
+            violations.push(Violation {
                     rule_id: "SEO-INDEX-METADATA".to_string(),
                     rule_name: "Missing Meta Description Tag".to_string(),
                     severity: Severity::Error,
@@ -584,7 +583,6 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                     message: "The document is missing a <meta name=\"description\"> tag. Search engines rely on this snippet to present page summaries in search results.".to_string(),
                     suggestion: Some("Add <meta name=\"description\" content=\"...\"> (120-160 characters) inside <head>.".to_string()),
                 });
-            }
         }
 
         // 18.3 Canonical URL tag
@@ -800,49 +798,44 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
         && (path_str.contains("pages/")
             || path_str.contains("features/")
             || path_str.contains("components/"))
+        && let Some(locales_dir) = find_locales_dir(path)
     {
-        if let Some(locales_dir) = find_locales_dir(path) {
-            for (line_idx, line) in content.lines().enumerate() {
-                let mut search_from = 0;
-                while let Some(rel_pos) = line[search_from..]
-                    .find("t('")
-                    .or_else(|| line[search_from..].find("t(\""))
-                {
-                    let call_start = search_from + rel_pos;
-                    let quote_char = line.as_bytes()[call_start + 2] as char;
-                    let str_start = call_start + 3;
-                    if let Some(str_len) = line[str_start..].find(quote_char) {
-                        let key_arg = &line[str_start..str_start + str_len];
-                        search_from = str_start + str_len + 1;
+        for (line_idx, line) in content.lines().enumerate() {
+            let mut search_from = 0;
+            while let Some(rel_pos) = line[search_from..]
+                .find("t('")
+                .or_else(|| line[search_from..].find("t(\""))
+            {
+                let call_start = search_from + rel_pos;
+                let quote_char = line.as_bytes()[call_start + 2] as char;
+                let str_start = call_start + 3;
+                if let Some(str_len) = line[str_start..].find(quote_char) {
+                    let key_arg = &line[str_start..str_start + str_len];
+                    search_from = str_start + str_len + 1;
 
-                        if let Some(colon_pos) = key_arg.find(':') {
-                            let ns = &key_arg[..colon_pos];
-                            let key_path = &key_arg[colon_pos + 1..];
+                    if let Some(colon_pos) = key_arg.find(':') {
+                        let ns = &key_arg[..colon_pos];
+                        let key_path = &key_arg[colon_pos + 1..];
 
-                            if !ns.contains(' ')
-                                && !key_path.contains(' ')
-                                && !key_path.contains('$')
-                                && !key_path.is_empty()
-                            {
-                                for lang in &["pt-br", "en"] {
-                                    let json_file =
-                                        locales_dir.join(lang).join(format!("{}.json", ns));
-                                    if json_file.is_file() {
-                                        if let Ok(json_content) =
-                                            std::fs::read_to_string(&json_file)
-                                        {
-                                            if let Ok(parsed) =
-                                                serde_json::from_str::<serde_json::Value>(
-                                                    &json_content,
-                                                )
-                                            {
-                                                if !key_exists_in_json(&parsed, key_path) {
-                                                    if !whitelist.is_ignored(
-                                                        &path_str,
-                                                        "FRONT-I18N-MISSING-KEY",
-                                                        key_arg,
-                                                    ) {
-                                                        violations.push(Violation {
+                        if !ns.contains(' ')
+                            && !key_path.contains(' ')
+                            && !key_path.contains('$')
+                            && !key_path.is_empty()
+                        {
+                            for lang in &["pt-br", "en"] {
+                                let json_file = locales_dir.join(lang).join(format!("{}.json", ns));
+                                if json_file.is_file()
+                                    && let Ok(json_content) = std::fs::read_to_string(&json_file)
+                                    && let Ok(parsed) =
+                                        serde_json::from_str::<serde_json::Value>(&json_content)
+                                    && !key_exists_in_json(&parsed, key_path)
+                                    && !whitelist.is_ignored(
+                                        &path_str,
+                                        "FRONT-I18N-MISSING-KEY",
+                                        key_arg,
+                                    )
+                                {
+                                    violations.push(Violation {
                                                             rule_id: "FRONT-I18N-MISSING-KEY".to_string(),
                                                             rule_name: "Missing Key in i18n Translation Dictionary".to_string(),
                                                             severity: Severity::Error,
@@ -858,17 +851,12 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
                                                                 key_path, lang, ns
                                                             )),
                                                         });
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }
-                    } else {
-                        break;
                     }
+                } else {
+                    break;
                 }
             }
         }

@@ -99,11 +99,12 @@ pub async fn audit_docker_live() -> Result<DockerAuditReport, String> {
         // Check Port Binds: Alert on 0.0.0.0 (wildcard bind vs Tailscale/127.0.0.1)
         if let Some(ports) = &c.ports {
             for p in ports {
-                if let Some(ip) = &p.ip {
-                    if ip == "0.0.0.0" {
-                        let pub_port = p.public_port.unwrap_or(0);
-                        let priv_port = p.private_port;
-                        violations.push(DockerViolation {
+                if let Some(ip) = &p.ip
+                    && ip == "0.0.0.0"
+                {
+                    let pub_port = p.public_port.unwrap_or(0);
+                    let priv_port = p.private_port;
+                    violations.push(DockerViolation {
                             rule: "DOCKER-WILDCARD-BIND",
                             container: name.to_string(),
                             message: format!(
@@ -112,7 +113,6 @@ pub async fn audit_docker_live() -> Result<DockerAuditReport, String> {
                             ),
                             severity: DockerSeverity::Warning,
                         });
-                    }
                 }
             }
         }

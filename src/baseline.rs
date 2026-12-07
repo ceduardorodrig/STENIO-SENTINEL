@@ -197,21 +197,20 @@ pub fn print_banner_red(title: &str) {
 
 pub fn parse_tags_file(tags_file: &Path) -> HashSet<String> {
     let mut valid_tags = HashSet::new();
-    if tags_file.is_file() {
-        if let Ok(content) = fs::read_to_string(tags_file) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("- `#") || trimmed.starts_with("- `") {
-                    if let Some(first_tick) = trimmed.find('`') {
-                        if let Some(second_tick) = trimmed[first_tick + 1..].find('`') {
-                            let tag_clean = trimmed[first_tick + 1..first_tick + 1 + second_tick]
-                                .trim_start_matches('#')
-                                .trim();
-                            if !tag_clean.is_empty() {
-                                valid_tags.insert(tag_clean.to_string());
-                            }
-                        }
-                    }
+    if tags_file.is_file()
+        && let Ok(content) = fs::read_to_string(tags_file)
+    {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if (trimmed.starts_with("- `#") || trimmed.starts_with("- `"))
+                && let Some(first_tick) = trimmed.find('`')
+                && let Some(second_tick) = trimmed[first_tick + 1..].find('`')
+            {
+                let tag_clean = trimmed[first_tick + 1..first_tick + 1 + second_tick]
+                    .trim_start_matches('#')
+                    .trim();
+                if !tag_clean.is_empty() {
+                    valid_tags.insert(tag_clean.to_string());
                 }
             }
         }
@@ -235,7 +234,7 @@ pub fn build_file_walker(root: &Path) -> impl Iterator<Item = std::path::PathBuf
     let mut walker = ignore::WalkBuilder::new(root);
     walker.hidden(true).git_ignore(true);
     walker.build().flatten().filter_map(|entry| {
-        if entry.file_type().map_or(false, |ft| ft.is_file()) {
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
             Some(entry.into_path())
         } else {
             None

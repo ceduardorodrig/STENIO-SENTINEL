@@ -378,12 +378,12 @@ impl SteniocheckConfig {
                     "custom rule '{id}': empty `extensions` can never match a file"
                 ));
             }
-            if let Some(s) = rule.severity.as_deref() {
-                if !["error", "warning", "warn"].contains(&s.to_ascii_lowercase().as_str()) {
-                    return Err(format!(
-                        "custom rule '{id}': unknown severity '{s}' (error, warning)"
-                    ));
-                }
+            if let Some(s) = rule.severity.as_deref()
+                && !["error", "warning", "warn"].contains(&s.to_ascii_lowercase().as_str())
+            {
+                return Err(format!(
+                    "custom rule '{id}': unknown severity '{s}' (error, warning)"
+                ));
             }
         }
         Ok(config)

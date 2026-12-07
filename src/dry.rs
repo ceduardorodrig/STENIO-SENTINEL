@@ -84,10 +84,11 @@ pub fn normalize_substantive_line(line: &str) -> Option<String> {
 /// logic duplication and must not be reported (ARCH-DRY-DUPLICATION FP guard).
 fn is_declarative_line(text: &str) -> bool {
     let core = text.trim().strip_suffix(',').unwrap_or(text.trim()).trim();
-    if let Some((key, value)) = core.split_once(':') {
-        if !value.trim().is_empty() && is_ident_path(key.trim()) {
-            return true;
-        }
+    if let Some((key, value)) = core.split_once(':')
+        && !value.trim().is_empty()
+        && is_ident_path(key.trim())
+    {
+        return true;
     }
     is_ident_path(core)
 }
@@ -219,9 +220,7 @@ pub fn detect_dry_duplication(
         for i in 0..occurrences.len() {
             let (f1, idx1) = occurrences[i];
 
-            for j in (i + 1)..occurrences.len() {
-                let (f2, idx2) = occurrences[j];
-
+            for &(f2, idx2) in &occurrences[i + 1..] {
                 // If within the same file, block cannot self-overlap
                 if f1 == f2 && idx2 < idx1 + min_lines {
                     continue;
@@ -349,18 +348,18 @@ pub fn scan_dry_directory(
     walker.sort_by_file_path(|a, b| a.cmp(b));
 
     for entry in walker.build().flatten() {
-        if entry.file_type().map_or(false, |ft| ft.is_file()) {
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
             let p = entry.path();
-            if is_dry_eligible(p) {
-                if let Ok(content) = fs::read_to_string(p) {
-                    if p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                        let units = crate::dry_ast::rust_units(&content, AST_MIN_TOKENS);
-                        if !units.is_empty() {
-                            ast_files.push((p.to_string_lossy().to_string(), units));
-                        }
+            if is_dry_eligible(p)
+                && let Ok(content) = fs::read_to_string(p)
+            {
+                if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let units = crate::dry_ast::rust_units(&content, AST_MIN_TOKENS);
+                    if !units.is_empty() {
+                        ast_files.push((p.to_string_lossy().to_string(), units));
                     }
-                    file_records.push(parse_file_substantive(p, &content));
                 }
+                file_records.push(parse_file_substantive(p, &content));
             }
         }
     }

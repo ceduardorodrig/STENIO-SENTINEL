@@ -89,12 +89,12 @@ pub fn extract_comment<'a>(ext: &str, line: &'a str) -> Option<&'a str> {
                     return Some(line[i + 2..].trim());
                 }
             }
-            "py" | "sh" | "bash" | "toml" | "yaml" | "yml" => {
-                if b == b'#' && (i == 0 || bytes[i - 1] != b'$') {
-                    if !line[i..].starts_with("#!") {
-                        return Some(line[i + 1..].trim());
-                    }
-                }
+            "py" | "sh" | "bash" | "toml" | "yaml" | "yml"
+                if b == b'#'
+                    && (i == 0 || bytes[i - 1] != b'$')
+                    && !line[i..].starts_with("#!") =>
+            {
+                return Some(line[i + 1..].trim());
             }
             _ => {}
         }
@@ -200,7 +200,7 @@ fn detect_portuguese(comment: &str, wide: bool) -> bool {
         .collect();
 
     for w in &words {
-        if UNAMBIGUOUS_PT_WORDS.iter().any(|&pt| pt == *w) {
+        if UNAMBIGUOUS_PT_WORDS.contains(w) {
             return true;
         }
     }
@@ -278,10 +278,10 @@ fn clause_tokens(text: &str) -> Vec<Token<'_>> {
             }
             continue;
         }
-        if raw.starts_with(['(', '[', '{']) {
-            if let Some(last) = out.last_mut() {
-                last.ends_clause = true;
-            }
+        if raw.starts_with(['(', '[', '{'])
+            && let Some(last) = out.last_mut()
+        {
+            last.ends_clause = true;
         }
         out.push(Token {
             word,
@@ -443,116 +443,6 @@ fn count_accented_pt_words(comment: &str) -> usize {
     count
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_extract_comment_c_style() {
-        assert_eq!(extract_comment("rs", "// hello world"), Some("hello world"));
-        assert_eq!(
-            extract_comment("rs", "/// doc comment"),
-            Some("doc comment")
-        );
-        assert_eq!(extract_comment("rs", "//! inner doc"), Some("inner doc"));
-        assert_eq!(
-            extract_comment("ts", "let x = 1; // inline comment"),
-            Some("inline comment")
-        );
-        assert_eq!(
-            extract_comment("js", "const url = \"https://foo.bar\";"),
-            None
-        );
-        assert_eq!(
-            extract_comment("rs", "/* block comment */"),
-            Some("block comment")
-        );
-        assert_eq!(
-            extract_comment("rs", " * list in block"),
-            Some("list in block")
-        );
-    }
-
-    #[test]
-    fn test_extract_comment_sql() {
-        assert_eq!(
-            extract_comment("sql", "-- table schema"),
-            Some("table schema")
-        );
-        assert_eq!(
-            extract_comment("sql", "SELECT * FROM users; -- get all"),
-            Some("get all")
-        );
-    }
-
-    #[test]
-    fn test_extract_comment_script() {
-        assert_eq!(extract_comment("sh", "#!/usr/bin/env bash"), None);
-        assert_eq!(
-            extract_comment("sh", "# run backup now"),
-            Some("run backup now")
-        );
-        assert_eq!(
-            extract_comment("py", "def foo(): # python comment"),
-            Some("python comment")
-        );
-    }
-
-    #[test]
-    fn fixtures() {
-        crate::testkit::assert_cases(
-            super::self_test_cases()
-                .into_iter()
-                .map(|(name, ok)| (name.to_string(), ok))
-                .collect(),
-        );
-    }
-
-    #[test]
-    fn test_is_portuguese_comment_detection() {
-        // Accented Portuguese
-        assert!(is_portuguese_comment("comentário com acentuação"));
-        assert!(is_portuguese_comment("validação de dados do usuário"));
-        assert!(is_portuguese_comment("esta função não pode falhar"));
-
-        // Unaccented unambiguous Portuguese
-        assert!(is_portuguese_comment("funcao de autenticacao"));
-        assert!(is_portuguese_comment("verificar se o servidor respondeu"));
-        assert!(is_portuguese_comment("resolvido no branch principal"));
-
-        // Stopwords combination
-        assert!(is_portuguese_comment("feito para rodar com docker"));
-
-        // GB-278: sentence-level evidence, the rule's own --explain example stays red
-        assert!(is_portuguese_comment(
-            "função para validar o token do usuário"
-        ));
-        assert!(is_portuguese_comment(
-            "Timezone: Brasília, mas a função não trata o fuso"
-        ));
-
-        // GB-278: an English comment with a proper noun or one accented word is not Portuguese
-        assert!(!is_portuguese_comment(
-            "Timezone: Brasília is UTC-3, handled by the caller."
-        ));
-        assert!(!is_portuguese_comment("Render the São Paulo office hours"));
-        assert!(!is_portuguese_comment("Serve the café menu from cache"));
-
-        // English comments (should pass)
-        assert!(!is_portuguese_comment(
-            "Initialize the database connection pool"
-        ));
-        assert!(!is_portuguese_comment("Handle incoming WebSocket frame"));
-        assert!(!is_portuguese_comment("Returns status code 200 on success"));
-        assert!(!is_portuguese_comment(
-            "Query Scryfall for Pokémon card prices"
-        ));
-        assert!(!is_portuguese_comment(
-            "Sumænimá Hub audio stream pipeline with Stênio kernel"
-        ));
-    }
-}
-
 /// GB-278 self-test cases for CODE-NO-PORTUGUESE-COMMENTS (wired into `--self-test`).
 pub fn self_test_cases() -> Vec<(&'static str, bool)> {
     let pt = |line: &str| extract_comment("rs", line).is_some_and(is_portuguese_comment);
@@ -666,4 +556,114 @@ pub fn self_test_cases() -> Vec<(&'static str, bool)> {
             pt("// Timezone: Brasília, mas a função não trata o fuso"),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_comment_c_style() {
+        assert_eq!(extract_comment("rs", "// hello world"), Some("hello world"));
+        assert_eq!(
+            extract_comment("rs", "/// doc comment"),
+            Some("doc comment")
+        );
+        assert_eq!(extract_comment("rs", "//! inner doc"), Some("inner doc"));
+        assert_eq!(
+            extract_comment("ts", "let x = 1; // inline comment"),
+            Some("inline comment")
+        );
+        assert_eq!(
+            extract_comment("js", "const url = \"https://foo.bar\";"),
+            None
+        );
+        assert_eq!(
+            extract_comment("rs", "/* block comment */"),
+            Some("block comment")
+        );
+        assert_eq!(
+            extract_comment("rs", " * list in block"),
+            Some("list in block")
+        );
+    }
+
+    #[test]
+    fn test_extract_comment_sql() {
+        assert_eq!(
+            extract_comment("sql", "-- table schema"),
+            Some("table schema")
+        );
+        assert_eq!(
+            extract_comment("sql", "SELECT * FROM users; -- get all"),
+            Some("get all")
+        );
+    }
+
+    #[test]
+    fn test_extract_comment_script() {
+        assert_eq!(extract_comment("sh", "#!/usr/bin/env bash"), None);
+        assert_eq!(
+            extract_comment("sh", "# run backup now"),
+            Some("run backup now")
+        );
+        assert_eq!(
+            extract_comment("py", "def foo(): # python comment"),
+            Some("python comment")
+        );
+    }
+
+    #[test]
+    fn fixtures() {
+        crate::testkit::assert_cases(
+            super::self_test_cases()
+                .into_iter()
+                .map(|(name, ok)| (name.to_string(), ok))
+                .collect(),
+        );
+    }
+
+    #[test]
+    fn test_is_portuguese_comment_detection() {
+        // Accented Portuguese
+        assert!(is_portuguese_comment("comentário com acentuação"));
+        assert!(is_portuguese_comment("validação de dados do usuário"));
+        assert!(is_portuguese_comment("esta função não pode falhar"));
+
+        // Unaccented unambiguous Portuguese
+        assert!(is_portuguese_comment("funcao de autenticacao"));
+        assert!(is_portuguese_comment("verificar se o servidor respondeu"));
+        assert!(is_portuguese_comment("resolvido no branch principal"));
+
+        // Stopwords combination
+        assert!(is_portuguese_comment("feito para rodar com docker"));
+
+        // GB-278: sentence-level evidence, the rule's own --explain example stays red
+        assert!(is_portuguese_comment(
+            "função para validar o token do usuário"
+        ));
+        assert!(is_portuguese_comment(
+            "Timezone: Brasília, mas a função não trata o fuso"
+        ));
+
+        // GB-278: an English comment with a proper noun or one accented word is not Portuguese
+        assert!(!is_portuguese_comment(
+            "Timezone: Brasília is UTC-3, handled by the caller."
+        ));
+        assert!(!is_portuguese_comment("Render the São Paulo office hours"));
+        assert!(!is_portuguese_comment("Serve the café menu from cache"));
+
+        // English comments (should pass)
+        assert!(!is_portuguese_comment(
+            "Initialize the database connection pool"
+        ));
+        assert!(!is_portuguese_comment("Handle incoming WebSocket frame"));
+        assert!(!is_portuguese_comment("Returns status code 200 on success"));
+        assert!(!is_portuguese_comment(
+            "Query Scryfall for Pokémon card prices"
+        ));
+        assert!(!is_portuguese_comment(
+            "Sumænimá Hub audio stream pipeline with Stênio kernel"
+        ));
+    }
 }

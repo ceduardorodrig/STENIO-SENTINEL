@@ -140,6 +140,7 @@ pub struct NoteChange {
     pub row: String,
 }
 
+#[cfg(test)]
 impl NoteChange {
     /// The document as it reads once the note lands: the plan's text with its row replaced.
     pub fn after(&self) -> String {

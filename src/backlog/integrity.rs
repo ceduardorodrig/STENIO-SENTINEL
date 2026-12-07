@@ -127,16 +127,20 @@ pub fn id_numbers(content: &str, prefix: &str) -> Vec<u32> {
 pub fn first_outlier(numbers: &BTreeSet<u32>) -> Option<(u32, u32)> {
     let mut previous: Option<u32> = None;
     for &n in numbers {
-        if let Some(p) = previous {
-            if n - p > OUTLIER_GAP {
-                return Some((p, n));
-            }
+        if let Some(p) = previous
+            && n - p > OUTLIER_GAP
+        {
+            return Some((p, n));
         }
         previous = Some(n);
     }
     None
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per field of the Violation it builds, so each call site reads as the rule it reports"
+)]
 fn violation(
     rule: &str,
     name: &str,
@@ -487,15 +491,15 @@ pub fn duplicate_defects(prefix: &str, active: File<'_>) -> Vec<Violation> {
             let (ia, ib) = (&a.cells[1], &b.cells[1]);
             let (sa, sb) = (&facts[i].0, &facts[j].0);
             let pair = format!("{} (line {}) and {} (line {})", a.id, a.line, b.id, b.line);
-            if let (Some(x), Some(y)) = (sa, sb) {
-                if x == y {
-                    report(
-                        Severity::Error,
-                        b,
-                        format!("Open rows {pair} carry the same slug '{x}'."),
-                    );
-                    continue;
-                }
+            if let (Some(x), Some(y)) = (sa, sb)
+                && x == y
+            {
+                report(
+                    Severity::Error,
+                    b,
+                    format!("Open rows {pair} carry the same slug '{x}'."),
+                );
+                continue;
             }
             if facts[i].1.contains(&b.id) || facts[j].1.contains(&a.id) {
                 report(
@@ -508,15 +512,15 @@ pub fn duplicate_defects(prefix: &str, active: File<'_>) -> Vec<Violation> {
             if mentions_related(ia, &b.id) || mentions_related(ib, &a.id) {
                 continue;
             }
-            if let (Some(x), Some(y)) = (sa, sb) {
-                if slug_extends(x, y) || slug_extends(y, x) {
-                    report(
-                        Severity::Warning,
-                        b,
-                        format!("Open rows {pair} have overlapping slugs '{x}' and '{y}'."),
-                    );
-                    continue;
-                }
+            if let (Some(x), Some(y)) = (sa, sb)
+                && (slug_extends(x, y) || slug_extends(y, x))
+            {
+                report(
+                    Severity::Warning,
+                    b,
+                    format!("Open rows {pair} have overlapping slugs '{x}' and '{y}'."),
+                );
+                continue;
             }
             if let Some(shared) = facts[i].2.intersection(&facts[j].2).next() {
                 report(
