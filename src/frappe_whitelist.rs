@@ -32,8 +32,20 @@ pub struct Endpoint {
     pub writes: Vec<(usize, String)>,
 }
 
-fn indent(l: &str) -> usize {
+/// Indentation width of `l`: its leading whitespace, in bytes.
+pub fn indent(l: &str) -> usize {
     l.len() - l.trim_start().len()
+}
+
+/// Index of the first line after the body of the function whose `def` is at `j`: the body ends at
+/// the first line that is not blank and not more indented. `None` when `j` is past the end.
+pub fn body_end(lines: &[&str], j: usize) -> Option<usize> {
+    let base = indent(lines.get(j)?);
+    let mut k = j + 1;
+    while k < lines.len() && (lines[k].trim().is_empty() || indent(lines[k]) > base) {
+        k += 1;
+    }
+    Some(k)
 }
 
 /// Decorator name end: `@frappe.whitelist` or the `@whitelist` alias, as a whole word.
@@ -158,14 +170,9 @@ pub fn extract(text: &str) -> Vec<Endpoint> {
             }
             j += 1;
         }
-        if j >= lines.len() {
+        let Some(k) = body_end(&lines, j) else {
             break;
-        }
-        let base = indent(lines[j]);
-        let mut k = j + 1;
-        while k < lines.len() && (lines[k].trim().is_empty() || indent(lines[k]) > base) {
-            k += 1;
-        }
+        };
         let name = lines[j]
             .trim()
             .trim_start_matches("async ")
