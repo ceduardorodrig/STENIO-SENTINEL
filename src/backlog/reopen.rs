@@ -627,11 +627,10 @@ fn record_at(path: &Path, payload: &Value, worker: Option<&str>, resource: &str)
     let mut store = store::Store::open(path)?;
     store::write_event(
         &mut store,
-        |_| Ok(()),
+        |_| Ok(payload.clone()),
         worker.unwrap_or_default(),
         KIND,
         resource,
-        payload,
     )
 }
 

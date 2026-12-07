@@ -102,8 +102,27 @@ fn build(
 fn from_file(path: &Path) -> HubResult<Remote> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| HubError::Store(format!("cannot read {}: {e}", path.display())))?;
-    let d: Declaration = toml::from_str(&text)
-        .map_err(|e| HubError::Store(format!("invalid {}: {e}", path.display())))?;
+    parse_at(&text, path, &documented())
+}
+
+/// Where the client declaration lives on this host: the user file, else the system one.
+fn documented() -> PathBuf {
+    config_home()
+        .map(|dir| dir.join(FILE))
+        .unwrap_or_else(|| PathBuf::from(SYSTEM_FILE))
+}
+
+/// Parse a client declaration. `read` is the file the text came from and `wanted` is where the
+/// declaration belongs; a settings file fed here says what it looks like and where its own file is.
+fn parse_at(text: &str, read: &Path, wanted: &Path) -> HubResult<Remote> {
+    if let Some(said) = super::schema::mismatch(text, super::schema::Kind::Client, wanted) {
+        return Err(HubError::Store(format!(
+            "invalid {}: {said}",
+            read.display()
+        )));
+    }
+    let d: Declaration = toml::from_str(text)
+        .map_err(|e| HubError::Store(format!("invalid {}: {e}", read.display())))?;
     build(&d.url, &d.token_file, d.worker, d.timeout_secs)
 }
 
@@ -388,5 +407,32 @@ mod tests {
         );
         let garbled = outcome(&json!({})).err();
         assert_eq!(garbled.map(|e| e.exit_code()), Some(3));
+    }
+
+    #[test]
+    fn a_settings_file_fed_to_the_client_loader_names_both_files() {
+        let read = Path::new("/tmp/probe/hub.toml");
+        let wanted = Path::new("/home/e/.config/stenio/hub-remote.toml");
+        let error = parse_at("[lease]\ndefault_ttl_secs = 1\n", read, wanted)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("this looks like the settings file (lease/fleet/quota)"),
+            "{error}"
+        );
+        assert!(error.contains(&read.display().to_string()), "{error}");
+        assert!(error.contains(&wanted.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_client_parse_error_names_the_file_it_read() {
+        let read = Path::new("/home/e/.config/stenio/hub-remote.toml");
+        let error = parse_at("url = 1\n", read, read)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains(&read.display().to_string()), "{error}");
+        assert!(!error.contains("settings file"), "{error}");
     }
 }

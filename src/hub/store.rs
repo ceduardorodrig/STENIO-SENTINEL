@@ -187,18 +187,18 @@ pub fn append(conn: &Connection, new: NewEvent<'_>) -> HubResult<i64> {
     Ok(seq)
 }
 
-/// Appends one event of `kind` about `resource` in its own transaction, after `gate` accepted it
-/// in the same transaction: the check and the event that depends on it are one write.
+/// Appends one event of `kind` about `resource` in its own transaction, after `prepare` accepted
+/// it in the same transaction and produced the payload to store: the check and the event that
+/// depends on it are one write, and only the gate can stamp what the caller may not name.
 pub fn write_event(
     store: &mut Store,
-    gate: impl FnOnce(&Connection) -> HubResult<()>,
+    prepare: impl FnOnce(&Connection) -> HubResult<Value>,
     worker: &str,
     kind: &str,
     resource: &str,
-    payload: &Value,
 ) -> HubResult<()> {
     store.write(|tx| {
-        gate(tx)?;
+        let payload = prepare(tx)?;
         append(
             tx,
             NewEvent {
@@ -206,7 +206,7 @@ pub fn write_event(
                 run: None,
                 kind,
                 resource,
-                payload: payload.clone(),
+                payload,
             },
         )?;
         Ok(())

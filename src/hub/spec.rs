@@ -167,11 +167,13 @@ pub fn record(store: &mut Store, worker: &str, kind: &str, payload: &Value) -> H
     let name = format!("row:{id}");
     super::store::write_event(
         store,
-        |tx| super::ledger::worker(tx, worker).map(|_| ()),
+        |tx| {
+            super::ledger::worker(tx, worker)?;
+            Ok(payload.clone())
+        },
         worker,
         kind,
         &name,
-        payload,
     )
 }
 

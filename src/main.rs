@@ -730,6 +730,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(backlog::self_test_cases())
         .chain(backlog::close_from_pr::self_test_cases())
         .chain(backlog::outside::self_test_cases())
+        .chain(backlog::drift::self_test_cases())
         .chain(backlog::ghost::self_test_cases())
         .chain(backlog::repair_text::self_test_cases())
         .chain(backlog::reopen::self_test_cases())
@@ -2308,6 +2309,13 @@ fn main() -> Result<()> {
         std::process::exit(backlog::ghost::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("drift")
+    {
+        let mut rest = vec!["stenio backlog drift".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::drift::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
         && let Some(command @ ("verify" | "adopt")) = argv.get(2).map(String::as_str)
     {
         let mut rest = vec![format!("stenio backlog {command}")];
@@ -2385,6 +2393,7 @@ fn main() -> Result<()> {
             eprintln!("refused: the gate audit is the host's and is not visible inside a sandbox.");
             std::process::exit(1)
         }
+        Some("gate-audit") => std::process::exit(hub::gate_audit::cli(&argv[2..])),
         Some("gate") => {
             let mut rest = vec!["stenio gate".to_string()];
             rest.extend_from_slice(&argv[2..]);

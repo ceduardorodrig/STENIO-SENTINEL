@@ -59,6 +59,64 @@ const APPROVED_WILDCARDS: &[(&[&str], &[&str])] = &[
 
 const PORT_SPACE: u64 = 65_535;
 
+/// The member paths the owner refuses to lose: the Stenio ledger and the policy API host.
+/// A tag destination follows tag membership, so these are named as `hosts` aliases and the
+/// policy must carry a `tests` assertion that names the host itself. Owners add more with
+/// `--member-reach HOST:PORT` or a `# member-reach` line in the lock; an empty set is refused.
+const DEFAULT_MEMBER_REACH: &[&str] = &[
+    "kavure:8443", // Stenio work ledger (`tailscale serve` -> 127.0.0.1:8797)
+    "ybyra:443",   // policy API host (edge proxy -> sae-core_api)
+];
+
+/// One destination a member device must keep: a `hosts` alias (or a literal address) and a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberDestination {
+    pub host: String,
+    pub port: u16,
+}
+
+impl MemberDestination {
+    /// Parses `HOST:PORT`. An invalid entry is an error, never a silently dropped destination.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let (host, port) = text
+            .rsplit_once(':')
+            .ok_or_else(|| format!("`{text}` is not HOST:PORT"))?;
+        if host.is_empty() {
+            return Err(format!("`{text}` has no host"));
+        }
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| format!("`{text}`: `{port}` is not a TCP port"))?;
+        Ok(Self {
+            host: host.to_string(),
+            port,
+        })
+    }
+
+    fn label(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// The destinations the `MEMBER-REACH` rule judges, and whether an empty set is allowed.
+#[derive(Debug, Clone)]
+pub struct MemberReach {
+    pub destinations: Vec<MemberDestination>,
+    pub allow_empty: bool,
+}
+
+impl Default for MemberReach {
+    fn default() -> Self {
+        Self {
+            destinations: DEFAULT_MEMBER_REACH
+                .iter()
+                .filter_map(|entry| MemberDestination::parse(entry).ok())
+                .collect(),
+            allow_empty: false,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "acl",
@@ -85,6 +143,15 @@ struct CheckArgs {
     /// Record the current document and counters. The shape rules still have to pass.
     #[arg(long)]
     write_lock: bool,
+    /// A member-critical destination, as HOST:PORT. Repeatable; replaces the built-in set.
+    #[arg(long = "member-reach", value_name = "HOST:PORT")]
+    member_reach: Vec<String>,
+    /// Declare no member-critical destination; fails closed unless `--allow-empty` is given.
+    #[arg(long)]
+    no_member_reach: bool,
+    /// Accept an empty member-critical destination set instead of failing closed.
+    #[arg(long)]
+    allow_empty: bool,
     /// Machine-readable report on stdout.
     #[arg(long)]
     json: bool,
@@ -128,6 +195,8 @@ pub struct Report {
     pub locked_counters: Option<Counters>,
     /// The `{src,dst}` signatures of the grants that carry `*`, for the lock's allow-list.
     pub wildcards: Vec<String>,
+    /// The member-critical destinations this report judged (for the lock's table).
+    pub member_reach: Vec<MemberDestination>,
 }
 
 impl Report {
@@ -142,6 +211,8 @@ struct Lock {
     sha: Option<String>,
     counters: Option<Counters>,
     wildcards: Vec<String>,
+    /// `Some` when the lock declares the table; `Some(vec![])` is an explicit "none".
+    member_reach: Option<Vec<MemberDestination>>,
 }
 
 // ── CLI ──────────────────────────────────────────────────────────────────────
@@ -176,16 +247,24 @@ fn run_check(args: &CheckArgs) -> i32 {
             return 2;
         }
     };
-    let mut report = evaluate(&doc);
+    let lock_read = std::fs::read_to_string(&args.lock);
+    let lock = lock_read.as_ref().ok().map(|text| parse_lock(text));
+    let config = match member_reach_from(args, lock.as_ref()) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("MEMBER-REACH  {e}");
+            return 2;
+        }
+    };
+    let mut report = evaluate_with(&doc, &config);
 
     if args.write_lock {
         // A lock may be regenerated for a change, but never to bless a deletion: if the existing
         // lock records a larger document, the counters say so and the write is refused. This is
         // what makes a deleted deny pin or a deleted test a hard red instead of a new baseline.
-        if let Ok(text) = std::fs::read_to_string(&args.lock) {
-            let old = parse_lock(&text);
-            if let Some(locked) = old.counters {
-                for line in decreases(&report.counters, &locked) {
+        if let Some(old) = &lock {
+            if let Some(locked) = &old.counters {
+                for line in decreases(&report.counters, locked) {
                     report.findings.push(finding(
                         "COUNTER",
                         format!("{line} (a deletion is not a blessed edit; restore it, or the owner records the decision)"),
@@ -239,8 +318,8 @@ fn run_check(args: &CheckArgs) -> i32 {
             }
         }
     } else {
-        let lock_text = match std::fs::read_to_string(&args.lock) {
-            Ok(text) => Some(text),
+        match &lock_read {
+            Ok(text) => apply_lock(&mut report, text),
             Err(e) => {
                 if !args.json {
                     eprintln!("LOCK  {}: {e}", args.lock.display());
@@ -252,11 +331,7 @@ fn run_check(args: &CheckArgs) -> i32 {
                         args.lock.display()
                     ),
                 ));
-                None
             }
-        };
-        if let Some(text) = &lock_text {
-            apply_lock(&mut report, text);
         }
         if args.json {
             print_report(&report, &args.policy, Some(&args.lock), false);
@@ -265,6 +340,27 @@ fn run_check(args: &CheckArgs) -> i32 {
         }
         i32::from(!report.ok())
     }
+}
+
+/// The effective destination set: CLI flags, else the lock's table, else the built-in defaults.
+fn member_reach_from(args: &CheckArgs, lock: Option<&Lock>) -> Result<MemberReach, String> {
+    let destinations = if args.no_member_reach {
+        Vec::new()
+    } else if !args.member_reach.is_empty() {
+        args.member_reach
+            .iter()
+            .map(|text| MemberDestination::parse(text))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        match lock.and_then(|lock| lock.member_reach.clone()) {
+            Some(destinations) => destinations,
+            None => MemberReach::default().destinations,
+        }
+    };
+    Ok(MemberReach {
+        destinations,
+        allow_empty: args.allow_empty,
+    })
 }
 
 fn print_findings(report: &Report) {
@@ -307,6 +403,7 @@ fn print_report(report: &Report, policy: &Path, lock: Option<&Path>, wrote: bool
             "wildcardPortPairs": report.counters.wildcard_pairs,
             "perGrantIp": &report.counters.per_grant_ip,
         },
+        "memberReach": report.member_reach.iter().map(MemberDestination::label).collect::<Vec<_>>(),
         "violations": violations,
     });
     println!("{out}");
@@ -391,17 +488,32 @@ fn approved_signatures() -> BTreeSet<String> {
 /// Judges a parsed policy. The lock is not consulted here, so `--write-lock` runs exactly the
 /// same shape rules as `check`.
 pub fn evaluate(doc: &Value) -> Report {
+    evaluate_with(doc, &MemberReach::default())
+}
+
+/// Judges a parsed policy against a destination set the caller controls.
+pub fn evaluate_with(doc: &Value, config: &MemberReach) -> Report {
+    evaluate_inner(doc, config, &observed_devices())
+}
+
+/// The deterministic core: `devices` is `None` when the tailnet is not observed, so tests can
+/// judge the same document the same way on a laptop and in CI.
+fn evaluate_inner(
+    doc: &Value,
+    config: &MemberReach,
+    devices: &Option<BTreeMap<String, Device>>,
+) -> Report {
     let mut findings = Vec::new();
-    let devices = observed_devices();
     top_level(doc, &mut findings);
     ip_syntax(doc, &mut findings);
     wildcard(doc, &mut findings);
-    server_plane(doc, &devices, &mut findings);
-    hosts(doc, &devices, &mut findings);
+    server_plane(doc, devices, &mut findings);
+    hosts(doc, devices, &mut findings);
     tag_owners(doc, &mut findings);
-    ssh(doc, &devices, &mut findings);
+    ssh(doc, devices, &mut findings);
     auto_approvers(doc, &mut findings);
     node_attrs(doc, &mut findings);
+    member_reach(doc, config, devices, &mut findings);
 
     let counters = counters(doc);
     // `jq -S -c` emits the compact document followed by a newline; hashing exactly those bytes
@@ -416,14 +528,35 @@ pub fn evaluate(doc: &Value) -> Report {
         lock_match: false,
         locked_counters: None,
         wildcards: wildcard_signatures(doc),
+        member_reach: config.destinations.clone(),
     }
 }
 
 /// Checks one policy text against one lock text. The merge path calls this in memory on the
 /// exact head, so a policy change cannot merge without passing here.
 pub fn check_texts(policy: &str, lock: Option<&str>) -> Result<Report, String> {
+    let parsed = lock.map(parse_lock);
+    let config = parsed
+        .as_ref()
+        .and_then(|lock| lock.member_reach.clone())
+        .map(|destinations| MemberReach {
+            destinations,
+            allow_empty: false,
+        })
+        .unwrap_or_default();
+    check_texts_with(policy, lock, &config)
+}
+
+/// Checks a policy against a lock and an explicit destination set. The lock's own table is
+/// ignored here: the caller has already decided, so the merge path cannot be steered by a
+/// hand-edited lock.
+pub fn check_texts_with(
+    policy: &str,
+    lock: Option<&str>,
+    config: &MemberReach,
+) -> Result<Report, String> {
     let doc = parse_policy(policy)?;
-    let mut report = evaluate(&doc);
+    let mut report = evaluate_with(&doc, config);
     match lock {
         Some(text) => apply_lock(&mut report, text),
         None => report
@@ -947,6 +1080,204 @@ fn node_attrs(doc: &Value, findings: &mut Vec<Finding>) {
     }
 }
 
+// ── Member reach ─────────────────────────────────────────────────────────────
+
+/// The owner's lockout rule (2026-12-06): a member device must keep a path to each declared
+/// destination. A `tests` entry pinned to the host is required — a tag-based assertion follows
+/// tag membership, so a host re-tagged out of the class keeps `tag:edge:8443` green while the
+/// member's ledger is gone. The grant half requires a member selector, not a tag as `src`.
+///
+/// A destination whose host is not declared in `hosts` cannot be named by a vendor test, so it
+/// is not judged until the alias exists; the rule then starts enforcing it with no further
+/// engine change. An explicitly empty set fails closed, so the rule cannot be silenced.
+fn member_reach(
+    doc: &Value,
+    config: &MemberReach,
+    devices: &Option<BTreeMap<String, Device>>,
+    findings: &mut Vec<Finding>,
+) {
+    if config.destinations.is_empty() {
+        if !config.allow_empty {
+            findings.push(finding(
+                "MEMBER-REACH",
+                "no member-critical destination is declared; refusing to pass a rule that checks nothing (pass --allow-empty to accept)",
+            ));
+        }
+        return;
+    }
+    for destination in &config.destinations {
+        let Some(names) = destination_names(doc, &destination.host) else {
+            continue;
+        };
+        let pinned = destination.label();
+        if !tests_pin_member(doc, &names, destination.port) {
+            findings.push(finding(
+                "MEMBER-REACH",
+                format!(
+                    "no `tests` entry asserts a member identity to {pinned}; a tag or autogroup src does not follow the host"
+                ),
+            ));
+        }
+        if !grants_accept_member(doc, &names, destination.port, devices) {
+            findings.push(finding(
+                "MEMBER-REACH",
+                format!(
+                    "no grant accepts a member identity to {pinned}; the owner loses it from a member device"
+                ),
+            ));
+        }
+    }
+}
+
+/// The aliases and address a destination names: the `hosts` alias, any alias sharing its
+/// address, or a literal address. `None` means the policy does not declare it yet.
+fn destination_names(doc: &Value, host: &str) -> Option<(Vec<String>, String)> {
+    let hosts = doc.get("hosts").and_then(Value::as_object);
+    if let Some(hosts) = hosts {
+        if let Some(value) = hosts.get(host).and_then(Value::as_str) {
+            let address = value.split('/').next().unwrap_or(value).to_string();
+            return Some((aliases_for(hosts, &address), address));
+        }
+        if is_ip_literal(host) {
+            return Some((aliases_for(hosts, host), host.to_string()));
+        }
+    }
+    if is_ip_literal(host) {
+        return Some((Vec::new(), host.to_string()));
+    }
+    None
+}
+
+fn aliases_for(hosts: &serde_json::Map<String, Value>, address: &str) -> Vec<String> {
+    hosts
+        .iter()
+        .filter(|(_, value)| {
+            value
+                .as_str()
+                .is_some_and(|text| text.split('/').next() == Some(address))
+        })
+        .map(|(alias, _)| alias.clone())
+        .collect()
+}
+
+/// A member identity in a grant: `autogroup:member`, a group, or a user e-mail. A tag is not
+/// one: a tagged device connects as its tag, which is exactly the class that can be re-pointed.
+fn member_identity(selector: &str) -> bool {
+    selector == "autogroup:member" || selector.starts_with("group:") || selector.contains('@')
+}
+
+/// A member identity a vendor `tests` entry may carry: an e-mail or a group, never an autogroup.
+fn test_member_identity(selector: &str) -> bool {
+    selector.starts_with("group:") || selector.contains('@')
+}
+
+/// `src` in a `tests` entry is a scalar; `accept` is a list. Read both shapes.
+fn selector_list(value: &Value, key: &str) -> Vec<String> {
+    match value.get(key) {
+        Some(Value::String(text)) => vec![text.clone()],
+        Some(Value::Array(_)) => strings(value, key),
+        _ => Vec::new(),
+    }
+}
+
+fn tests_pin_member(doc: &Value, names: &(Vec<String>, String), port: u16) -> bool {
+    let wanted: BTreeSet<String> = names
+        .0
+        .iter()
+        .chain(std::iter::once(&names.1))
+        .map(|host| format!("{host}:{port}"))
+        .collect();
+    doc.get("tests")
+        .and_then(Value::as_array)
+        .is_some_and(|tests| {
+            tests.iter().any(|test| {
+                selector_list(test, "src")
+                    .iter()
+                    .any(|src| test_member_identity(src))
+                    && selector_list(test, "accept")
+                        .iter()
+                        .any(|dst| wanted.contains(dst))
+            })
+        })
+}
+
+fn grants_accept_member(
+    doc: &Value,
+    names: &(Vec<String>, String),
+    port: u16,
+    devices: &Option<BTreeMap<String, Device>>,
+) -> bool {
+    let selectors = destination_selectors(names, devices);
+    grants(doc).iter().any(|grant| {
+        strings(grant, "src").iter().any(|src| member_identity(src))
+            && strings(grant, "dst")
+                .iter()
+                .any(|dst| selectors_cover(&selectors, dst))
+            && strings(grant, "ip")
+                .iter()
+                .any(|entry| ip_covers(entry, port))
+    })
+}
+
+/// Whether a grant destination selector reaches the host. `tag:*` stands for "the host's tag
+/// is not observable from here", so any tag selector is a potential path.
+fn selectors_cover(selectors: &BTreeSet<String>, dst: &str) -> bool {
+    selectors.contains(dst) || (dst.starts_with("tag:") && selectors.contains("tag:*"))
+}
+
+/// The selectors a grant may use to reach the host: its aliases, its address, and — when the
+/// tailnet is observable — the tags the host actually carries. Unobserved, a tag selector is
+/// accepted as a potential path; the pinned `tests` assertion is what proves the real netmap.
+fn destination_selectors(
+    names: &(Vec<String>, String),
+    devices: &Option<BTreeMap<String, Device>>,
+) -> BTreeSet<String> {
+    let mut selectors: BTreeSet<String> = names.0.iter().cloned().collect();
+    selectors.insert(names.1.clone());
+    selectors.insert(format!("{}/32", names.1));
+    let primary = names
+        .0
+        .first()
+        .map(String::as_str)
+        .unwrap_or(names.1.as_str());
+    match devices
+        .as_ref()
+        .and_then(|known| known.get(&primary.to_ascii_lowercase()))
+    {
+        Some(device) if !device.tags.is_empty() => {
+            selectors.extend(device.tags.iter().cloned());
+        }
+        _ => {
+            selectors.insert("tag:*".to_string());
+        }
+    }
+    selectors
+}
+
+/// Whether a grant `ip` entry covers one TCP port: `tcp:443`, `tcp:8000-8100`, `tcp:*`, `*`.
+fn ip_covers(entry: &str, port: u16) -> bool {
+    if entry == "*" {
+        return true;
+    }
+    let Some((proto, spec)) = entry.split_once(':') else {
+        return false;
+    };
+    if proto != "tcp" {
+        return false;
+    }
+    if spec == "*" {
+        return true;
+    }
+    if let Some((low, high)) = spec.split_once('-') {
+        return low
+            .parse::<u16>()
+            .ok()
+            .zip(high.parse::<u16>().ok())
+            .is_some_and(|(low, high)| (low..=high).contains(&port));
+    }
+    spec.parse::<u16>().is_ok_and(|candidate| candidate == port)
+}
+
 // ── Counters ─────────────────────────────────────────────────────────────────
 
 fn counters(doc: &Value) -> Counters {
@@ -1084,6 +1415,16 @@ fn parse_lock(text: &str) -> Lock {
             lock.wildcards.push(rest.trim().to_string());
             continue;
         }
+        if let Some(rest) = line.strip_prefix("# member-reach ") {
+            let entry = rest.trim();
+            let list = lock.member_reach.get_or_insert_with(Vec::new);
+            if entry == "none" {
+                list.clear();
+            } else if let Ok(destination) = MemberDestination::parse(entry) {
+                list.push(destination);
+            }
+            continue;
+        }
         if line.starts_with('#') {
             continue;
         }
@@ -1162,6 +1503,13 @@ fn write_lock(path: &Path, policy: &Path, report: &Report) -> Result<(), String>
     body.push_str(&format!("# counter per-grant-ip {per_grant}\n"));
     for signature in &report.wildcards {
         body.push_str(&format!("# wildcard {signature}\n"));
+    }
+    if report.member_reach.is_empty() {
+        body.push_str("# member-reach none\n");
+    } else {
+        for destination in &report.member_reach {
+            body.push_str(&format!("# member-reach {}\n", destination.label()));
+        }
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1313,6 +1661,47 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         "SSH",
     );
 
+    // MEMBER-REACH: the owner is cut out of the ledger while every counter stays identical.
+    let v6 = member_reach_fixture();
+    out.push((
+        "acl: the v6 member-ledger assertion passes".to_string(),
+        evaluate(&v6).ok(),
+    ));
+    let cut = mutate(&v6, |d| {
+        grant(d, 1)["src"] = json!(["psicopompo"]);
+    });
+    let cut_report = evaluate(&cut);
+    out.push((
+        "acl: removing autogroup:member from the ledger grant is refused by MEMBER-REACH"
+            .to_string(),
+        !cut_report.ok()
+            && cut_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "MEMBER-REACH" && f.message.contains("kavure:8443")),
+    ));
+    let autogroup_test = mutate(&v6, |d| {
+        d["tests"][0]["src"] = json!("autogroup:member");
+    });
+    out.push((
+        "acl: a tests entry with an autogroup src does not satisfy MEMBER-REACH".to_string(),
+        evaluate(&autogroup_test)
+            .findings
+            .iter()
+            .any(|f| f.rule == "MEMBER-REACH"),
+    ));
+    let empty = MemberReach {
+        destinations: Vec::new(),
+        allow_empty: false,
+    };
+    out.push((
+        "acl: an empty member-reach set fails closed".to_string(),
+        evaluate_with(&v6, &empty)
+            .findings
+            .iter()
+            .any(|f| f.rule == "MEMBER-REACH"),
+    ));
+
     // Counters: the lock plus a deletion is red even when the deletion re-serialises cleanly.
     if let Ok(lock) = lock_for(&base) {
         let doc = mutate(&base, |d| {
@@ -1384,6 +1773,29 @@ fn base_policy() -> Value {
             {"src": "ceduardorodrig@gmail.com", "proto": "tcp", "accept": ["tag:server:2377"]}
         ],
         "sshTests": [{"src": "autogroup:admin", "dst": ["tag:server"], "users": ["root"]}]
+    })
+}
+
+/// A v6-shaped policy: the ledger and the policy API are pinned by host in `tests`, and a
+/// member selector (not a tag) is the `src` of the grant that carries them.
+fn member_reach_fixture() -> Value {
+    json!({
+        "tagOwners": {"tag:server": ["autogroup:admin"], "tag:edge": ["autogroup:admin"]},
+        "hosts": {
+            "psicopompo": "100.82.51.112",
+            "kavure": "100.124.146.77",
+            "ybyra": "100.66.224.34"
+        },
+        "grants": [
+            {"src": ["autogroup:member"], "dst": ["tag:server"], "ip": ["tcp:3003"]},
+            {"src": ["autogroup:member"], "dst": ["tag:edge"],
+             "ip": ["tcp:443", "tcp:8443", "tcp:10000"]},
+            {"src": ["psicopompo"], "dst": ["kavure"], "ip": ["tcp:8443"]}
+        ],
+        "tests": [
+            {"src": "ceduardorodrig@gmail.com", "proto": "tcp",
+             "accept": ["kavure:8443", "ybyra:443"]}
+        ]
     })
 }
 
@@ -1487,5 +1899,139 @@ mod tests {
                 .map(|r| r.findings.iter().any(|f| f.rule == "COUNTER"))
                 .unwrap_or(false)
         );
+    }
+
+    fn judge(doc: &Value) -> Report {
+        evaluate_inner(doc, &MemberReach::default(), &None)
+    }
+
+    #[test]
+    fn member_reach_passes_on_the_v6_fixture() {
+        assert!(judge(&member_reach_fixture()).ok());
+    }
+
+    #[test]
+    fn member_reach_refuses_a_member_cut_and_names_the_destination() {
+        let cut = mutate(&member_reach_fixture(), |d| {
+            grant(d, 1)["src"] = json!(["psicopompo"]);
+        });
+        let report = judge(&cut);
+        assert!(!report.ok());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| { f.rule == "MEMBER-REACH" && f.message.contains("kavure:8443") })
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| { f.rule == "MEMBER-REACH" && f.message.contains("ybyra:443") })
+        );
+    }
+
+    #[test]
+    fn member_reach_restores_cleanly() {
+        let base = member_reach_fixture();
+        let cut = mutate(&base, |d| {
+            grant(d, 1)["src"] = json!(["psicopompo"]);
+        });
+        assert!(!judge(&cut).ok());
+        assert!(judge(&base).ok());
+    }
+
+    #[test]
+    fn member_reach_does_not_accept_an_autogroup_test_src() {
+        let doc = mutate(&member_reach_fixture(), |d| {
+            d["tests"][0]["src"] = json!("autogroup:member");
+        });
+        let report = judge(&doc);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| { f.rule == "MEMBER-REACH" && f.message.contains("tests") })
+        );
+        // The grants are untouched: only the assertion is missing.
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("no grant"))
+        );
+    }
+
+    #[test]
+    fn member_reach_does_not_accept_a_tag_only_grant() {
+        let doc = mutate(&member_reach_fixture(), |d| {
+            grant(d, 1)["src"] = json!(["tag:edge"]);
+        });
+        let report = judge(&doc);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| { f.rule == "MEMBER-REACH" && f.message.contains("kavure:8443") })
+        );
+    }
+
+    #[test]
+    fn member_reach_fails_closed_on_an_empty_set() {
+        let doc = member_reach_fixture();
+        let empty = MemberReach {
+            destinations: Vec::new(),
+            allow_empty: false,
+        };
+        let report = evaluate_inner(&doc, &empty, &None);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == "MEMBER-REACH" && f.message.contains("checks nothing"))
+        );
+        let allowed = MemberReach {
+            destinations: Vec::new(),
+            allow_empty: true,
+        };
+        assert!(evaluate_inner(&doc, &allowed, &None).ok());
+    }
+
+    #[test]
+    fn member_reach_reads_the_lock_table() {
+        let doc = member_reach_fixture();
+        let policy = serde_json::to_string(&doc).unwrap_or_default();
+        let lock = format!(
+            "{}# member-reach kavure:8443\n",
+            lock_for(&doc).unwrap_or_default()
+        );
+        assert!(
+            check_texts(&policy, Some(&lock))
+                .map(|r| r.ok())
+                .unwrap_or(false)
+        );
+        let none = format!(
+            "{}# member-reach none\n",
+            lock_for(&doc).unwrap_or_default()
+        );
+        assert!(
+            check_texts(&policy, Some(&none))
+                .map(|r| r.findings.iter().any(|f| f.rule == "MEMBER-REACH"))
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn member_destination_parse_refuses_junk() {
+        assert_eq!(
+            MemberDestination::parse("kavure:8443"),
+            Ok(MemberDestination {
+                host: "kavure".to_string(),
+                port: 8443
+            })
+        );
+        assert!(MemberDestination::parse("kavure").is_err());
+        assert!(MemberDestination::parse("kavure:notaport").is_err());
+        assert!(MemberDestination::parse(":443").is_err());
     }
 }
