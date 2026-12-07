@@ -282,13 +282,7 @@ fn commit(
             note: note(&merged.repo, merged.pr, &merged.sha),
         })
         .collect();
-    let mut prefixes: Vec<String> = ids
-        .iter()
-        .filter_map(|id| id.split_once('-'))
-        .map(|(prefix, _)| prefix.trim().to_ascii_uppercase())
-        .collect();
-    prefixes.sort();
-    prefixes.dedup();
+    let prefixes = super::prefixes_of(ids.iter().map(String::as_str));
     // An archive changed outside the engine is refused before anything is written: the owner
     // repairs it with `stenio backlog adopt`, and the refusal says so. A dry run reports the same
     // refusal, as `guard::guarded` promises.
@@ -304,24 +298,14 @@ fn commit(
         }
         let written = guard::Written {
             rows: plan.rows.iter().map(|(id, _)| id.clone()).collect(),
-            files: plan
-                .changes
-                .iter()
-                .filter(|c| c.before != c.after)
-                .map(|c| c.path.clone())
-                .collect(),
+            files: super::written_files(&plan.changes),
         };
         Ok((plan, written))
     })
     .map_err(|e| guard::failure_text(&e))?;
     Ok(Report {
         rows: plan.rows,
-        files: plan
-            .changes
-            .iter()
-            .filter(|c| c.before != c.after)
-            .map(|c| c.path.clone())
-            .collect(),
+        files: super::written_files(&plan.changes),
         warnings: plan.warnings,
     })
 }
@@ -403,11 +387,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(a) => a,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let root = crate::opportunity::vault_root(a.path.as_deref());
-    let date = a
-        .date
-        .clone()
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+    let (root, date) = super::root_and_date(a.path.as_deref(), a.date.clone());
     match run(&root, &a.repo, a.pr, &date, a.worker.as_deref(), a.dry_run) {
         Ok(answer) => {
             let closed = answer["closed"].as_array().cloned().unwrap_or_default();

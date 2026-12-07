@@ -45,7 +45,7 @@ use std::process::{Command, Stdio};
 
 use super::merge::Forge;
 use super::remote::{self, Remote};
-use super::store::{NewEvent, Store, append};
+use super::store::{Store, write_event};
 use super::{HubError, HubResult, config, ledger, resource};
 
 pub const KIND: &str = "receipt";
@@ -999,20 +999,14 @@ pub fn record(store: &mut Store, worker: &str, row: &str, payload: &Value) -> Hu
     // and a local one refuse the same payload at the same point (GB-536).
     check_shape(payload)?;
     let name = row_name(row)?;
-    store.write(|tx| {
-        require_holder(tx, worker, &name)?;
-        append(
-            tx,
-            NewEvent {
-                worker,
-                run: None,
-                kind: KIND,
-                resource: &name,
-                payload: payload.clone(),
-            },
-        )?;
-        Ok(())
-    })
+    write_event(
+        store,
+        |tx| require_holder(tx, worker, &name),
+        worker,
+        KIND,
+        &name,
+        payload,
+    )
 }
 
 /// Stores a receipt of a pull request its worker's repository claim covers.
@@ -1026,20 +1020,14 @@ pub fn record_pr(
     check_shape(payload)?;
     let held = format!("repo:{}", repo.to_ascii_lowercase());
     let name = pr_resource(repo, pr);
-    store.write(|tx| {
-        require_holder(tx, worker, &held)?;
-        append(
-            tx,
-            NewEvent {
-                worker,
-                run: None,
-                kind: KIND,
-                resource: &name,
-                payload: payload.clone(),
-            },
-        )?;
-        Ok(())
-    })
+    write_event(
+        store,
+        |tx| require_holder(tx, worker, &held),
+        worker,
+        KIND,
+        &name,
+        payload,
+    )
 }
 
 /// The newest receipt of a row, `null` when it has none.
@@ -1047,6 +1035,23 @@ pub fn latest_of(store: &mut Store, row: &str) -> HubResult<Value> {
     let name = row_name(row)?;
     let receipt = store.read(|conn| latest(conn, &name))?;
     Ok(json!({"ok": true, "receipt": receipt}))
+}
+
+/// The newest receipt of a row from the ledger this host reads, `None` when it holds none.
+/// A host without a ledger answers `None` instead of creating one: reading a proof must not
+/// write a store.
+pub fn newest(row: &str) -> HubResult<Option<Value>> {
+    let name = row_name(row)?;
+    if let Some(server) = remote::declared()? {
+        let found = server.call("receipt_latest", json!({"row": name}))?;
+        return Ok(Some(found["receipt"].clone()).filter(|receipt| !receipt.is_null()));
+    }
+    let path = config::db_path()?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut store = Store::open(&path)?;
+    store.read(|conn| latest(conn, &name))
 }
 
 /// The newest blind review of a pull request, `null` when it has none.
@@ -1328,14 +1333,14 @@ fn review_verdict(exit: i32, stdout: &[u8], forced: Option<&str>) -> &'static st
             return "fail";
         }
     }
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout) {
-        if let Some(word) = map.get("verdict").and_then(Value::as_str) {
-            if word.eq_ignore_ascii_case("pass") {
-                return "pass";
-            }
-            if word.eq_ignore_ascii_case("fail") {
-                return "fail";
-            }
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout)
+        && let Some(word) = map.get("verdict").and_then(Value::as_str)
+    {
+        if word.eq_ignore_ascii_case("pass") {
+            return "pass";
+        }
+        if word.eq_ignore_ascii_case("fail") {
+            return "fail";
         }
     }
     if exit == 0 { "pass" } else { "fail" }
