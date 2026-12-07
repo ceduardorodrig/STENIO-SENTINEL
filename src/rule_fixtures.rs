@@ -311,43 +311,6 @@ fn cases() -> Vec<Case> {
             )
         },
         case(
-            "CODE-MERGE-CONFLICT-MARKERS",
-            "notes.md",
-            concat!(
-                "<<<<<<< ",
-                "HEAD\nours\n=======\ntheirs\n>>>>>>> ",
-                "origin/main"
-            ),
-            "port 9090",
-        ),
-        case(
-            "RUST-PID-ONLY-TEMP-PATH",
-            "a.rs",
-            concat!(
-                "let dir = std::env::temp_dir().join(format!(\"stenio-{}\", ",
-                "std::process::id()));"
-            ),
-            "let dir = std::env::temp_dir().join(unique_nonce());",
-        ),
-        case(
-            "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
-            "release.yml",
-            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) exit 1 ;;\nesac",
-            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) echo \"no track for $major\" >&2; exit 1 ;;\nesac",
-        ),
-        case(
-            "GATE-POLICY-DENIES-OWNER-FREE-VERB",
-            "policy.toml",
-            "commands = [\"stenio backlog adopt !--help\"]",
-            "commands = [\"stenio backlog adopt --force !--help\"]",
-        ),
-        case(
-            "HOMELAB-FAILED-UNITS-RAW-COUNT",
-            "health.sh",
-            "systemctl --failed --no-legend | wc -l",
-            "systemctl --failed --no-legend | rg -v 'session-.*\\.scope' | wc -l",
-        ),
-        case(
             "GATE-PROTECTED-SHELL-WRITE",
             "scripts/notes.sh",
             "cat >> AGENTS.md <<'EOF'",
@@ -406,6 +369,43 @@ fn cases() -> Vec<Case> {
             "scripts/alert.sh",
             "curl -s -d failed https://ntfy.sh/hl-alerts || true",
             "curl -s --fail --max-time 10 -d failed https://ntfy.sh/hl-alerts",
+        ),
+        case(
+            "CODE-MERGE-CONFLICT-MARKERS",
+            "notes.md",
+            concat!(
+                "<<<<<<< ",
+                "HEAD\nours\n=======\ntheirs\n>>>>>>> ",
+                "origin/main"
+            ),
+            "port 9090",
+        ),
+        case(
+            "RUST-PID-ONLY-TEMP-PATH",
+            "a.rs",
+            concat!(
+                "let dir = std::env::temp_dir().join(format!(\"stenio-{}\", ",
+                "std::process::id()));"
+            ),
+            "let dir = std::env::temp_dir().join(unique_nonce());",
+        ),
+        case(
+            "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
+            "release.yml",
+            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) exit 1 ;;\nesac",
+            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) echo \"no track for $major\" >&2; exit 1 ;;\nesac",
+        ),
+        case(
+            "GATE-POLICY-DENIES-OWNER-FREE-VERB",
+            "policy.toml",
+            "commands = [\"stenio backlog adopt !--help\"]",
+            "commands = [\"stenio backlog adopt --force !--help\"]",
+        ),
+        case(
+            "HOMELAB-FAILED-UNITS-RAW-COUNT",
+            "health.sh",
+            "systemctl --failed --no-legend | wc -l",
+            "systemctl --failed --no-legend | rg -v 'session-.*\\.scope' | wc -l",
         ),
         case(
             "INFRA-MOUNT-NOFAIL",
