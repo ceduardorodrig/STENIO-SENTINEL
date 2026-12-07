@@ -1908,6 +1908,21 @@ mod tests {
         audit(&root, &[], &facts, today())
     }
 
+    /// Runs `ghost --emit-tsv` over `root`, judging the cited fixes against `repo`.
+    fn emit_tsv(root: &Path, repo: &Path) -> i32 {
+        run_cli(&[
+            "stenio backlog ghost".into(),
+            "--path".into(),
+            root.display().to_string(),
+            "--repo".into(),
+            repo.display().to_string(),
+            "--today".into(),
+            "2026-01-12".into(),
+            "--emit-tsv".into(),
+            root.join("closes.tsv").display().to_string(),
+        ])
+    }
+
     /// Case 1: a row about a rule that exists is alive and never closable.
     #[test]
     fn existing_rule_does_not_close() {
@@ -2445,20 +2460,9 @@ mod tests {
             .replace("COMMIT_SHA", &sha[..9]);
         fs::write(root.join("governance/backlog.md"), queue).expect("queue");
 
-        let tsv = root.join("closes.tsv");
-        let code = run_cli(&[
-            "stenio backlog ghost".into(),
-            "--path".into(),
-            root.display().to_string(),
-            "--repo".into(),
-            repo.display().to_string(),
-            "--today".into(),
-            "2026-01-12".into(),
-            "--emit-tsv".into(),
-            tsv.display().to_string(),
-        ]);
+        let code = emit_tsv(&root, &repo);
         assert_eq!(code, 0);
-        let text = fs::read_to_string(&tsv).expect("tsv");
+        let text = fs::read_to_string(root.join("closes.tsv")).expect("tsv");
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some("id\tclass\tevidence\tcommand-to-replay"));
         let ids: Vec<&str> = lines
@@ -2493,19 +2497,11 @@ mod tests {
             )],
             &[],
         );
-        let tsv = root.join("closes.tsv");
-        let code = run_cli(&[
-            "stenio backlog ghost".into(),
-            "--path".into(),
-            root.display().to_string(),
-            "--repo".into(),
-            root.join("repo").display().to_string(),
-            "--today".into(),
-            "2026-01-12".into(),
-            "--emit-tsv".into(),
-            tsv.display().to_string(),
-        ]);
+        let code = emit_tsv(&root, &root.join("repo"));
         assert_eq!(code, 1, "a --repo that cannot be opened must refuse");
-        assert!(!tsv.exists(), "a refused run writes no TSV");
+        assert!(
+            !root.join("closes.tsv").exists(),
+            "a refused run writes no TSV"
+        );
     }
 }
