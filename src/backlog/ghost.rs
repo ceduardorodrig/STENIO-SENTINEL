@@ -1500,7 +1500,16 @@ pub fn run_cli(argv: &[String]) -> i32 {
                 return 1;
             }
         },
-        None => Facts::gather(&root, args.engine.as_deref(), &args.repo),
+        None => {
+            let facts = Facts::gather(&root, args.engine.as_deref(), &args.repo);
+            // Fail closed: a `--repo` the detector cannot open is a missing evidence base, not a
+            // row with no object. Auditing anyway would print `no-object` and an empty TSV.
+            if !args.repo.is_empty() && facts.repos.is_empty() {
+                eprintln!("--repo names no git checkout: nothing audited");
+                return 1;
+            }
+            facts
+        }
     };
     let audited = audit(&root, &queue_prefixes(&args.queue), &facts, today);
     // GB-695: `--only-obsolete` filters what is printed, never what is counted. The footer is the
@@ -1854,10 +1863,11 @@ mod tests {
         chrono::NaiveDate::parse_from_str("2026-01-12", "%Y-%m-%d").expect("fixture date")
     }
 
+    /// One fixture directory per process: the fixture holds a git checkout the verdict depends on,
+    /// so two runs of this binary — two merges audited at once — must never share the path. Every
+    /// other fixture in the engine already names its directory by process id.
     fn fixture(name: &str, rows: &[&str], services: &[&str]) -> PathBuf {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/ghost-fixtures")
-            .join(name);
+        let root = std::env::temp_dir().join(format!("stenio-ghost-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("governance")).expect("fixture queue dir");
         let mut text = String::from(
@@ -1896,6 +1906,21 @@ mod tests {
         let root = fixture(name, &refs, services);
         let facts = Facts::from_file(&root.join("facts.json")).expect("fixture facts");
         audit(&root, &[], &facts, today())
+    }
+
+    /// Runs `ghost --emit-tsv` over `root`, judging the cited fixes against `repo`.
+    fn emit_tsv(root: &Path, repo: &Path) -> i32 {
+        run_cli(&[
+            "stenio backlog ghost".into(),
+            "--path".into(),
+            root.display().to_string(),
+            "--repo".into(),
+            repo.display().to_string(),
+            "--today".into(),
+            "2026-01-12".into(),
+            "--emit-tsv".into(),
+            root.join("closes.tsv").display().to_string(),
+        ])
     }
 
     /// Case 1: a row about a rule that exists is alive and never closable.
@@ -2224,6 +2249,10 @@ mod tests {
         git_run(root, &["config", "user.email", "ghost@example.invalid"]);
         git_run(root, &["config", "user.name", "Ghost Fixture"]);
         git_run(root, &["config", "commit.gpgsign", "false"]);
+        assert!(
+            Repo::open(root).is_some(),
+            "the fixture checkout must be a worktree the detector can open"
+        );
     }
 
     fn commit_all(root: &Path, message: &str) -> String {
@@ -2431,20 +2460,9 @@ mod tests {
             .replace("COMMIT_SHA", &sha[..9]);
         fs::write(root.join("governance/backlog.md"), queue).expect("queue");
 
-        let tsv = root.join("closes.tsv");
-        let code = run_cli(&[
-            "stenio backlog ghost".into(),
-            "--path".into(),
-            root.display().to_string(),
-            "--repo".into(),
-            repo.display().to_string(),
-            "--today".into(),
-            "2026-01-12".into(),
-            "--emit-tsv".into(),
-            tsv.display().to_string(),
-        ]);
+        let code = emit_tsv(&root, &repo);
         assert_eq!(code, 0);
-        let text = fs::read_to_string(&tsv).expect("tsv");
+        let text = fs::read_to_string(root.join("closes.tsv")).expect("tsv");
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some("id\tclass\tevidence\tcommand-to-replay"));
         let ids: Vec<&str> = lines
@@ -2463,5 +2481,27 @@ mod tests {
             .and_then(|l| l.split('\t').nth(3))
             .unwrap_or_default();
         assert!(command.starts_with("stenio backlog close GB-926"));
+    }
+
+    /// A `--repo` that names no checkout is refused. The closable row of `emit-tsv` is proved by
+    /// ancestry in that checkout; without it the row silently read `no-object` and the TSV came
+    /// out empty. An absent evidence base must stop the run, never pass for "nothing to close".
+    #[test]
+    fn repo_flag_naming_no_checkout_is_refused() {
+        let root = fixture_rows(
+            "no-checkout",
+            &[row(
+                "GB-929",
+                "**Fixed upstream.** Evidence: fixed in commit 0123abcde.",
+                "2025-12-01",
+            )],
+            &[],
+        );
+        let code = emit_tsv(&root, &root.join("repo"));
+        assert_eq!(code, 1, "a --repo that cannot be opened must refuse");
+        assert!(
+            !root.join("closes.tsv").exists(),
+            "a refused run writes no TSV"
+        );
     }
 }

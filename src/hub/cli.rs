@@ -11,7 +11,7 @@ use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
     HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner, quota,
-    receipt, remote, route, server, signers::Trust, skill, spec, view,
+    receipt, remote, route, server, signers::Trust, skill, spec, view, wave_report,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -491,6 +491,17 @@ enum Cmd {
         #[arg(long, help = "Also fail while a row of the run has no final state")]
         require_final: bool,
     },
+    /// What one dispatch moved: live closes, rows opened, and every silent child
+    WaveReport {
+        #[arg(long, default_value = "24h", help = "Window start, e.g. 24h ago")]
+        since: String,
+        #[arg(long, help = "Window end as a duration ago (default: now)")]
+        until: Option<String>,
+        #[arg(long, help = "Only the children of this coordinator worker")]
+        parent: Option<String>,
+        #[arg(long, help = "Only work recorded in this run")]
+        run: Option<String>,
+    },
     /// Print the events as JSON lines
     Export {
         #[arg(long)]
@@ -805,6 +816,34 @@ fn execute(command: Cmd) -> HubResult<Value> {
                 parse_ttl(&since)?,
             )
         }
+        Cmd::WaveReport {
+            since,
+            until,
+            parent,
+            run,
+        } => {
+            let now = super::now_ms();
+            let ago = |raw: &str| -> HubResult<i64> {
+                let secs = i64::try_from(parse_ttl(raw)?)
+                    .map_err(|_| HubError::Usage("the window is too large".to_string()))?;
+                Ok(now.saturating_sub(secs.saturating_mul(1000)))
+            };
+            let since_ms = ago(&since)?;
+            let until_ms = match until.as_deref() {
+                Some(raw) => ago(raw)?,
+                None => now,
+            };
+            if until_ms < since_ms {
+                return Err(HubError::Usage("--until is before --since".to_string()));
+            }
+            wave_report::run(
+                wave_report::Window {
+                    since: since_ms,
+                    until: until_ms,
+                },
+                wave_report::Scope { parent, run },
+            )
+        }
         Cmd::Skill { check: false } => Ok(Value::String(skill::SKILL.to_string())),
         Cmd::Skill { check: true } => {
             let found = skill::drift_here();
@@ -991,6 +1030,9 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         Cmd::Receipt(a) => record_receipt(&mut receipt::Ledger::Served(server), &a.who.id()?, &a),
         Cmd::Spec { command } => spec_remote(send, command),
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Served(server), &row),
+        Cmd::WaveReport { .. } => Err(HubError::Usage(
+            "wave-report reads the local ledger: run it where $STENIO_HUB_DB lives".to_string(),
+        )),
         Cmd::Quota { command } => match command {
             QuotaCmd::Refresh => send("quota_refresh", json!({})),
             QuotaCmd::Put {
@@ -1310,6 +1352,9 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             }
         },
         Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Local(&mut open()?), &row),
+        Cmd::WaveReport { .. } => Err(HubError::Usage(
+            "wave-report is handled before the ledger choice".to_string(),
+        )),
         Cmd::ResetAttempts { row, reason } => {
             owner::at_owner_terminal()?;
             ledger::reset_attempts(&mut open()?, &row, &reason, true)
