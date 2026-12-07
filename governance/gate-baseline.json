@@ -1,0 +1,8 @@
+{
+  "errors": 9,
+  "scope": "rust",
+  "why": "Debt the engine already carries in its own tree, pinned so it cannot grow. Lower this number when a fix lands; never raise it without saying why in the commit that does. The 9 are: 4 in src/hub/grant.rs, 1 in src/gate/mod.rs, 1 in src/gate/judge.rs, 1 in src/isolate/selftest.rs (all GATE-TRUST/protected, owner path GB-799) plus src/hub/owner.rs and src/hub/wave_report.rs.",
+  "history": [
+    "2026-12-07: 67 errors, all ARCH-DRY-DUPLICATION, invisible because CI never ran the gate on this repository. 45 removed by extraction (#160, #162, #163, #161), 13 left, then 9 after those landed."
+  ]
+}
