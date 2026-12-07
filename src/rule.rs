@@ -813,6 +813,109 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Rename directory to lowercase kebab-case (e.g. sumaenima-hub, stirps-petri)."),
     ));
 
+    // ── 36.1 Rust: Absolute Host Path in a Constant (GB-657) ───────────────
+    // A const naming a vault or data root that hardcodes /mnt, /home or /srv only works on
+    // the machine it was written on. The root is discoverable from the working tree or
+    // receivable as --path, so the literal is a defect, not a default.
+    rules.push(Rule::new(
+        "RUST-NO-HOST-PATH",
+        "rust",
+        Severity::Error,
+        "Absolute Host Path in a Rust Constant",
+        "A const naming a vault or data root must not hardcode an absolute host path (/mnt, /home, /srv); discover it from the tree or receive it as --path.",
+        r#"(?m)^\s*(?:pub\s+)?const\s+[A-Z0-9_]*(?:VAULT|ROOT|DATA)[A-Z0-9_]*\s*:\s*&(?:'static\s+)?str\s*=\s*"(?:/mnt|/home|/srv)/"#,
+        &["rs"],
+        Some("Discover the root from the working tree, or take it from --path / STENIO_VAULT."),
+    ));
+
+    // ── 36.2 Host operations: systemctl show inventory and block split (GB-659) ──
+    // `systemctl show '*.service'` lists only the units loaded in memory, so a timer-driven
+    // collector between runs disappears. And systemd promises no property order, so a parser
+    // that starts a block on Id= attributes properties to the wrong unit; the blank line
+    // systemd prints after each unit is the only separator.
+    let mut systemctl_split = Rule::new(
+        "HOSTOPS-SYSTEMCTL-SHOW-SPLIT",
+        "infra",
+        Severity::Error,
+        "systemctl show Inventory Glob or Id= Block Split",
+        "`systemctl show '*.service'` lists only loaded units, and its property order is not promised: inventory with list-unit-files and split blocks on the blank line systemd prints, never on Id=.",
+        r#"(?m)(?:systemctl\s+show\s+['"]?\*\.service|(?:split|split_inclusive)\(\s*"Id=")"#,
+        &["rs"],
+        Some(
+            "Inventory with `systemctl list-unit-files --type=service | rg -v '@' | xargs systemctl show`, and split the output on the blank line, not on Id=.",
+        ),
+    );
+    systemctl_split.path_includes = vec!["hostops".to_string()];
+    rules.push(systemctl_split);
+
+    // ── 36.3 ACL: tailnet IP literal outside the hosts section (GB-692) ────
+    // A grant or test pinned to a 100.64.0.0/10 literal survives a node rebuild with every
+    // assertion green while the ledger path points at the old address. The alias in `hosts`
+    // is the one place a literal belongs (the retired v3/v4 generations are kept as history).
+    let mut acl_literal = Rule::new(
+        "ACL-IP-LITERAL-OUTSIDE-HOSTS",
+        "sec",
+        Severity::Error,
+        "Tailnet IP Literal Outside the hosts Section",
+        "A grant or test must reference a host alias, not a 100.64.0.0/10 literal: a rebuild re-IPs the node and every pinned assertion stays green.",
+        r#"(?m)"(?:src|dst|accept|deny)"\s*:\s*(?:\[\s*)?"100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.\d{1,3}\.\d{1,3}""#,
+        &["hujson"],
+        Some(
+            "Declare the address once in `hosts` and reference its alias in grants[].src/dst and tests[].accept/deny.",
+        ),
+    );
+    acl_literal.path_excludes = vec!["acl-v3".to_string(), "acl-v4".to_string()];
+    rules.push(acl_literal);
+
+    // ── 36.4 Documents: retired runtime presented as current (GB-694) ──────
+    // A live document that says the API runs Uvicorn describes a stack that was retired;
+    // the honest history belongs in ADR, archive, handoff, changelog, licence and versioning
+    // documents, which are allowed by path below.
+    let mut retired_runtime = Rule::new(
+        "DOC-RETIRED-RUNTIME-CURRENT",
+        "doc",
+        Severity::Warning,
+        "Retired Runtime Presented as Current",
+        "A live document must not present FastAPI, Uvicorn or Alembic as the runtime today; retired stacks belong in ADR, archive, handoff, changelog, licence or versioning documents.",
+        r"(?i)\b(?:api|server|backend|stack|service)\b[^.\n]{0,40}\b(?:runs?|uses?|serves?|is\s+built\s+(?:on|with)|is\s+served\s+(?:by|with))\b[^.\n]{0,40}\b(?:fastapi|uvicorn|alembic)\b",
+        &["md"],
+        Some(
+            "Describe the current Rust runtime, or move the retired-stack statement to a historical document.",
+        ),
+    );
+    retired_runtime.path_excludes = vec![
+        "docs/adr/".to_string(),
+        "docs/archive/".to_string(),
+        "handoff".to_string(),
+        "CHANGELOG".to_string(),
+        "changelog".to_string(),
+        "versioning.md".to_string(),
+        "third-party".to_string(),
+        "backlog.md".to_string(),
+        "backlog-archive.md".to_string(),
+    ];
+    rules.push(retired_runtime);
+
+    // ── 36.5 Docker: daemon log default differs from the fleet policy (GB-699) ──
+    // Every container that does not override LogConfig inherits the daemon default. A
+    // daemon.json shipped with a tree must therefore declare json-file with max-size 10m and
+    // max-file 3; a host whose file is absent cannot be read from here and is not judged.
+    let mut daemon_default = Rule::new(
+        "DOCKER-DAEMON-LOG-DEFAULT",
+        "infra",
+        Severity::Warning,
+        "Docker Daemon Log Default Differs from the Fleet Policy",
+        "A daemon.json must declare the log driver json-file with max-size 10m and max-file 3: it is the default every new container inherits.",
+        r#"(?s)"log-driver"\s*:\s*"json-file".*"max-size"\s*:\s*"10m".*"max-file"\s*:\s*"3""#,
+        &["json"],
+        Some(
+            "Declare \"log-driver\": \"json-file\" with \"max-size\": \"10m\" and \"max-file\": \"3\" in daemon.json.",
+        ),
+    );
+    daemon_default.must_match = true;
+    daemon_default.path_includes = vec!["daemon.json".to_string()];
+    rules.push(daemon_default);
+
     // ── 37. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
     if let Some(custom_rules) = &config.custom_rules {
