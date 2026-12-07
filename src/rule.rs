@@ -327,19 +327,7 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Use SQLx bind parameters ($1, $2) or prepared statements instead of string interpolation."),
     ));
 
-    // ── 6. Error Handling without Bare Except ──────────────────────────────
-    rules.push(Rule::new(
-        "SEC-EXCEPT",
-        "sec",
-        Severity::Warning,
-        "Prohibited Bare Except",
-        "Except blocks must catch specific Exception types (avoid 'except:').",
-        r"(?m)^\s*except\s*:",
-        &["py"],
-        Some(
-            "Specify the exception class (e.g. 'except Exception as err:' or specific error type).",
-        ),
-    ));
+    // ── 6. Error Handling without Bare Except — runtime rule file (SEC-EXCEPT) ─
 
     // ── 7. Frontend: Zustand Selector Stability (Infinite Loop Prevention) ─
     rules.push(Rule::new(
@@ -353,29 +341,9 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Wrap the selector function in useShallow(state => ({ ... })) imported from 'zustand/react/shallow'."),
     ));
 
-    // ── 8. Frontend: Production Log Purity ─────────────────────────────────
-    rules.push(Rule::new(
-        "FRONT-LOGS",
-        "frontend",
-        Severity::Warning,
-        "Residual Frontend Debug Logs",
-        "Remove debugging console.log/console.debug before committing to production.",
-        r"(?m)^\s*console\.(log|debug)\(",
-        &["ts", "tsx"],
-        Some("Remove console.log/debug or wrap in a development environment check."),
-    ));
+    // ── 8. Frontend: Production Log Purity — runtime rule file (FRONT-LOGS) ─
 
-    // ── 9. Infra: Nginx WebSocket Buffering ────────────────────────────────
-    rules.push(Rule::new(
-        "INFRA-WS-BUFFERING",
-        "infra",
-        Severity::Warning,
-        "Nginx WebSocket Buffering",
-        "Nginx WebSocket proxy locations must specify 'proxy_buffering off' for real-time streaming.",
-        r"proxy_pass\s+http://[^;]+;\s*#\s*ws",
-        &["conf", "j2"],
-        Some("Add 'proxy_buffering off;' and 'proxy_cache off;' to the WebSocket proxy configuration."),
-    ));
+    // ── 9. Infra: Nginx WebSocket Buffering — runtime rule file (INFRA-WS-BUFFERING) ─
 
     // ── 10. Architecture: Native Rust CLI Tools Preference ─────────────────
     rules.push(Rule::new(
@@ -891,6 +859,12 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         &["sh", "bash"],
         Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
     ));
+
+    // ── 37.5 Pattern-shaped rules that live in the runtime rule file ───────
+    // `rules.toml` (search path in `rules_file::search_path`) carries the three bodies that used
+    // to be compiled in above: SEC-EXCEPT, FRONT-LOGS, INFRA-WS-BUFFERING. Retuning one is an
+    // edit of that file plus a scan; the fixture test treats them like any other rule.
+    rules.extend(crate::rules_file::builtin_rules());
 
     // ── 38. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 

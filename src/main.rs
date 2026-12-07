@@ -73,6 +73,7 @@ mod rollout;
 mod rule;
 #[cfg(test)]
 mod rule_fixtures;
+mod rules_file;
 mod secrets_guard;
 mod secrets_suite;
 mod selectors;
