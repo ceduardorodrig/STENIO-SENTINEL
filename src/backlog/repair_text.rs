@@ -307,7 +307,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
             } else {
                 "open row"
             };
-            println!("{verb} {id} in {} ({place})", change.snapshot.path.display());
+            println!(
+                "{verb} {id} in {} ({place})",
+                change.snapshot.path.display()
+            );
             println!("  before: {}", change.old);
             println!("  after:  {}", change.new);
             println!("  row:    {}", change.row);
