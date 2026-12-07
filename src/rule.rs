@@ -834,7 +834,71 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Rename directory to lowercase kebab-case (e.g. sumaenima-hub, stirps-petri)."),
     ));
 
-    // ── 37. GB-577..613 batch: five deterministic shapes the fleet kept finding by hand ──
+    // ── 37. Governance: Shell Redirection into a Protected Instruction File ──
+    rules.push(Rule::new(
+        "GATE-PROTECTED-SHELL-WRITE",
+        "gov",
+        Severity::Error,
+        "Shell Redirection into a Protected Instruction File",
+        "A shell redirection or `tee` that writes AGENTS.md, SOUL.md, CLAUDE.md or GEMINI.md bypasses the approval guard the file tools honour (GB-560): the same content reaches the instruction file with no consent and no audit line.",
+        r"(?m)(?:>>?|\btee\s+(?:-a\s+)?)\s*[^\s|;&]*\b(?:AGENTS|SOUL|CLAUDE|GEMINI)\.md\b",
+        &["sh", "bash"],
+        Some("Write the instruction file with the file tool, so the approval guard and the audit see the change, and keep the note in the commit message instead."),
+    ));
+
+    // ── 38. Observability: Publisher Discards the Response Body Read ─────────
+    rules.push(Rule::new(
+        "NTFY-PUBLISHER-READ-DISCARDED",
+        "infra",
+        Severity::Warning,
+        "Publisher Discards the Response Body Read Error",
+        "`let _ = ...read_to_end(...)` throws away the transport error, so 'the server did not answer' and 'the server answered with an empty body' are reported as the same failure (GB-540); the publisher then blames the wrong side.",
+        r"let\s+_\s*=[^;\n]*read_to_end\(",
+        &["rs"],
+        Some("Bind the result and report it: `let n = body.read_to_end(&mut buf)?;` or log the transport error beside the HTTP status."),
+    ));
+
+    // ── 39. Observability: Publish Whose Result Is Muted ────────────────────
+    rules.push(Rule::new(
+        "NTFY-PUBLISH-MUTED",
+        "infra",
+        Severity::Warning,
+        "ntfy Publish Muted with a Discarded Exit Status",
+        "A publish whose output is discarded and whose exit status is forced to zero reports a delivery it never observed (GB-553): an HTTP 400 or 413 is logged as 'sent'.",
+        r"(?m)^[^\n]*(?:curl|\bxh\b)[^\n]*(?:ntfy|NTFY_)[^\n]*(?:>\s*/dev/null|2>&1)[^\n]*(?:\|\||;|&&|\s)true\b",
+        &["sh", "bash"],
+        Some("Keep the status: request it (`curl -fsS -w '%{http_code}'`, `xh --check-status`), log 'FAILED <code>' and exit non-zero."),
+    ));
+
+    // ── 40. Infrastructure: DoT Forward Zone Without a Certificate Bundle ───
+    rules.push(Rule {
+        must_match: true,
+        requires_pattern: Some(r"forward-tls-upstream:\s*(?:yes|true)|@853".to_string()),
+        ..Rule::new(
+            "DNS-FORWARD-DOT-CERT",
+            "infra",
+            Severity::Error,
+            "DNS-over-TLS Forward Zone Without a Certificate Bundle",
+            "An unbound forward-zone that asks for TLS (`forward-tls-upstream: yes` or `@853`) without `tls-cert-bundle` in the server clause is accepted by unbound-checkconf and fails at runtime with a certificate verify error (GB-565).",
+            r"tls-cert-bundle\s*:",
+            &["conf"],
+            Some("Add `tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt` to the server clause, then restart unbound."),
+        )
+    });
+
+    // ── 41. Observability: Prometheus Rule with a Bare `up` Selector ────────
+    rules.push(Rule::new(
+        "PROM-UP-BROAD-SELECTOR",
+        "infra",
+        Severity::Warning,
+        "Prometheus Alert Rule with a Bare `up` Selector",
+        "`up == 0` with no job or instance matcher is a superset of every scoped `up{job=...}` rule, so demoting the narrower rule changes nothing: the broad one still pages for the same targets (GB-537).",
+        r"(?m)^\s*-?\s*expr:\s*up\s*==\s*0\s*$",
+        &["yml", "yaml"],
+        Some("Scope the broad rule to the targets it owns (`up{job!~\"a|b\"} == 0`) or delete it and keep the per-job rules."),
+    ));
+
+    // ── 42. GB-577..613 batch: five deterministic shapes the fleet kept finding by hand ──
 
     // GB-607: a documented command substitution cut by the output redaction layer names a path
     // that no longer exists on disk, so a verifier reads the fix as unapplied.
@@ -913,7 +977,7 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
     ));
 
-    // ── 38. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
+    // ── 43. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
     if let Some(custom_rules) = &config.custom_rules {
         for cr in custom_rules {

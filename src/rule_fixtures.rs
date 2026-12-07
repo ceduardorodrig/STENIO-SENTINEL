@@ -311,6 +311,36 @@ fn cases() -> Vec<Case> {
             )
         },
         case(
+            "GATE-PROTECTED-SHELL-WRITE",
+            "scripts/notes.sh",
+            "cat >> AGENTS.md <<'EOF'",
+            "bat --paging=never AGENTS.md",
+        ),
+        case(
+            "NTFY-PUBLISHER-READ-DISCARDED",
+            "a.rs",
+            "let _ = resp.read_to_end(&mut body);",
+            "let body = read_body(&mut resp)?;",
+        ),
+        case(
+            "NTFY-PUBLISH-MUTED",
+            "scripts/publish.sh",
+            "xh post \"$NTFY_URL\" < \"$msg\" >/dev/null 2>&1 || true",
+            "code=$(xh --check-status post \"$NTFY_URL\" < \"$msg\")",
+        ),
+        case(
+            "DNS-FORWARD-DOT-CERT",
+            "unbound.conf",
+            "server:\n    interface: 127.0.0.1\nforward-zone:\n    name: \".\"\n    forward-addr: 1.1.1.1@853",
+            "server:\n    interface: 127.0.0.1\n    tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt\nforward-zone:\n    name: \".\"\n    forward-addr: 1.1.1.1@853",
+        ),
+        case(
+            "PROM-UP-BROAD-SELECTOR",
+            "deploy/alerts.yml",
+            "groups:\n  - name: fleet\n    rules:\n      - alert: PrometheusDown\n        expr: up == 0\n        labels:\n          severity: critical",
+            "groups:\n  - name: fleet\n    rules:\n      - alert: PrometheusDown\n        expr: up{job!~\"n8n|hl-infer\"} == 0\n        labels:\n          severity: critical",
+        ),
+        case(
             "DOC-TRUNCATED-SUBSHELL",
             "docs/guide.md",
             concat!("Run `$(/mnt", "...t.sh acl)` first."),
