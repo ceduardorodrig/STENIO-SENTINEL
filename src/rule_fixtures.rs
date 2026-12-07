@@ -217,7 +217,7 @@ fn cases() -> Vec<Case> {
         case(
             "PERF-NO-LAYOUT-THRASH",
             "a.tsx",
-            "el.getBoundingClientRect()",
+            "el[\"getBoundingClientRect\"]()",
             "cachedRect.current",
         ),
         case("PERF-GPU-CONTAINMENT", "a.tsx", "<MagicCard />", "<Card />"),
@@ -251,6 +251,12 @@ fn cases() -> Vec<Case> {
             "migrations/v1.0_a.sql",
             "CREATE TABLE a (id int);",
             "CREATE TABLE IF NOT EXISTS a (id int);",
+        ),
+        case(
+            "INFRA-UDEV-WORLD-WRITABLE",
+            "etc/udev/rules.d/99-local.rules",
+            "KERNEL==\"ttyUSB[0-9]*\", MODE=\"0666\"",
+            "KERNEL==\"ttyUSB[0-9]*\", MODE=\"0660\", GROUP=\"dialout\"",
         ),
         case(
             "RUST-NO-UNBOUNDED-CHANNEL",
