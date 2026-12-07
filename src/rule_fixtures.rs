@@ -438,6 +438,36 @@ fn cases() -> Vec<Case> {
             "dig +short example.net   # resolver-parity canary",
         ),
         case(
+            "IMAGE-PIN-DIGEST",
+            "Dockerfile",
+            "FROM python:3.12-slim",
+            "FROM python:3.12-slim@sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        ),
+        case(
+            "SOCKET-PROXY-POST",
+            "stack/docker-compose.yml",
+            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 1",
+            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 0",
+        ),
+        case(
+            "CONF-CUSTOM-RULE-COPIES-BUILTIN",
+            "steniocheck.toml",
+            "[[custom_rules]]\nid = \"GOV-LOG-EN\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
+            "[[custom_rules]]\nid = \"GOV-LOG-PT\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
+        ),
+        case(
+            "HOOK-PATCH-UNGUARDED",
+            "plugin/rust-tools-guard.ts",
+            "const judged = [\"write\", \"edit\"];",
+            "const judged = [\"write\", \"edit\", \"patch\"];",
+        ),
+        case(
+            "PUBLISHED-REF-OUTSIDE-TREE",
+            "queue/backlog.md",
+            "| **GB-1** | move the note | [agent](../agents/a.md) |",
+            "| **GB-1** | move the note | [note](note.md) |",
+        ),
+        case(
             "RUST-NO-HOST-PATH",
             "a.rs",
             concat!("const VAULT_ROOT: &str = \"", "/mnt", "/NVME_PCI/x\";"),
