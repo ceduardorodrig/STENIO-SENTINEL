@@ -29,6 +29,7 @@ use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
 use super::{
     HubError, HubResult, audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt, spec, view,
 };
+use crate::backlog::drift;
 
 /// How long the queue write claim of one engine write lasts if its end never arrives.
 const WRITE_LEASE_MS: i64 = 120_000;
@@ -390,6 +391,11 @@ pub fn dispatch_with_trust(
         }
         "queue_history" => {
             return store.read(|c| Ok(json!({"ok": true, "events": guard::recorded_writes(c)?})));
+        }
+        // The facts `stenio backlog drift` compares with the queue files of the client. Read-only
+        // and computed on the ledger that holds them, so a client never needs the database file.
+        "queue_drift" => {
+            return store.read(|c| Ok(json!({"ok": true, "facts": drift::facts(c)?.to_json()})));
         }
         "queue_check" => {
             ledger::sweep_now(&mut store)?;

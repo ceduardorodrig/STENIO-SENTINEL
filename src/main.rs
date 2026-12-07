@@ -730,6 +730,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(backlog::self_test_cases())
         .chain(backlog::close_from_pr::self_test_cases())
         .chain(backlog::outside::self_test_cases())
+        .chain(backlog::drift::self_test_cases())
         .chain(backlog::ghost::self_test_cases())
         .chain(backlog::repair_text::self_test_cases())
         .chain(hub::exclusions::self_test_cases())
@@ -2298,6 +2299,13 @@ fn main() -> Result<()> {
         let mut rest = vec!["stenio backlog ghost".to_string()];
         rest.extend_from_slice(&argv[3..]);
         std::process::exit(backlog::ghost::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("drift")
+    {
+        let mut rest = vec!["stenio backlog drift".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::drift::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
         && let Some(command @ ("verify" | "adopt")) = argv.get(2).map(String::as_str)

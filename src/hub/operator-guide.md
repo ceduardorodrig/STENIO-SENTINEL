@@ -232,6 +232,7 @@ client token is the one declared in `~/.config/stenio/hub-remote.toml`. The ledg
 | Lift a quota gate | `stenio hub quota override --account <a> --for 4h --reason "<why>"` |
 | Lift one gate rule for a while | `stenio gate override --rule GATE-... --for 1h --reason "<why>"` |
 | Accept a queue file changed outside the engine | `stenio backlog adopt` |
+| Read where the rows and the record disagree | `stenio backlog drift --json` |
 | Consent to a harness hook, permission modes, gate and permission files, secrets, passwords, 2FA, money, legal text, reboots, deleting data | Their own screens; ask, do not prepare a workaround. |
 
 **Signed grants** (off until the owner enrolls a signer; `stenio hub grant signers` says whether

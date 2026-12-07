@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 use super::queue_index::present_queues;
-use super::{ARCHIVE_REL, BACKLOG_REL};
+use super::{ARCHIVE_REL, BACKLOG_REL, drift};
 use crate::engine::Violation;
 use crate::hub::{HubError, guard};
 use crate::rule::Severity;
@@ -239,25 +239,47 @@ fn verify(root: &Path, args: &Args) -> Result<i32, HubError> {
     if failed > 0 {
         println!("{ID}: {failed} archive file(s) changed. {FIX}");
     }
+    // The bytes and the rows answer two different questions. When the rows disagree, this verb
+    // must not go quiet: it names the counts and the verb that prints the ids.
+    match drift::counts(root, args.queue.as_deref()) {
+        Ok((0, _)) => {}
+        Ok((rows, unjudged)) => {
+            let not_judged = if unjudged > 0 {
+                format!(" ({unjudged} queue(s) not judged: no `backlog_write` in the ledger)")
+            } else {
+                String::new()
+            };
+            println!(
+                "stenio backlog drift: {rows} row-level disagreement(s){not_judged}; run \
+                 `stenio backlog drift --path {}`",
+                root.display()
+            );
+        }
+        Err(e) => println!(
+            "stenio backlog drift: not compared ({e}); the hashes above say nothing about the rows"
+        ),
+    }
     Ok(i32::from(failed > 0))
 }
 
 /// `stenio backlog verify|adopt`. Exit 0 clean, 1 changed or refused, 3 ledger unavailable.
 pub fn run_cli(command: &str, argv: &[String]) -> i32 {
-    let args = match Args::try_parse_from(argv) {
-        Ok(args) => args,
-        Err(e) => return crate::util::usage_exit(&e),
-    };
-    let root = crate::opportunity::vault_root(args.path.as_deref());
+    match run_verb(command, argv) {
+        Ok(code) | Err(code) => code,
+    }
+}
+
+fn run_verb(command: &str, argv: &[String]) -> Result<i32, i32> {
+    let (args, root) = super::start(argv, |a: &Args| &a.path)?;
     let done = if command == "adopt" {
         adopt(&root, &args)
     } else {
         verify(&root, &args)
     };
-    done.unwrap_or_else(|e| {
+    Ok(done.unwrap_or_else(|e| {
         eprintln!("{e}");
         e.exit_code()
-    })
+    }))
 }
 
 pub fn self_test_cases() -> Vec<(String, bool)> {
