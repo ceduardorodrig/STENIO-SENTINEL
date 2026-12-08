@@ -20,6 +20,7 @@ mod backup_verify; // GB-051
 mod boots; // GB-155
 mod build_age; // GB-238
 mod collector_budget; // GB-202
+mod direct_scanout_cm; // GB-277
 mod domains; // GB-259
 mod false_alive; // GB-231
 mod fundamental_probe; // GB-232
@@ -52,6 +53,7 @@ type Lint = fn(&[SourceFile]) -> Vec<Violation>;
 const LINTS: &[(&str, Lint)] = &[
     (alert_independence::RULE_ID, alert_independence::lint), // GB-213
     (backup_verify::RULE_ID, backup_verify::lint),           // GB-051
+    (direct_scanout_cm::RULE_ID, direct_scanout_cm::lint),   // GB-277
     (fundamental_probe::RULE_ID, fundamental_probe::lint),   // GB-232
     (lua_load_api::RULE_ID, lua_load_api::lint),             // GB-234
     (lua_shutdown::RULE_ID, lua_shutdown::lint),             // GB-239
@@ -69,6 +71,7 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
     boots::EXPLAIN,              // GB-155
     build_age::EXPLAIN,          // GB-238
     collector_budget::EXPLAIN,   // GB-202
+    direct_scanout_cm::EXPLAIN,  // GB-277
     domains::EXPLAIN,            // GB-259
     false_alive::EXPLAIN,        // GB-231
     fundamental_probe::EXPLAIN,  // GB-232
@@ -131,6 +134,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     all.extend(boots::self_test_cases()); // GB-155
     all.extend(build_age::self_test_cases()); // GB-238
     all.extend(collector_budget::self_test_cases()); // GB-202
+    all.extend(direct_scanout_cm::self_test_cases()); // GB-277
     all.extend(domains::self_test_cases()); // GB-259
     all.extend(false_alive::self_test_cases()); // GB-231
     all.extend(fundamental_probe::self_test_cases()); // GB-232
