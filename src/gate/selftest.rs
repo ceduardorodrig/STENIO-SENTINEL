@@ -942,6 +942,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         &json!({}),
         &write_of("~/.config/stenio/memory.toml"),
         &decision,
+        None,
     );
     let mut said = String::new();
     if let Ok(entries) = std::fs::read_dir(settings_dir.join("audit")) {
@@ -1055,6 +1056,8 @@ mod tests {
         // Phase 1: refusal() messages
         let pub_decision = Decision {
             verdict: "deny",
+            audited: Vec::new(),
+            mode: crate::gate::policy::Mode::Enforce,
             rules: vec![PUBLISH],
             denied: vec![Finding {
                 repo: None,
@@ -1070,6 +1073,8 @@ mod tests {
 
         let trust_decision = Decision {
             verdict: "deny",
+            audited: Vec::new(),
+            mode: crate::gate::policy::Mode::Enforce,
             rules: vec![TRUST],
             denied: vec![Finding {
                 repo: None,
