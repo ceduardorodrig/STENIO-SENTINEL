@@ -1323,6 +1323,138 @@ pub struct Proof<'a> {
 pub fn run(book: &mut Ledger<'_>, worker: &str, row: &str, proof: &Proof<'_>) -> HubResult<Value> {
     let name = row_name(row)?;
     book.check_holder(worker, &name)?;
+    let spec = proof.spec.map(Path::to_path_buf).or_else(|| row_spec(row));
+    let payload = measured(proof, spec.as_deref())?;
+    finish(book, worker, &name, payload)
+}
+
+/// One measurement, many rows: the honest form of running the same proof N times.
+///
+/// The command runs **once** in `dir`; the fingerprint it was authoritative on and the hash of its
+/// output are recorded for every listed row. A row that already carries a receipt for another
+/// command is refused, because re-recording it here would silently move what that row's proof
+/// means — the ledger could no longer say what was proved. Nothing is measured or recorded until
+/// every row has a holder and an agreeing command.
+pub fn run_rows(
+    book: &mut Ledger<'_>,
+    worker: &str,
+    rows: &[String],
+    proof: &Proof<'_>,
+) -> HubResult<Value> {
+    let mut names: Vec<String> = Vec::new();
+    for row in rows {
+        let name = row_name(row)?;
+        if names.contains(&name) {
+            return Err(HubError::Usage(format!("{name} is listed twice")));
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err(HubError::Usage("--rows needs at least one row".to_string()));
+    }
+    let wanted = json!(proof.command);
+    for name in &names {
+        book.check_holder(worker, name)?;
+        if let Some(previous) = book.latest(name)?
+            && previous["command"] != wanted
+        {
+            return Err(HubError::refused(
+                "proof_command_differs",
+                format!(
+                    "{name} was proved by `{}`, not by `{}`: this receipt would not be the same \
+                     proof; nothing recorded",
+                    said_command(&previous["command"]),
+                    said_command(&wanted)
+                ),
+                "record the row on its own with its own command, or prove every row with one command",
+            )
+            .with("row", name.clone())
+            .with("recorded_command", previous["command"].clone()));
+        }
+    }
+    let shared = match proof.spec {
+        Some(path) => Some(path.to_path_buf()),
+        None => shared_spec(rows)?,
+    };
+    let payload = measured(proof, shared.as_deref())?;
+    let ok = passed(&payload);
+    for (recorded, name) in names.iter().enumerate() {
+        if let Err(e) = book.put(worker, name, &payload) {
+            return Err(HubError::Store(format!(
+                "{recorded} of {} receipt(s) were recorded before the failure: {e}",
+                names.len()
+            )));
+        }
+    }
+    let mut answer = payload;
+    answer["ok"] = json!(ok);
+    answer["rows"] = json!(names);
+    Ok(answer)
+}
+
+/// The one spec the listed rows are pinned to. Two rows pinned to different specs cannot share a
+/// receipt: its `spec_sha256` would name one row's spec for the other.
+fn shared_spec(rows: &[String]) -> HubResult<Option<PathBuf>> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for row in rows {
+        if let Some(spec) = row_spec(row)
+            && !found.contains(&spec)
+        {
+            found.push(spec);
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        many => Err(HubError::refused(
+            "spec_conflict",
+            format!(
+                "the listed rows are pinned to {many} different specs ({}); one receipt cannot \
+                 carry them all: record each group separately",
+                found
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "stenio hub receipt --rows <ids of one spec> --tree <dir> -- <command>, once per spec",
+        )),
+    }
+}
+
+/// A recorded command as one line, for a refusal that has to show what differs.
+fn said_command(command: &Value) -> String {
+    command
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether the measured payload is a proof that passed.
+fn passed(payload: &Value) -> bool {
+    let passed = if payload["stage"] == json!(PR_DIFF) {
+        payload["verdict"] == json!("pass")
+    } else {
+        payload["exit"] == json!(0)
+    };
+    payload["authoritative"] == json!(true) && passed
+}
+
+/// The spec one row is pinned to, when the row declares `requires_spec`.
+fn row_spec(row: &str) -> Option<PathBuf> {
+    super::spec::discover(row, None)
+        .ok()
+        .flatten()
+        .map(|found| found.spec_path)
+}
+
+/// The measured payload of one proof, before it is recorded on any row: `run` records it for one
+/// row, `run_rows` records the same measurement for every row that shares it. `spec` is the file
+/// the receipt is pinned to, already resolved by the caller.
+fn measured(proof: &Proof<'_>, spec: Option<&Path>) -> HubResult<Value> {
     let dir = proof
         .dir
         .canonicalize()
@@ -1387,19 +1519,12 @@ pub fn run(book: &mut Ledger<'_>, worker: &str, row: &str, proof: &Proof<'_>) ->
     {
         payload["ci_run"] = json!(ci_run);
     }
-    let spec_path = match proof.spec {
-        Some(path) => Some(path.to_path_buf()),
-        None => super::spec::discover(row, None)
-            .ok()
-            .flatten()
-            .map(|found| found.spec_path),
-    };
-    if let Some(path) = spec_path {
-        let (sha, _) = super::spec::sha256(&path)?;
+    if let Some(path) = spec {
+        let (sha, _) = super::spec::sha256(path)?;
         payload["spec_sha256"] = json!(sha);
         payload["spec"] = json!(path.display().to_string());
     }
-    finish(book, worker, &name, payload)
+    Ok(payload)
 }
 
 fn finish(book: &mut Ledger<'_>, worker: &str, name: &str, payload: Value) -> HubResult<Value> {
@@ -1408,12 +1533,7 @@ fn finish(book: &mut Ledger<'_>, worker: &str, name: &str, payload: Value) -> Hu
     // command is recorded, and read back by `backlog close` and `backlog reopen` (GB-776).
     payload["class"] = json!(classify(&command_of(&payload)).as_str());
     book.put(worker, name, &payload)?;
-    let passed = if payload["stage"] == json!(PR_DIFF) {
-        payload["verdict"] == json!("pass")
-    } else {
-        payload["exit"] == json!(0)
-    };
-    let ok = payload["authoritative"] == json!(true) && passed;
+    let ok = passed(&payload);
     let mut answer = payload;
     answer["ok"] = json!(ok);
     answer["row"] = json!(name);
@@ -1963,6 +2083,47 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
     )
 }
 
+/// What one row's newest receipt says: the receipt itself when it still proves the row, `None`
+/// when there is none at all, or the refusal that leaves this row open.
+pub type Verdict = HubResult<Option<Value>>;
+
+/// The per-row verdict behind [`refuse_invalid`]: `Ok(Some(receipt))` a receipt that still proves
+/// its row, `Ok(None)` no receipt at all, `Err` a receipt the ledger holds and this engine refuses.
+///
+/// One ledger read per row, in the order the ids were given, so a caller that closes many rows can
+/// leave one row open instead of refusing the batch.
+pub fn judge_rows(ids: &[String]) -> HubResult<Option<Vec<(String, Verdict)>>> {
+    judge_rows_in(&Batch::new(), ids)
+}
+
+/// The same per-row verdicts, reading each tree once for every row of one close ([`Batch`]).
+pub fn judge_rows_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<(String, Verdict)>>> {
+    let server = remote::declared()?;
+    let mut store = None;
+    let mut book = match &server {
+        Some(server) => Ledger::Served(server),
+        None => {
+            let path = config::db_path()?;
+            if !path.exists() {
+                return Ok(None);
+            }
+            Ledger::Local(store.insert(Store::open(&path)?))
+        }
+    };
+    let mut verdicts = Vec::new();
+    for id in ids {
+        let name = row_name(id)?;
+        let verdict = match book.latest(&name)? {
+            Some(receipt) => judge_in(batch, &receipt)
+                .map(|()| Some(receipt))
+                .map_err(|e| e.with("row", name.clone())),
+            None => Ok(None),
+        };
+        verdicts.push((id.clone(), verdict));
+    }
+    Ok(Some(verdicts))
+}
+
 /// What `backlog close` reads from the ledger: the rows no receipt was found for, the proof
 /// each other row carries, in the words the archive keeps, and the rows whose receipt only cites
 /// a reference — those close as `provisional` (GB-776).
@@ -1983,24 +2144,13 @@ pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Gate>> {
 
 /// The same gate, reading each tree once for every row of one close ([`Batch`]).
 pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Gate>> {
-    let server = remote::declared()?;
-    let mut store = None;
-    let mut book = match &server {
-        Some(server) => Ledger::Served(server),
-        None => {
-            let path = config::db_path()?;
-            if !path.exists() {
-                return Ok(None);
-            }
-            Ledger::Local(store.insert(Store::open(&path)?))
-        }
+    let Some(verdicts) = judge_rows_in(batch, ids)? else {
+        return Ok(None);
     };
     let mut gate = Gate::default();
-    for id in ids {
-        let name = row_name(id)?;
-        match book.latest(&name)? {
-            Some(receipt) => {
-                judge_in(batch, &receipt).map_err(|e| e.with("row", name.clone()))?;
+    for (id, verdict) in verdicts {
+        match verdict {
+            Ok(Some(receipt)) => {
                 if let Some(proof) = proof_of(&receipt) {
                     gate.proofs.insert(id.clone(), proof);
                 }
@@ -2008,7 +2158,8 @@ pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Gate
                     gate.cited.push(id.clone());
                 }
             }
-            None => gate.unverified.push(id.clone()),
+            Ok(None) => gate.unverified.push(id),
+            Err(e) => return Err(e),
         }
     }
     Ok(Some(gate))

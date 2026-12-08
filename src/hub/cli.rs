@@ -159,6 +159,13 @@ pub struct ReceiptArgs {
     row: Option<String>,
     #[arg(
         long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help = "tree: rows that share this one proof, e.g. GB-1,GB-2 (one fingerprint, N receipts)"
+    )]
+    rows: Vec<String>,
+    #[arg(
+        long,
         help = "Tree the command runs in: a Git checkout or a plain directory"
     )]
     tree: Option<PathBuf>,
@@ -674,6 +681,11 @@ fn record_receipt(
 ) -> HubResult<Value> {
     match a.stage.as_str() {
         "pr-diff" => {
+            if !a.rows.is_empty() {
+                return Err(HubError::Usage(
+                    "--rows is for tree/spec receipts, not for a pull request review".into(),
+                ));
+            }
             let repo = a
                 .repo
                 .as_deref()
@@ -693,13 +705,42 @@ fn record_receipt(
             )
         }
         other => {
+            let stage_arg = if other == "tree" { None } else { Some(other) };
+            if !a.rows.is_empty() {
+                if a.row.is_some() {
+                    return Err(HubError::Usage(
+                        "--row and --rows are exclusive: name one row, or the rows that share a proof"
+                            .into(),
+                    ));
+                }
+                let tree = a.tree.as_deref().ok_or_else(|| {
+                    HubError::Usage("--tree is required for tree/spec receipts".into())
+                })?;
+                return receipt::run_rows(
+                    book,
+                    worker,
+                    &a.rows,
+                    &receipt::Proof {
+                        dir: tree,
+                        command: &a.command,
+                        stage: stage_arg,
+                        verdict: a.verdict.as_deref(),
+                        spec: a.spec.as_deref(),
+                        anchor: &receipt::Anchor {
+                            commit: a.commit.clone(),
+                            ci_run: a.ci_run.clone(),
+                            paths: a.paths.clone(),
+                            cwd: a.cwd.clone(),
+                        },
+                    },
+                );
+            }
             let row = a.row.as_deref().ok_or_else(|| {
                 HubError::Usage("--row is required for tree/spec receipts".into())
             })?;
             let tree = a.tree.as_deref().ok_or_else(|| {
                 HubError::Usage("--tree is required for tree/spec receipts".into())
             })?;
-            let stage_arg = if other == "tree" { None } else { Some(other) };
             receipt::run(
                 book,
                 worker,
