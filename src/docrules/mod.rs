@@ -25,6 +25,7 @@ pub struct DocRule {
 mod adr_roadmap;
 mod agent_role_scope;
 mod bind_claim;
+mod citation_offset_hint;
 mod contract_parity;
 mod count_drift;
 mod dep_provider_model;
@@ -50,6 +51,7 @@ mod route_drift;
 mod rule_count;
 mod severity_parity;
 mod sources;
+mod table_total;
 mod transcript_echo;
 
 #[rustfmt::skip]
@@ -64,6 +66,8 @@ pub static RULES: &[&DocRule] = &[
     &note_citation::RULE,
     &queue_row_repair::RULE,
     &quote_source::RULE,
+    &citation_offset_hint::RULE,
+    &table_total::RULE,
     &count_drift::RULE,
     &offset_sanity::RULE,
     &research_cite::RULE,
