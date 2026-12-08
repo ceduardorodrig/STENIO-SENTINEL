@@ -8,6 +8,7 @@
 //! without the ledger, and lets everything else proceed.
 
 mod audit;
+mod authorize;
 mod grant;
 mod judge;
 mod parse;
@@ -309,8 +310,12 @@ struct Decision {
     verdict: &'static str,
     /// The findings that stand.
     denied: Vec<Finding>,
+    /// The findings the host's mode recorded and let through.
+    audited: Vec<Finding>,
     rules: Vec<&'static str>,
     notes: Vec<String>,
+    /// The mode the host declared, recorded with the decision.
+    mode: policy::Mode,
 }
 
 /// Applies the lease exemption and the owner's overrides to what the list matched. A lease has
@@ -397,9 +402,43 @@ fn decide(
     Decision {
         verdict,
         denied,
+        audited: Vec::new(),
         rules,
         notes,
+        mode: policy.mode,
     }
+}
+
+/// The host's mode: a rule that would deny is recorded and allowed, except the ones the host
+/// keeps enforced (`deny_rules`, by default the trust floor). A call that keeps any enforced
+/// rule stays refused and names the ones the mode let through.
+fn apply_mode(policy: &policy::Policy, mut decision: Decision) -> Decision {
+    if decision.denied.is_empty() {
+        return decision;
+    }
+    let (audited, enforced): (Vec<Finding>, Vec<Finding>) = decision
+        .denied
+        .into_iter()
+        .partition(|f| !policy.enforces(f.rule));
+    if audited.is_empty() {
+        decision.denied = enforced;
+        return decision;
+    }
+    let mut ids: Vec<&str> = audited.iter().map(|f| f.rule).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if enforced.is_empty() {
+        decision.verdict = "audit";
+        decision.audited = audited;
+        decision.denied = Vec::new();
+    } else {
+        decision.notes.push(format!(
+            "{} recorded and allowed by the host's audit mode",
+            ids.join(", ")
+        ));
+        decision.denied = enforced;
+    }
+    decision
 }
 
 /// Whether the claim `release:<name>` or `deploy:<name>` names this target: every part of the
@@ -497,9 +536,20 @@ fn refusal(policy: &policy::Policy, decision: &Decision) -> String {
              --for 1h --reason <why>"
         )
     };
+    let floor = if decision.mode == policy::Mode::Audit
+        && decision
+            .denied
+            .iter()
+            .any(|f| policy.deny_rules.iter().any(|r| r == f.rule))
+    {
+        " Audit mode is on for this host and this rule is in its deny_rules, the trust floor: \
+         removing the auditor is the one change that destroys the traceability it records."
+    } else {
+        ""
+    };
     format!(
         "{}. This action is on the owner's list of irreversible or outward actions. Do not work \
-         around it: report the exact command and continue with other work; {way}{lift}",
+         around it: report the exact command and continue with other work; {way}{lift}{floor}",
         lines.join("; ")
     )
 }
@@ -613,23 +663,54 @@ fn capped(items: impl Iterator<Item = String>) -> Vec<String> {
     kept
 }
 
+/// The one word a reader filters the stream on.
+fn decision_of(decision: &Decision) -> &'static str {
+    match decision.verdict {
+        "audit" => "allowed_by_audit",
+        "deny" => "denied",
+        "override" => "allowed_by_override",
+        "lease" => "allowed_by_lease",
+        _ => "allowed",
+    }
+}
+
+/// Who ran it: the worker the harness names, else the session, else `unbound`.
+fn worker_label(session: Option<&str>) -> String {
+    std::env::var("STENIO_WORKER")
+        .ok()
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| session.map(str::to_string).filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "unbound".to_string())
+}
+
 /// Writes the entry; a record that cannot be written never changes the decision.
-fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision) {
+fn record(dir: &Path, payload: &Value, action: &Action, decision: &Decision, reason: Option<&str>) {
     let cfg = config::Config::load().ok();
     let session = cfg.and_then(|c| hooks::session_of(&c, payload));
+    let worker = worker_label(session.as_deref());
     let mut entry = Map::new();
     let mut put = |k: &str, v: Value| {
         entry.insert(k.to_string(), v);
     };
+    put("ts", json!(chrono::Utc::now().to_rfc3339()));
     put("tool", json!(action.tool));
     put("verdict", json!(decision.verdict));
+    put("decision", json!(decision_of(decision)));
+    put("mode", json!(decision.mode.as_str()));
     put("rules", json!(decision.rules));
+    if let Some(first) = decision.audited.first() {
+        put("rule", json!(first.rule));
+    }
     put("cwd", json!(action.cwd.display().to_string()));
     put("session", json!(session));
+    put("worker", json!(worker));
     put("harness", json!(harness_of(payload)));
     put("agent", json!(payload.get("agent_id")));
+    if let Some(text) = reason {
+        put("reason", json!(text));
+    }
     if let Some(text) = action.command.as_ref().or(action.code.as_ref()) {
-        put("command", json!(audit::redact(text)));
+        put("command", json!(audit::redact_verbatim(text)));
     }
     let files = capped(
         action
@@ -707,7 +788,7 @@ fn read_input() -> Input {
 
 /// `stenio gate hook`: exit 2 with the reason on stderr blocks the call (Claude Code, Hermes,
 /// the OpenCode plugin); an Antigravity payload gets its JSON decision, `deny` or `ask`.
-fn hook() -> i32 {
+fn hook(passed: Option<&str>) -> i32 {
     let (payload, oversized) = match read_input() {
         Input::Payload(payload) => (payload, false),
         Input::TooLarge(antigravity) => {
@@ -772,9 +853,12 @@ fn hook() -> i32 {
     let session = config::Config::load()
         .ok()
         .and_then(|c| hooks::session_of(&c, &payload));
-    let mut decision = decide(&policy, found, &state_dir(), session.as_deref(), || {
-        hooks::publish_leases(&payload)
-    });
+    let mut decision = apply_mode(
+        &policy,
+        decide(&policy, found, &state_dir(), session.as_deref(), || {
+            hooks::publish_leases(&payload)
+        }),
+    );
     decision.notes.extend(judged.notes);
     decision.notes.extend(host.problems.iter().cloned());
     let changes = action.command.is_some()
@@ -782,7 +866,13 @@ fn hook() -> i32 {
         || !action.writes.is_empty()
         || !action.deletes.is_empty();
     if changes || decision.verdict != "allow" || !host.problems.is_empty() {
-        record(&audit_dir(&host, &home), &payload, &action, &decision);
+        record(
+            &audit_dir(&host, &home),
+            &payload,
+            &action,
+            &decision,
+            passed,
+        );
     }
     if decision.verdict != "deny" {
         return allow();
@@ -823,7 +913,38 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// The harness hook: judge the tool call given on stdin
-    Hook,
+    Hook {
+        /// Why the caller needs it, recorded with the decision
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// The audit stream: what the owner authorised, what was denied, what audit mode allowed
+    Audit {
+        /// How far back, such as 90m, 24h or 7d
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// Read this folder instead of the configured one
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// One JSON object with every entry, instead of lines
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record the owner's own words in the audit stream, so later commands can cite why they ran
+    Authorize {
+        /// The owner's words, verbatim: at least 12 characters and more than one word
+        #[arg(long)]
+        reason: String,
+        /// The window the words cover, such as 3h (at most 24h)
+        #[arg(long = "for")]
+        duration: String,
+        /// What the words are about, such as GATE-DESTROY,GATE-SELF
+        #[arg(long)]
+        rules: Option<String>,
+        /// Show the entry that would be written
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Judge without running or recording anything (exit 0 allowed, 2 denied)
     Check {
         #[arg(long, conflicts_with_all = ["write", "read"])]
@@ -894,7 +1015,19 @@ fn check(action: &Action) -> Result<i32, String> {
     exclude(&mut policy, &mut host);
     let home = std::env::var("HOME").unwrap_or_default();
     let judged = judge_action(&policy, &home, action);
-    if judged.found.is_empty() {
+    let (audited, enforced): (Vec<Finding>, Vec<Finding>) = judged
+        .found
+        .into_iter()
+        .partition(|f| !policy.enforces(f.rule));
+    for f in &audited {
+        println!(
+            "audit {} ({}): {} — recorded and allowed by this host's mode",
+            f.rule,
+            policy.why(f.rule),
+            f.detail
+        );
+    }
+    if enforced.is_empty() {
         for note in &judged.notes {
             println!("note: {note}");
         }
@@ -908,7 +1041,7 @@ fn check(action: &Action) -> Result<i32, String> {
         println!("allow");
         return Ok(0);
     }
-    for f in &judged.found {
+    for f in &enforced {
         println!("deny {} ({}): {}", f.rule, policy.why(f.rule), f.detail);
     }
     Ok(2)
@@ -1029,6 +1162,61 @@ fn show_report(since: &str, dir: Option<PathBuf>, show: usize) -> Result<i32, St
     Ok(i32::from(!report.broken.is_empty()))
 }
 
+/// The stream `gate audit` prints: one line per authorization and per denial, with the
+/// verbatim command below it.
+fn show_audit(since: &str, dir: Option<PathBuf>, json: bool) -> Result<i32, String> {
+    let host = policy::host();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = dir.unwrap_or_else(|| audit_dir(&host, &home));
+    let from = chrono::Utc::now() - chrono::Duration::seconds(seconds(since)?);
+    let report =
+        audit::report(&dir, &from.to_rfc3339()).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let chain_ok = report.broken.is_empty();
+    if json {
+        println!(
+            "{}",
+            json!({
+                "since": from.to_rfc3339(),
+                "dir": dir.display().to_string(),
+                "entries": report.notable,
+                "broken": report.broken,
+                "chain_ok": chain_ok,
+            })
+        );
+        return Ok(i32::from(!chain_ok));
+    }
+    println!(
+        "audit {} since {since}: {} entries, {} not simply allowed",
+        dir.display(),
+        report.entries,
+        report.notable.len()
+    );
+    for e in &report.notable {
+        let said = |k: &str| e[k].as_str().unwrap_or_default();
+        let rules = e["rule"]
+            .as_str()
+            .map_or_else(|| e["rules"].to_string(), str::to_string);
+        println!(
+            "{} {} {} mode={} worker={} {} | {}",
+            said("at"),
+            said("host"),
+            said("decision"),
+            said("mode"),
+            said("worker"),
+            rules,
+            said("reason")
+        );
+        if let Some(command) = e["command"].as_str() {
+            println!("    {command}");
+        }
+    }
+    for b in &report.broken {
+        println!("BROKEN {b}");
+    }
+    println!("{}", if chain_ok { "chain ok" } else { "chain FAIL" });
+    Ok(i32::from(!chain_ok))
+}
+
 /// `stenio gate <command>`: exit 0, 1 on an error or a broken record, 2 on a denial or usage.
 pub fn run_cli(argv: &[String]) -> i32 {
     let cli = match Cli::try_parse_from(argv) {
@@ -1047,7 +1235,19 @@ pub fn run_cli(argv: &[String]) -> i32 {
         }
     };
     let outcome = match cli.command {
-        Cmd::Hook => Ok(hook()),
+        Cmd::Hook { reason } => Ok(hook(reason.as_deref())),
+        Cmd::Audit { since, dir, json } => show_audit(&since, dir, json),
+        Cmd::Authorize {
+            reason,
+            duration,
+            rules,
+            dry_run,
+        } => authorize::record(authorize::Words {
+            reason,
+            duration,
+            rules,
+            dry_run,
+        }),
         Cmd::Check {
             command,
             script,

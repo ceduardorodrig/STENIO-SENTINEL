@@ -69,7 +69,11 @@ fn grant_cases() -> Vec<(&'static str, bool)> {
     ]
 }
 
-fn plan(net: Net, relays: Vec<super::net::Relay>) -> Vec<String> {
+fn plan_with(
+    net: Net,
+    relays: Vec<super::net::Relay>,
+    writable_provided: Vec<(PathBuf, PathBuf)>,
+) -> Vec<String> {
     Plan {
         home: PathBuf::from(HOME),
         exe: PathBuf::from("/opt/stenio"),
@@ -88,8 +92,13 @@ fn plan(net: Net, relays: Vec<super::net::Relay>) -> Vec<String> {
         masks: vec![Mask::Blank(PathBuf::from("/srv/ref/.env"))],
         env: vec![("KEY".to_string(), "fixture-value".to_string())],
         provided: vec![("/srv/state/skill.md".into(), "/home/x/skill.md".into())],
+        writable_provided,
     }
     .bwrap_args(&strings(&["agent"]))
+}
+
+fn plan(net: Net, relays: Vec<super::net::Relay>) -> Vec<String> {
+    plan_with(net, relays, Vec::new())
 }
 
 fn plan_cases() -> Vec<(&'static str, bool)> {
@@ -729,6 +738,45 @@ fn provided_cases() -> Vec<(&'static str, bool)> {
     )]
 }
 
+/// Hermes refreshes its token: the sandbox gets a writable copy, never a writable host file.
+fn credential_cases() -> Vec<(&'static str, bool)> {
+    let host = "/home/fixture/.hermes/auth.json";
+    let copy = "/srv/state/credentials/.hermes/auth.json";
+    let args = plan_with(
+        Net::Proxy,
+        Vec::new(),
+        vec![(PathBuf::from(copy), PathBuf::from(host))],
+    );
+    let bind = |src: &str, dst: &str| {
+        args.windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == src && w[2] == dst)
+    };
+    let flags = |flag: &str, src: &str| args.windows(3).any(|w| w[0] == flag && w[1] == src);
+    let hermes = super::plan::profile("hermes");
+    let read_only = ["opencode", "claude-code", "antigravity", "none"]
+        .iter()
+        .filter_map(|name| super::plan::profile(name))
+        .all(|p| p.refreshed_credentials.is_empty());
+    vec![
+        (
+            "isolate-hermes-credential-writable-copy",
+            bind(copy, host)
+                && !bind(host, host)
+                && !flags("--bind", host)
+                && !flags("--ro-bind", host),
+        ),
+        (
+            "isolate-hermes-refreshed-credential",
+            hermes.is_some_and(|p| {
+                p.credentials.len() == 1
+                    && p.credentials[0] == ".hermes/auth.json"
+                    && p.refreshed_credentials.len() == 1
+                    && p.refreshed_credentials[0] == ".hermes/auth.json"
+            }) && read_only,
+        ),
+    ]
+}
+
 pub fn self_test_cases() -> Vec<(String, bool)> {
     [
         grant_cases(),
@@ -737,6 +785,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         broker_cases(),
         tree_cases(),
         provided_cases(),
+        credential_cases(),
         net_cases(),
         home_cases(),
     ]

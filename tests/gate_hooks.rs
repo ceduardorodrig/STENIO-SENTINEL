@@ -12,6 +12,10 @@ impl Home {
         let dir = std::env::temp_dir().join(format!("stenio-gt-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temporary home");
+        // The tests in this file pin the declared refusals; the default mode is audit.
+        let config = dir.join(".config/stenio");
+        std::fs::create_dir_all(&config).expect("config folder");
+        std::fs::write(config.join("gate.toml"), "mode = \"enforce\"\n").expect("gate mode");
         Home(dir)
     }
 
@@ -241,7 +245,11 @@ fn a_small_host_gets_no_unbounded_journal_read() {
     let home = Home::new("small");
     let config = home.0.join(".config/stenio");
     std::fs::create_dir_all(&config).expect("config folder");
-    std::fs::write(config.join("gate.toml"), "small_hosts = [\"tiny\"]\n").expect("config");
+    std::fs::write(
+        config.join("gate.toml"),
+        "mode = \"enforce\"\nsmall_hosts = [\"tiny\"]\n",
+    )
+    .expect("config");
     let run = |command: &str| {
         let payload = format!(
             r#"{{"tool_name":"Bash","tool_input":{{"command":"{command}"}},"session_id":"s1"}}"#

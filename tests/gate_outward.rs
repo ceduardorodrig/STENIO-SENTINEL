@@ -12,6 +12,10 @@ impl Home {
         let dir = std::env::temp_dir().join(format!("stenio-go-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temporary home");
+        // The tests in this file pin the declared refusals; the default mode is audit.
+        let config = dir.join(".config/stenio");
+        std::fs::create_dir_all(&config).expect("config folder");
+        std::fs::write(config.join("gate.toml"), "mode = \"enforce\"\n").expect("gate mode");
         Home(dir)
     }
 
@@ -141,7 +145,7 @@ fn the_owner_declares_a_repository_in_the_host_file() {
     let home = Home::new("allowed");
     put(
         &home.0.join(".config/stenio/gate.toml"),
-        "merge_allowed = [\"acme/ops-tools\"]\n",
+        "mode = \"enforce\"\nmerge_allowed = [\"acme/ops-tools\"]\n",
     );
     assert_eq!(home.hook("gh pr merge 1 -R acme/ops-tools", &home.0).0, 0);
     assert_eq!(home.hook("gh pr merge 1 -R acme/other", &home.0).0, 2);
