@@ -9,6 +9,8 @@ use crate::explain::RuleExplanation;
 
 #[path = "frappe_desk/calendar_map.rs"]
 mod calendar_map;
+#[path = "frappe_desk/css_token_resolution.rs"]
+mod css_token_resolution;
 #[path = "frappe_desk/desk_field_real.rs"]
 mod desk_field_real;
 #[path = "frappe_desk/fieldname_shadow.rs"]
@@ -39,6 +41,7 @@ mod reqd_messages;
 mod single_count;
 #[path = "frappe_desk/support.rs"]
 mod support;
+pub(crate) use support::standard_column;
 #[path = "frappe_desk/table_section.rs"]
 mod table_section;
 #[path = "frappe_desk/template_literals.rs"]
@@ -55,6 +58,11 @@ pub(super) struct Item {
 }
 
 const ITEMS: &[Item] = &[
+    Item {
+        explain: &css_token_resolution::EXPLAIN,
+        run: css_token_resolution::run,
+        cases: css_token_resolution::cases,
+    },
     Item {
         explain: &po_resolves::EXPLAIN,
         run: po_resolves::run,
