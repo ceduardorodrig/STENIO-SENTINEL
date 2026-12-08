@@ -4,6 +4,9 @@
 //! The fixture is a real vault plus a real local ledger, because the acceptance is about the row
 //! staying in its file and about the `backlog_write` event the outside-engine check reads afterwards.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -21,9 +24,7 @@ struct Home(PathBuf);
 
 impl Home {
     fn new(label: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!("stenio-rt-{}-{label}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temporary home");
+        let dir = scratch::scratch_dir(&format!("stenio-rt-{label}")).expect("scratch directory");
         Home(dir)
     }
 

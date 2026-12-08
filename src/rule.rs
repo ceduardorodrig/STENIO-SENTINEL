@@ -1440,10 +1440,8 @@ mod app_signature_tests {
 
     impl Tree {
         fn new(label: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("stenio-gb181-{}-{label}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            let _ = fs::create_dir_all(&root);
+            let root = crate::scratch::scratch_dir(&format!("stenio-gb181-{label}"))
+                .expect("scratch directory");
             Self(root)
         }
 

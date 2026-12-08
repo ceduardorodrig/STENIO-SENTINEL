@@ -410,8 +410,7 @@ mod tests {
 
     #[test]
     fn show_names_a_source_for_every_value() -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!("stenio-show-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::scratch_dir("stenio-show").expect("scratch directory");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         std::fs::write(
             dir.join("steniocheck.toml"),

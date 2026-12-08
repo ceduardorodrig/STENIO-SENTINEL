@@ -5,6 +5,9 @@
 //! the proof command stays replayable from the row, and `backlog verify` answers `same` after the
 //! repair — are about what the engine wrote on disk.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,9 +29,7 @@ struct Home(PathBuf);
 
 impl Home {
     fn new(label: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!("stenio-bn-{}-{label}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temporary home");
+        let dir = scratch::scratch_dir(&format!("stenio-bn-{label}")).expect("scratch directory");
         Home(dir)
     }
 

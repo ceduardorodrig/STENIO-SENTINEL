@@ -937,15 +937,8 @@ mod tests {
 
         assert_eq!(classify_focused_booster_journal("INFO steady\n"), None);
     }
-    /// A throwaway directory name no other run of this test can take.
+    /// A throwaway directory no other run of this test can take.
     fn temp_base(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "stenio_gaming_{tag}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ))
+        crate::scratch::scratch_path(&format!("stenio-gaming-{tag}"))
     }
 }

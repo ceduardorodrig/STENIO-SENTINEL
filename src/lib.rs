@@ -84,6 +84,9 @@ mod rollout;
 mod rule;
 #[cfg(test)]
 mod rule_fixtures;
+mod scratch;
+#[cfg(test)]
+mod scratch_cases;
 mod secrets_guard;
 mod secrets_suite;
 mod selectors;

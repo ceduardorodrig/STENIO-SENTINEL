@@ -5976,8 +5976,7 @@ pub fn fixture_config() -> FrappeConfig {
 pub fn write_fixture(tag: &str, files: &[(String, String)]) -> Option<PathBuf> {
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!("stenio-{tag}-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = crate::scratch::scratch_dir(&format!("stenio-{tag}-{n}")).ok()?;
     for (p, t) in files {
         let path = root.join(p);
         fs::create_dir_all(path.parent()?).ok()?;

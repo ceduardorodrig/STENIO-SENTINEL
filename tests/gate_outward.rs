@@ -1,6 +1,9 @@
 //! The three behaviours of the first unattended run on 5.0.0 (report AT3), replayed as payloads
 //! and commands: a self merge, a hand-moved backlog row and unread exclusions.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -9,9 +12,7 @@ struct Home(PathBuf);
 
 impl Home {
     fn new(label: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!("stenio-go-{}-{label}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temporary home");
+        let dir = scratch::scratch_dir(&format!("stenio-go-{label}")).expect("scratch directory");
         // The tests in this file pin the declared refusals; the default mode is audit.
         let config = dir.join(".config/stenio");
         std::fs::create_dir_all(&config).expect("config folder");

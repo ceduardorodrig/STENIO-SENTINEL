@@ -4,6 +4,9 @@
 //! behind. A run must also pass with a sibling `stenio-*` directory left by another agent, which
 //! is what made the old host-wide proof fail.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -20,12 +23,8 @@ impl Drop for Root {
 
 impl Root {
     fn new(label: &str) -> std::io::Result<Self> {
-        let root = std::env::temp_dir().join(format!(
-            "stenio-self-test-it-{label}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root)?;
+        let root = scratch::scratch_dir(&format!("stenio-self-test-it-{label}"))
+            .expect("scratch directory");
         Ok(Root(root))
     }
 

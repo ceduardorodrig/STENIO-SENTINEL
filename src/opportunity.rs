@@ -571,7 +571,7 @@ pub(crate) fn guarded_write(path: &Path, original: &str, new: &str) -> Result<()
     // A name of its own: two writers must never share a temporary file.
     static TEMPORARY: AtomicU64 = AtomicU64::new(0);
     let serial = TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.{}-{serial}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".{name}.{}-{serial}.tmp", crate::scratch::nonce()));
     fs::write(&tmp, new).map_err(|e| format!("cannot write: {e}"))?;
     fs::rename(&tmp, path).map_err(|e| format!("cannot replace: {e}"))?;
     Ok(())
@@ -838,11 +838,8 @@ mod tests {
 
     fn vault(label: &str) -> Vault {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "stenio-opportunity-{}-{label}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::scratch::scratch_dir(&format!("stenio-opportunity-{label}-{n}"))
+            .expect("scratch directory");
         assert!(fs::create_dir_all(root.join("governance")).is_ok());
         Vault(root)
     }

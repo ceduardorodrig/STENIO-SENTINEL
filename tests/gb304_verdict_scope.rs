@@ -6,6 +6,9 @@
 //! here: a unit test would have to move the test process's own working directory, which then races
 //! every other test in the crate.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,8 +34,7 @@ fn tree(tag: &str, sibling: bool) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let root =
-        std::env::temp_dir().join(format!("stenio-gb304-{tag}-{}-{nanos}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+        scratch::scratch_dir(&format!("stenio-gb304-{tag}-{nanos}")).expect("scratch directory");
     let repo = root.join("repo");
     for (path, text) in [
         ("app/__init__.py", "__version__ = \"0.1.0\"\n"),

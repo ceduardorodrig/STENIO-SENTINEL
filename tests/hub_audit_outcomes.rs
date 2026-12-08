@@ -2,6 +2,9 @@
 //! items, `FAIL` over N items, and `UNKNOWN` — with exit 3 — when there was nothing to look at.
 //! The audit also never creates the ledger it was asked to check; a missing path is named.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -32,8 +35,7 @@ impl Fixture {
     /// A temporary home, vault and ledger path, isolated from the host.
     fn new(label: &str) -> std::io::Result<Self> {
         let root =
-            std::env::temp_dir().join(format!("stenio-audit-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-audit-{label}")).expect("scratch directory");
         fs::create_dir_all(root.join("home"))?;
         fs::create_dir_all(root.join("vault"))?;
         fs::write(root.join("vault/area.md"), "# Area\n")?;

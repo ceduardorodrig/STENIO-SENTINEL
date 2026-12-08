@@ -1,6 +1,9 @@
 //! Heartbeat hook, queue edit guard, release lease and ledger backup, through the built binary.
 //! Each test fails when its check is removed.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -27,8 +30,7 @@ struct Run {
 impl Fixture {
     fn new(label: &str) -> std::io::Result<Self> {
         let root =
-            std::env::temp_dir().join(format!("stenio-hooks-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-hooks-{label}")).expect("scratch directory");
         let gov = root.join("vault/governance");
         fs::create_dir_all(&gov)?;
         let row = "| ID | Item | Ref | Sev | State | Origin | Recurrence |\n\

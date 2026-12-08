@@ -1,5 +1,7 @@
 //! GB-035: `--guardian` has to fail the step that runs it. It printed a tamper alert and exited 0,
 //! so neither CI nor `release-engine` could ever go red on it.
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,9 +31,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// A copy of the engine's own `src/` directory.
 fn copy_of_sources(label: &str) -> std::io::Result<Tree> {
-    let tree =
-        Tree(std::env::temp_dir().join(format!("stenio-guardian-{}-{label}", std::process::id())));
-    let _ = fs::remove_dir_all(&tree.0);
+    let tree = Tree(scratch::scratch_dir(&format!("stenio-guardian-{label}"))?);
     let to = tree.0.join("src");
     fs::create_dir_all(&to)?;
     copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &to)?;

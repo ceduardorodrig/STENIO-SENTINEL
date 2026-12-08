@@ -2092,12 +2092,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let dir = std::env::temp_dir().join(format!(
-            "stenio-receipt-{}-{label}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let dir = crate::scratch::scratch_dir(&format!("stenio-receipt-{label}-{nanos}"))
+            .expect("scratch directory");
         dir
     }
 

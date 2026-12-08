@@ -1,6 +1,9 @@
 //! Acceptance tests of the shared work ledger (design document, tests A1 to A18), driven through
 //! the built binary: its command line and its stdio MCP server. A19 belongs to the HTTP server.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -50,8 +53,7 @@ fn row(n: usize) -> String {
 impl Fixture {
     /// A temporary vault with the queue rows GB-001 to GB-006 and its own ledger.
     fn new(label: &str) -> std::io::Result<Self> {
-        let root = std::env::temp_dir().join(format!("stenio-hub-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = scratch::scratch_dir(&format!("stenio-hub-{label}")).expect("scratch directory");
         let gov = root.join("vault/governance");
         fs::create_dir_all(&gov)?;
         fs::create_dir_all(root.join("home"))?;

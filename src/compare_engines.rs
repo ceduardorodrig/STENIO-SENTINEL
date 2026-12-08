@@ -605,12 +605,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
             bin.to_string()
         }
     };
-    let work = std::env::temp_dir().join(format!("stenio-compare-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    if std::fs::create_dir_all(&work).is_err() {
-        eprintln!("compare-engines: cannot create {}", work.display());
-        return 2;
-    }
+    let work = match crate::scratch::scratch_dir("stenio-compare") {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("compare-engines: cannot create a scratch directory: {e}");
+            return 2;
+        }
+    };
     let (lines, ok) = compare(
         &Real,
         &absolute(&a.old),
@@ -707,9 +708,7 @@ fn write_engine(path: &Path, extra_on_r2: bool) {
 }
 
 pub fn self_test_cases() -> Vec<(String, bool)> {
-    let base = std::env::temp_dir().join(format!("stenio-cmpeng-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::create_dir_all(&base);
+    let base = crate::scratch::scratch_path("stenio-cmpeng");
     let (old, new) = (base.join("old.sh"), base.join("new.sh"));
     write_engine(&old, false);
     write_engine(&new, true);

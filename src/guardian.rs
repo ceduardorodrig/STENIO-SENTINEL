@@ -1246,10 +1246,8 @@ mod tests {
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("stenio-guardian-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::create_dir_all(&dir);
+        let dir = crate::scratch::scratch_dir(&format!("stenio-guardian-{tag}"))
+            .expect("scratch directory");
         dir
     }
 
@@ -1338,11 +1336,8 @@ mod tests {
 
     /// Writes `body` as `src/frappe.rs` under a throwaway project root (or no file at all).
     fn anchor_root(tag: &str, body: Option<&str>) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "stenio-guardian-anchors-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::scratch::scratch_dir(&format!("stenio-guardian-anchors-{tag}"))
+            .expect("scratch directory");
         let _ = fs::create_dir_all(dir.join("src"));
         if let Some(body) = body {
             let _ = fs::write(dir.join("src").join("frappe.rs"), body);

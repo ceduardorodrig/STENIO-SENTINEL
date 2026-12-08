@@ -139,11 +139,8 @@ fn outcome_with(
     review: Option<&Value>,
     options: &super::Options,
 ) -> Result<String, String> {
-    let dir = std::env::temp_dir().join(format!(
-        "stenio-merge-selftest-{}-{label}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::scratch::scratch_dir(&format!("stenio-merge-selftest-{label}"))
+        .expect("scratch directory");
     let run = || -> Result<String, HubError> {
         let mut cfg = Config::load()?;
         cfg.quota.source.clear();
@@ -879,10 +876,7 @@ pub fn cases() -> Vec<(String, bool)> {
     // explicitly, so neither the host's `/etc/stenio/owner-signers.toml` nor the release
     // `--self-test` build can decide it.
     let no_signer = || -> Result<bool, Box<dyn std::error::Error>> {
-        let dir =
-            std::env::temp_dir().join(format!("stenio-merge-nosigner-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::scratch::scratch_dir("stenio-merge-nosigner").expect("scratch directory");
         let run = || -> Result<bool, HubError> {
             let mut cfg = Config::embedded()?;
             cfg.quota.source.clear();

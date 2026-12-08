@@ -3,10 +3,8 @@
 //! judges what the commit will hold. The real repository is only read.
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Present in the Git directory of a snapshot only.
 const MARKER: &str = "stenio-index-snapshot";
@@ -119,20 +117,8 @@ pub fn snapshot(path: &Path) -> Result<Option<Snapshot>, String> {
 }
 
 fn create(top: PathBuf) -> Result<Snapshot, String> {
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
     let fail = |e: std::io::Error| format!("cannot build the staged snapshot: {e}");
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let base = std::env::temp_dir().join(format!(
-        "stenio-index-{}-{}-{stamp}",
-        std::process::id(),
-        COUNT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&base)
-        .map_err(fail)?;
+    let base = crate::scratch::scratch_dir("stenio-index").map_err(fail)?;
     let base = base.canonicalize().map_err(fail)?;
     let root = base.join(top.strip_prefix("/").unwrap_or(&top));
     let snapshot = Snapshot { base, root, top };

@@ -2,6 +2,9 @@
 //! GB-330). Every host, address and secret here is made up; the host commands are stand-ins on a
 //! private `PATH`, so no test observes or touches the machine it runs on.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -30,7 +33,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str) -> std::io::Result<Self> {
         let dir =
-            std::env::temp_dir().join(format!("stenio-sentinel-{name}-{}", std::process::id()));
+            scratch::scratch_dir(&format!("stenio-sentinel-{name}")).expect("scratch directory");
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }

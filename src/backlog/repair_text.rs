@@ -327,8 +327,8 @@ mod tests {
 ";
 
     fn seeded(name: &str) -> TempVault {
-        let root =
-            std::env::temp_dir().join(format!("stenio-repair-{name}-{}", std::process::id()));
+        let root = crate::scratch::scratch_dir(&format!("stenio-repair-{name}"))
+            .expect("scratch directory");
         let dir = TempVault::at(root);
         fs::write(dir.0.join("governance/backlog.md"), ACTIVE).ok();
         fs::write(dir.0.join("governance/backlog-archive.md"), ARCHIVE).ok();

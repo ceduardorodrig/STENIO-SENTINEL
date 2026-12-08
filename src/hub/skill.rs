@@ -45,8 +45,7 @@ mod tests {
 
     #[test]
     fn a_missing_or_edited_copy_is_reported() -> std::io::Result<()> {
-        let home = std::env::temp_dir().join(format!("stenio-skill-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::scratch::scratch_dir("stenio-skill").expect("scratch directory");
         std::fs::create_dir_all(home.join(".claude/skills/stenio-operator"))?;
         assert_eq!(drift(&home).len(), 1, "present harness without the skill");
         std::fs::write(installed(&home, ".claude"), SKILL)?;

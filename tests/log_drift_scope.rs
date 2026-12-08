@@ -4,6 +4,9 @@
 //! repository or a stranger's checkout carries no `docker-log-rotation.md`, and a scan of it must
 //! not shell out to `ssh`. The `ssh` here is a stand-in on `PATH`, so nothing leaves the machine.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -18,8 +21,8 @@ impl Drop for Tree {
 }
 
 fn tree(label: &str, declare_policy: bool) -> std::io::Result<Tree> {
-    let root = std::env::temp_dir().join(format!("stenio-logdrift-{}-{label}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root =
+        scratch::scratch_dir(&format!("stenio-logdrift-{label}")).expect("scratch directory");
     fs::create_dir_all(root.join("app/frontend-v2/src"))?;
     fs::write(root.join("app/frontend-v2/package.json"), "{}\n")?;
     if declare_policy {

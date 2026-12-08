@@ -1470,8 +1470,7 @@ fn queue_doc_fixture(
         "# Backlog Method (canonical)\n\n## 2. Queues\n\n| Queue | Prefix | Location | Traced to docs (`linked`) | Language |\n|---|---|---|---|---|\n{}\n\nPersonal work belongs to the homelab queue (`HB-`).\n",
         rows.join("\n")
     );
-    let root = std::env::temp_dir().join(format!("stenio-queuedoc-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = crate::scratch::scratch_dir(&format!("stenio-queuedoc-{tag}")).ok()?;
     let dir = root.join("governance");
     fs::create_dir_all(&dir).ok()?;
     fs::write(dir.join("backlog-method.md"), doc).ok()?;
@@ -2331,7 +2330,7 @@ mod tests {
     /// to be declared in a document's `pending:` frontmatter.
     #[test]
     fn product_queue_needs_no_pending_declaration() {
-        let root = std::env::temp_dir().join(format!("stenio-backlog-test-{}", std::process::id()));
+        let root = crate::scratch::scratch_dir("stenio-backlog-test").expect("scratch directory");
         let docs = root.join("docs");
         let created =
             fs::create_dir_all(root.join("app")).is_ok() && fs::create_dir_all(&docs).is_ok();
@@ -2452,7 +2451,7 @@ mod tests {
 
     #[test]
     fn scaffold_rejects_bad_or_taken_prefixes() {
-        let dir = std::env::temp_dir().join(format!("stenio-scaffold-bad-{}", std::process::id()));
+        let dir = crate::scratch::scratch_dir("stenio-scaffold-bad").expect("scratch directory");
         assert!(scaffold_queue("tb-", &dir, None).is_err());
         assert!(scaffold_queue("TB", &dir, None).is_err());
         assert!(scaffold_queue("TOOLONG-", &dir, None).is_err());
@@ -2467,7 +2466,7 @@ mod tests {
     /// into the same directory must refuse to overwrite.
     #[test]
     fn scaffolded_queue_audits_clean_and_is_not_overwritten() {
-        let root = std::env::temp_dir().join(format!("stenio-scaffold-ok-{}", std::process::id()));
+        let root = crate::scratch::scratch_dir("stenio-scaffold-ok").expect("scratch directory");
         let dir = root.join("tasks");
         let written = scaffold_queue("ZZ-", &dir, Some("Tasks"));
         assert!(written.is_ok());
@@ -2498,10 +2497,8 @@ mod tests {
     }
 
     fn write_method_doc(tag: &str, body: Option<&str>) -> Option<PathBuf> {
-        let root =
-            std::env::temp_dir().join(format!("stenio-queuedoc-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).ok()?;
+        let root = crate::scratch::scratch_dir(&format!("stenio-queuedoc-{tag}"))
+            .expect("scratch directory");
         if let Some(text) = body {
             let dir = root.join("governance");
             fs::create_dir_all(&dir).ok()?;

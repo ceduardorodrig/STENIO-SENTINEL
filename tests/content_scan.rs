@@ -2,6 +2,9 @@
 //! duplication report that does not change between runs. `STENIO_TEST_BIN` points the suite at
 //! another build.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,9 +30,7 @@ impl Drop for Tree {
 
 impl Tree {
     fn new(label: &str) -> Fallible<Self> {
-        let root = std::env::temp_dir().join(format!("stenio-cs-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root)?;
+        let root = scratch::scratch_dir(&format!("stenio-cs-{label}")).expect("scratch directory");
         Ok(Self(root))
     }
 

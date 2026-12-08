@@ -427,9 +427,7 @@ fn git(repo: &Path, args: &[&str]) {
 }
 
 fn fixture(tag: &str, files: &[(&str, &str)], ignore_after: Option<&str>) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("stenio-sg-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = crate::scratch::scratch_path(&format!("stenio-sg-{tag}"));
     git(&dir, &["init", "-q"]);
     for (n, c) in files {
         let p = dir.join(n);

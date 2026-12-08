@@ -5,6 +5,9 @@
 //! regression of PR 55) turns CI red on a runner that has no bubblewrap, pasta or nftables, without
 //! pretending that the full sandbox limits were proven.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -13,8 +16,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str) -> Self {
         let root =
-            std::env::temp_dir().join(format!("stenio-run-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-run-probe-{name}")).expect("scratch directory");
         assert!(std::fs::create_dir_all(&root).is_ok());
         Scratch(root)
     }

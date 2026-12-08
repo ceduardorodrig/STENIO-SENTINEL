@@ -452,9 +452,10 @@ mod tests {
     use crate::backlog::test_support::TempVault;
     use std::fs;
 
-    /// The vault of one note test: a directory this verb names, emptied by `TempVault`.
+    /// The vault of one note test: a directory this call alone names and holds.
     fn vault(name: &str) -> TempVault {
-        let root = std::env::temp_dir().join(format!("stenio-note-{name}-{}", std::process::id()));
+        let root =
+            crate::scratch::scratch_dir(&format!("stenio-note-{name}")).expect("scratch directory");
         TempVault::at(root)
     }
 

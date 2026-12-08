@@ -863,8 +863,7 @@ mod fallback_tests {
 
     #[test]
     fn a_checkout_is_never_replaced_by_the_default_tree() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("stenio-fallback-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::scratch::scratch_dir("stenio-fallback").expect("scratch directory");
         std::fs::create_dir_all(root.join("clone/.git"))?;
         std::fs::create_dir_all(root.join("clone/src"))?;
         std::fs::create_dir_all(root.join("plain"))?;

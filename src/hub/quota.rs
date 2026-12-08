@@ -594,7 +594,7 @@ mod override_tests {
 
     #[test]
     fn only_a_recorded_owner_override_lifts_the_gate() -> HubResult<()> {
-        let dir = std::env::temp_dir().join(format!("stenio-override-{}", std::process::id()));
+        let dir = crate::scratch::scratch_dir("stenio-override").expect("scratch directory");
         let result = (|| {
             let mut cfg = Config::embedded()?;
             cfg.quota.source.clear();

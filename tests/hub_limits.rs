@@ -1,5 +1,8 @@
 //! What a caller says is not believed: limits, ledger choice, receipts and finished rows.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -25,8 +28,7 @@ fn shipped() -> String {
 impl Fixture {
     fn new(label: &str, config: &str) -> Made<Self> {
         let root =
-            std::env::temp_dir().join(format!("stenio-limits-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+            scratch::scratch_dir(&format!("stenio-limits-{label}")).expect("scratch directory");
         let gov = root.join("vault/governance");
         fs::create_dir_all(&gov)?;
         fs::create_dir_all(root.join("home"))?;

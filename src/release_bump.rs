@@ -364,8 +364,8 @@ fn plan(root: &Path, to: &str) -> Result<Option<Plan>, String> {
 
 /// The three diffs of a dry run, from a temporary copy on each side so the checkout is untouched.
 fn diffs(plan: &Plan) -> Result<String, String> {
-    let base = std::env::temp_dir().join(format!("stenio-release-bump-{}", std::process::id()));
-    fs::create_dir_all(&base).map_err(|e| format!("cannot create {}: {e}", base.display()))?;
+    let base = crate::scratch::scratch_dir("stenio-release-bump")
+        .map_err(|e| format!("cannot create the release-bump fixture: {e}"))?;
     let mut shown = String::new();
     for rewrite in plan.rewrites.iter().filter(|r| r.changes()) {
         let before = base.join("a").join(rewrite.rel);

@@ -105,7 +105,7 @@ pub fn handle_learn(repo_root: &Path, raw_payload: &str) -> Result<()> {
     }
 
     // 4. Atomic persistence: temporary file beside the target, then rename
-    let temp = repo_root.join(format!(".steniocheck.toml.{}.tmp", std::process::id()));
+    let temp = repo_root.join(format!(".steniocheck.toml.{}.tmp", crate::scratch::nonce()));
     let permissions = fs::metadata(&toml_path)?.permissions();
     if permissions.readonly() {
         bail!("steniocheck.toml is read-only, nothing was written");

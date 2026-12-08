@@ -1,6 +1,9 @@
 //! Every case here passed (exit 0 or a silent PASS) before the engine failed closed: a run that
 //! did not look must never be green. `STENIO_TEST_BIN` points the suite at another build.
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -23,9 +26,7 @@ impl Drop for Tree {
 
 impl Tree {
     fn new(label: &str) -> std::io::Result<Self> {
-        let root = std::env::temp_dir().join(format!("stenio-fc-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root)?;
+        let root = scratch::scratch_dir(&format!("stenio-fc-{label}")).expect("scratch directory");
         Ok(Self(root))
     }
 

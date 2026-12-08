@@ -158,10 +158,10 @@ mod tests {
     use crate::backlog::test_support::{TempVault, merged_text};
     use std::fs;
 
-    /// The vault of one set-state test: a directory this verb names, emptied by `TempVault`.
+    /// The vault of one set-state test: a directory this call alone names and holds.
     fn vault(name: &str) -> TempVault {
-        let root =
-            std::env::temp_dir().join(format!("stenio-set-state-{name}-{}", std::process::id()));
+        let root = crate::scratch::scratch_dir(&format!("stenio-set-state-{name}"))
+            .expect("scratch directory");
         TempVault::at(root)
     }
 

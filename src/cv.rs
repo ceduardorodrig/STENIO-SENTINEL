@@ -191,8 +191,7 @@ fn thread_fires(root: &Path) -> bool {
 }
 
 pub fn self_test_cases() -> Vec<(String, bool)> {
-    let base = std::env::temp_dir().join(format!("stenio-cv-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let base = crate::scratch::scratch_path("stenio-cv");
     let mk = |name: &str, cv: bool, readme: &str| {
         let d = base.join(name);
         let _ = fs::create_dir_all(if cv { d.join("pt-br") } else { d.clone() });

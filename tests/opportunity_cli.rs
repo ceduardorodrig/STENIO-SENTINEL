@@ -1,6 +1,9 @@
 //! End-to-end cycle of `stenio opportunity add`: `--help` must advertise the subcommand, and the
 //! command must insert exactly one row (or none, under `--dry-run`).
 
+#[path = "../src/scratch_dir.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -17,11 +20,21 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_stenio")
 }
 
+/// A home with no ledger in it, one per test process: two processes in one sandbox used to share
+/// the constant name and read each other's receipts.
+fn no_ledger_home() -> &'static Path {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| match scratch::scratch_dir("stenio-cli-no-ledger") {
+        Ok(dir) => dir,
+        Err(_) => std::env::temp_dir().join(format!("stenio-cli-no-ledger-{}", scratch::nonce())),
+    })
+}
+
 fn run(args: &[&str]) -> Output {
     Command::new(bin())
         .args(args)
         // This machine's ledger, local or served, must not decide the test.
-        .env("HOME", std::env::temp_dir().join("stenio-cli-no-ledger"))
+        .env("HOME", no_ledger_home())
         .env_remove("STENIO_HUB_DB")
         .env_remove("STENIO_HUB_URL")
         .env_remove("XDG_CONFIG_HOME")
@@ -39,8 +52,7 @@ impl Drop for Vault {
 }
 
 fn vault(label: &str) -> Vault {
-    let root = std::env::temp_dir().join(format!("stenio-cli-{}-{label}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = scratch::scratch_dir(&format!("stenio-cli-{label}")).expect("scratch directory");
     let gov = root.join("governance");
     let ok = fs::create_dir_all(&gov).is_ok()
         && fs::write(gov.join("backlog.md"), BACKLOG).is_ok()

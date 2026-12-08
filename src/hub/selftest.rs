@@ -17,12 +17,9 @@ impl Drop for Scratch {
 }
 
 fn scratch(label: &str) -> Scratch {
-    let dir = std::env::temp_dir().join(format!(
-        "stenio-hub-selftest-{}-{label}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    Scratch(dir)
+    Scratch(crate::scratch::scratch_path(&format!(
+        "stenio-hub-selftest-{label}"
+    )))
 }
 
 fn joined(store: &mut Store, cfg: &Config, harness: &str) -> HubResult<String> {
