@@ -46,7 +46,7 @@ pub(super) fn run(c: &Ctx) -> Vec<Violation> {
             let Some(raw) = m.get(1).or_else(|| m.get(2)) else {
                 continue;
             };
-            let lit = py_unescape(raw.as_str());
+            let lit = crate::util::unescape_literal(raw.as_str());
             if !translatable_literal(&lit) || map.contains_key(&lit) || !seen.insert(lit.clone()) {
                 continue;
             }

@@ -19,6 +19,7 @@ pub mod digest;
 pub mod dispatch;
 pub mod doctor;
 pub mod exclusions;
+pub mod gate_audit;
 pub mod grant;
 pub mod grant_cli;
 mod grant_fixture;

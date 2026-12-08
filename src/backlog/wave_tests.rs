@@ -330,6 +330,8 @@ fn close(id: &str, note: &str) -> CloseItem {
         id: id.to_string(),
         state: "resolved".to_string(),
         note: note.to_string(),
+        proof: None,
+        provisional: false,
     }
 }
 
@@ -455,6 +457,8 @@ fn discard(id: &str, note: &str) -> CloseItem {
         id: id.to_string(),
         state: "discarded".to_string(),
         note: note.to_string(),
+        proof: None,
+        provisional: false,
     }
 }
 

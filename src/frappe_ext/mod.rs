@@ -89,23 +89,7 @@ fn hit(item: &Item, path: &str, line: usize, snippet: &str, message: String) -> 
 /// given), `[frappe] rehearsal_file`, then the two documented repository positions — never a
 /// discovery walk outside the tree.
 fn rehearsal_script(c: &Ctx) -> Option<PathBuf> {
-    let configured = std::env::var("STENIO_FRAPPE_REHEARSAL")
-        .ok()
-        .into_iter()
-        .chain(c.cfg.rehearsal_file.clone());
-    let mut candidates: Vec<PathBuf> = configured
-        .map(|f| {
-            let p = Path::new(&f);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                c.root.join(p)
-            }
-        })
-        .collect();
-    candidates.push(c.root.join("scripts/rehearse.sh"));
-    candidates.push(c.root.join("compose/frappe/scripts/rehearse.sh"));
-    candidates.into_iter().find(|p| p.is_file())
+    super::rehearsal_script_in(c, false)
 }
 
 /// Names of the modules the rehearsal of THIS tree iterates, or `None` when this tree has no

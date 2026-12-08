@@ -22,6 +22,9 @@ fn declared(source: &str, from: &str, to: &str, tuple: bool) -> Vec<String> {
 fn help(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     let out = Command::new(env!("CARGO_BIN_EXE_stenio"))
         .args(args)
+        // Asking for help must work in a sandboxed run too: the marker would make the binary
+        // forward host subcommands to the supervisor instead of printing their help.
+        .env_remove("STENIO_RUN_IPC")
         .output()?;
     assert!(out.status.success(), "{args:?}: {out:?}");
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())

@@ -27,8 +27,10 @@ use super::resource::{self, Resource};
 use super::signers::Trust;
 use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
 use super::{
-    HubError, HubResult, audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt, spec, view,
+    HubError, HubResult, audit, gate_audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt,
+    spec, view,
 };
+use crate::backlog::drift;
 
 /// How long the queue write claim of one engine write lasts if its end never arrives.
 const WRITE_LEASE_MS: i64 = 120_000;
@@ -446,6 +448,11 @@ pub fn dispatch_with_trust(
                     "events": crate::backlog::outside::records(c)?}))
             });
         }
+        // The facts `stenio backlog drift` compares with the queue files of the client. Read-only
+        // and computed on the ledger that holds them, so a client never needs the database file.
+        "queue_drift" => {
+            return store.read(|c| Ok(json!({"ok": true, "facts": drift::facts(c)?.to_json()})));
+        }
         "queue_check" => {
             ledger::sweep_now(&mut store)?;
             let session = text(&args, "session");
@@ -616,7 +623,13 @@ pub fn dispatch_with_trust(
                 .read(|c| ledger::claims(c, "WHERE released IS NULL AND resource = ?1", [&name]))?;
             let now = now_ms();
             let holder = live.iter().find(|c| c.live(now)).map(|c| c.holder.clone());
-            return Ok(json!({"ok": true, "holder": holder}));
+            // A row handed back as `done` answers with the hand-back it waits under: a worker
+            // that does not hold it may still record the receipt that reviews it.
+            let review = match name.strip_prefix("row:") {
+                Some(row) => store.read(|c| ledger::review_basis(c, row))?,
+                None => None,
+            };
+            return Ok(json!({"ok": true, "holder": holder, "review": review}));
         }
         "quota_need" => {
             let worker = required(&args, "worker")?;
@@ -732,6 +745,11 @@ pub fn dispatch_with_trust(
                 args.insert("client".to_string(), json!(client.name));
             }
             return grant::operate(&mut store, op, &args);
+        }
+        "gate_audit_forward" => return gate_audit::forward_op(&mut store, client, &args),
+        "gate_audit_stream" => {
+            let since = args.get("since_ms").and_then(Value::as_i64).unwrap_or(0);
+            return gate_audit::stream_op(&mut store, since);
         }
         "audit" => {
             let final_only = args.get("require_final") == Some(&json!(true));

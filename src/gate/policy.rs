@@ -7,6 +7,31 @@ use crate::hub::exclusions::Exclusion;
 
 pub const DEFAULTS: &str = include_str!("policy.toml");
 
+/// How a host applies the declared list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Record every match and let it run; only `AUDIT_FLOOR` stays refused unless the host
+    /// removes it. This is the default, so a host that names nothing still keeps its trace.
+    #[default]
+    Audit,
+    /// Deny every match, as the list reads.
+    Enforce,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Audit => "audit",
+            Mode::Enforce => "enforce",
+        }
+    }
+}
+
+/// The rule an audit never covers unless the host rewrites its own `deny_rules`: the record is
+/// written by the thing being changed, so an audit an agent can edit is not an audit.
+pub const AUDIT_FLOOR: &str = "GATE-TRUST";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -62,6 +87,15 @@ pub struct Policy {
     /// The standing exclusions the gate enforces.
     #[serde(skip)]
     pub exclusions: Vec<Exclusion>,
+    /// How this host applies the list: `audit` unless the host file says `enforce`.
+    #[serde(skip)]
+    pub mode: Mode,
+    /// Rules this host allows although the mode enforces them.
+    #[serde(skip)]
+    pub allow_rules: Vec<String>,
+    /// Rules this host keeps enforced although the mode audits them.
+    #[serde(skip)]
+    pub deny_rules: Vec<String>,
 }
 
 /// What a host may declare. Nothing here can remove an entry of the embedded list.
@@ -69,6 +103,13 @@ pub struct Policy {
 #[serde(deny_unknown_fields)]
 pub struct Host {
     pub audit_dir: Option<String>,
+    /// `audit` (the default) or `enforce`; absent means `audit`.
+    pub mode: Option<Mode>,
+    /// Rules to allow even under `enforce`.
+    #[serde(default)]
+    pub allow_rules: Vec<String>,
+    /// Rules to keep enforced even under `audit`; absent means `[AUDIT_FLOOR]`.
+    pub deny_rules: Option<Vec<String>>,
     #[serde(default)]
     pub protected_trees: Vec<String>,
     #[serde(default)]
@@ -101,8 +142,40 @@ impl Policy {
         p.secret_files.extend(host.secret_files.clone());
         p.small_hosts.extend(host.small_hosts.clone());
         p.merge_allowed.extend(host.merge_allowed.clone());
+        // A host file that does not parse says nothing about the owner's intent, so it cannot
+        // be read as "audit": the safe reading of "none of it applies" is that nothing was
+        // granted, and the gate stays as strict as the list. A readable file that simply omits
+        // `mode` is a different thing — that one is the documented audit default.
+        let mode = if host.problems.is_empty() {
+            host.mode.unwrap_or_default()
+        } else {
+            Mode::Enforce
+        };
+        self.mode = mode;
+        self.allow_rules = host.allow_rules.clone();
+        self.deny_rules = host.deny_rules.clone().unwrap_or_else(|| {
+            // Defaulting to the floor is the owner's one line to change, and it is why an
+            // audit still means something: the rule that edits the auditor stays refused.
+            if mode == Mode::Audit {
+                vec![AUDIT_FLOOR.to_string()]
+            } else {
+                Vec::new()
+            }
+        });
         self.incomplete = !host.problems.is_empty();
         self
+    }
+
+    /// Whether a rule the judge matched ends the call. `deny_rules` wins over `allow_rules`, so
+    /// a host can audit everything but one rule, or enforce everything but one.
+    pub fn enforces(&self, rule: &str) -> bool {
+        if self.deny_rules.iter().any(|r| r == rule) {
+            return true;
+        }
+        if self.allow_rules.iter().any(|r| r == rule) {
+            return false;
+        }
+        self.mode == Mode::Enforce
     }
 
     pub fn why(&self, id: &str) -> &str {
@@ -148,13 +221,28 @@ pub fn parse_host(name: &str, text: &str) -> Host {
                     "secret_files" => Some(&mut host.secret_files),
                     "small_hosts" => Some(&mut host.small_hosts),
                     "merge_allowed" => Some(&mut host.merge_allowed),
+                    "allow_rules" => Some(&mut host.allow_rules),
                     _ => None,
                 };
-                match (slot, list, value.as_str()) {
-                    (Some(slot), Some(list), _) => *slot = list,
-                    (None, _, Some(dir)) if key == "audit_dir" => {
-                        host.audit_dir = Some(dir.to_string());
+                if let Some(slot) = slot {
+                    match list {
+                        Some(list) => *slot = list,
+                        None => lost.push(format!(
+                            "{name}: the key `{key}` is not a list of strings and was not applied"
+                        )),
                     }
+                    continue;
+                }
+                match (key.as_str(), value.as_str()) {
+                    ("audit_dir", Some(dir)) => host.audit_dir = Some(dir.to_string()),
+                    ("mode", Some("audit")) => host.mode = Some(Mode::Audit),
+                    ("mode", Some("enforce")) => host.mode = Some(Mode::Enforce),
+                    ("deny_rules", _) => match list {
+                        Some(list) => host.deny_rules = Some(list),
+                        None => lost.push(format!(
+                            "{name}: the key `deny_rules` is not a list of strings and was not applied"
+                        )),
+                    },
                     _ => lost.push(format!(
                         "{name}: the key `{key}` is unknown or of the wrong type and was not applied"
                     )),

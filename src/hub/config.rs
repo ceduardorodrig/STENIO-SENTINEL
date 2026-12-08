@@ -29,6 +29,25 @@ pub struct Config {
     pub attempts: Attempts,
     #[serde(default)]
     pub merge: MergePolicy,
+    #[serde(default)]
+    pub review: Review,
+}
+
+/// How long a row handed back as `done` may wait for the receipt that closes it before `hub
+/// status` reports it (`review_overdue`). A row in that window is final for a claim and open for
+/// the receipt of any worker; the report is what keeps it from waiting for ever.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub max_unclosed_secs: u64,
+}
+
+impl Default for Review {
+    fn default() -> Self {
+        Review {
+            max_unclosed_secs: 48 * 3600,
+        }
+    }
 }
 
 /// How `hub merge` treats the blind diff-review (Goldfish) receipt of a pull request.

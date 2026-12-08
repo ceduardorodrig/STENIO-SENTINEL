@@ -80,6 +80,8 @@ fn read(path: &Path, default_state: &str) -> Result<Vec<CloseItem>, String> {
             id: parsed.id,
             state: parsed.state.unwrap_or_else(|| default_state.to_string()),
             note: parsed.note,
+            proof: None,
+            provisional: false,
         });
     }
     Ok(items)
@@ -262,7 +264,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
             Ok(Some(found)) => {
                 proofs.insert(item.id.clone(), proof(&found));
                 states.insert(item.id.clone(), item.state.clone());
-                open.push(item.clone());
+                let mut closing = item.clone();
+                closing.proof = receipt::proof_of(&found);
+                closing.provisional = receipt::class_of(&found) == receipt::Class::Citation;
+                open.push(closing);
             }
             Ok(None) if item.state == "discarded" => open.push(item.clone()),
             Ok(None) => skipped.push(Skip {

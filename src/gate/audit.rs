@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const TEXT_LIMIT: usize = 4000;
+/// A verbatim field is not cut while a reader can still tell what ran; past this it says so.
+const VERBATIM_LIMIT: usize = 1_000_000;
 const TAIL: u64 = 64 * 1024;
 
 fn patterns() -> &'static [(Regex, &'static str)] {
@@ -127,14 +129,34 @@ fn opaque(text: &str) -> String {
     .into_owned()
 }
 
-pub fn redact(text: &str) -> String {
+/// The secret shapes removed; nothing else about the text changes.
+fn scrub(text: &str) -> String {
     let mut out = text.to_string();
     for (re, to) in patterns() {
         out = re.replace_all(&out, *to).into_owned();
     }
-    let out = opaque(&tool_passwords(&out));
+    opaque(&tool_passwords(&out))
+}
+
+pub fn redact(text: &str) -> String {
+    let out = scrub(text);
     match out.char_indices().nth(TEXT_LIMIT) {
         Some((at, _)) => format!("{}… [{} bytes]", &out[..at], out.len()),
+        None => out,
+    }
+}
+
+/// The same secrets removed, but the text is kept as it was given: the record of a command the
+/// owner let run has to let a later reader tell what ran.
+pub fn redact_verbatim(text: &str) -> String {
+    let out = scrub(text);
+    match out.char_indices().nth(VERBATIM_LIMIT) {
+        Some((at, _)) => format!(
+            "{}… [{} bytes in all; the text above was cut at {} bytes]",
+            &out[..at],
+            out.len(),
+            VERBATIM_LIMIT
+        ),
         None => out,
     }
 }
