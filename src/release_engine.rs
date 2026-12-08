@@ -1408,11 +1408,15 @@ fn check_engine_gate(r: &dyn Runner, a: &RelArgs) -> Line {
     }
 }
 
-fn check_scope(r: &dyn Runner, a: &RelArgs, scope: &str, vault: &Path) -> Line {
+fn check_scope(r: &dyn Runner, a: &RelArgs, scope: &str, vault: Option<&Path>) -> Line {
     let name: &'static str = if scope == "vault" {
         "scope-vault"
     } else {
         "scope-homelab"
+    };
+    // GB-339: the vault is discovered, never assumed. A release run outside the vault says so.
+    let Some(vault) = vault else {
+        return skip(name, NO_VAULT);
     };
     let dir = match install_dir(a) {
         Ok(d) => d,
@@ -1432,9 +1436,16 @@ fn check_scope(r: &dyn Runner, a: &RelArgs, scope: &str, vault: &Path) -> Line {
     }
 }
 
+/// Why the vault tail of the release is skipped: the engine finds the vault by discovery, and a
+/// run that cannot find one is told so instead of being pointed at a path that may not exist here.
+const NO_VAULT: &str = "no backlog queue found from here: run the release from the vault root";
+
 /// GB-275: the agent-hook fixture runner must print `N/N cases` and `MUTATION OK`. The script is
 /// resolved from the vault root; without it (an external vault) the step is skipped, visibly.
-fn check_hook_fixtures(r: &dyn Runner, vault: &Path) -> Line {
+fn check_hook_fixtures(r: &dyn Runner, vault: Option<&Path>) -> Line {
+    let Some(vault) = vault else {
+        return skip("hook-fixtures", NO_VAULT);
+    };
     let script = vault.join(crate::hook_fixtures::SCRIPT_REL);
     if !script.is_file() {
         return skip(
@@ -1531,10 +1542,10 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
     out.extend(rollout_lines(r, a, &version, sound));
     out.push(check_rollback(r, a, &version, &old, retag_ran));
     out.push(check_self_test(r, a));
-    let vault = crate::opportunity::vault_root(None);
-    out.push(check_hook_fixtures(r, &vault));
-    out.push(check_scope(r, a, "vault", &vault));
-    out.push(check_scope(r, a, "homelab", &vault));
+    let vault = crate::opportunity::vault_root(None).ok();
+    out.push(check_hook_fixtures(r, vault.as_deref()));
+    out.push(check_scope(r, a, "vault", vault.as_deref()));
+    out.push(check_scope(r, a, "homelab", vault.as_deref()));
     out
 }
 
@@ -1903,7 +1914,9 @@ fn scripted(
         .as_ref()
         .map(|d| d.join("stenio").display().to_string())
         .unwrap_or_default();
-    let vault = crate::opportunity::vault_root(None).display().to_string();
+    let vault = crate::opportunity::vault_root(None)
+        .map(|v| v.display().to_string())
+        .unwrap_or_default();
     let mut m = std::collections::BTreeMap::new();
     let ok = |s: &str| (0, format!("{s}\n"));
     let ssh =
@@ -2741,16 +2754,21 @@ fn hook_fixture_step_cases() -> bool {
             (0, text.to_string()),
         )]))
     };
-    let green = check_hook_fixtures(&answer("11/11 cases\nMUTATION OK: m\n"), &vault);
-    let mutant = check_hook_fixtures(&answer("11/11 cases\nMUTATION FAIL: survived\n"), &vault);
-    let short = check_hook_fixtures(&answer("10/11 cases\nMUTATION OK: m\n"), &vault);
+    let green = check_hook_fixtures(&answer("11/11 cases\nMUTATION OK: m\n"), Some(&vault));
+    let mutant = check_hook_fixtures(
+        &answer("11/11 cases\nMUTATION FAIL: survived\n"),
+        Some(&vault),
+    );
+    let short = check_hook_fixtures(&answer("10/11 cases\nMUTATION OK: m\n"), Some(&vault));
     let _ = std::fs::remove_dir_all(&vault);
     let empty = std::env::temp_dir().join("stenio-relhook-none");
-    let absent = check_hook_fixtures(&answer(""), &empty);
+    let absent = check_hook_fixtures(&answer(""), Some(&empty));
+    let no_vault = check_hook_fixtures(&answer(""), None);
     green.status == Status::Pass
         && mutant.status == Status::Fail
         && short.status == Status::Fail
         && absent.status == Status::Skip
+        && no_vault.status == Status::Skip
 }
 
 #[cfg(test)]

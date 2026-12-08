@@ -406,7 +406,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(a) => a,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let root = crate::opportunity::vault_root(a.path.as_deref());
+    let root = match crate::opportunity::vault_root_cli(a.path.as_deref()) {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
     if a.repair_dates {
         return run_repair_dates(&root, a.worker.as_deref(), a.dry_run, a.id.as_deref());
     }

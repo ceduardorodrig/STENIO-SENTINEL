@@ -2373,14 +2373,17 @@ pub fn run() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("backlog") {
         argv[1] = "--backlog".to_string(); // `stenio backlog --next-id MB`
         // GB-031: the documented subcommand form defaults --path to the vault root, so it works
-        // from any directory instead of failing with "queue GB not found under .".
+        // from any directory instead of failing with "queue GB not found under .". GB-339: the
+        // root is only passed when discovery finds one; otherwise the command itself refuses and
+        // names --path, instead of the engine assuming a path of its own.
         if !argv
             .iter()
             .skip(2)
             .any(|a| a == "--path" || a.starts_with("--path="))
+            && let Ok(root) = opportunity::vault_root(None)
         {
             argv.push("--path".to_string());
-            argv.push(opportunity::vault_root(None).display().to_string());
+            argv.push(root.display().to_string());
         }
     }
     if argv.get(1).map(String::as_str) == Some("preflight") {

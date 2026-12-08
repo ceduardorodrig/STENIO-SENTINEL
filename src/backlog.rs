@@ -259,7 +259,7 @@ pub fn start<T: clap::Parser>(
     path: impl FnOnce(&T) -> &Option<PathBuf>,
 ) -> Result<(T, PathBuf), i32> {
     let args = crate::util::parse_cli::<T>(argv)?;
-    let root = crate::opportunity::vault_root(path(&args).as_deref());
+    let root = crate::opportunity::vault_root_cli(path(&args).as_deref())?;
     Ok((args, root))
 }
 
@@ -1822,12 +1822,16 @@ pub(super) fn finish<T>(res: crate::hub::HubResult<T>, done: impl FnOnce(T) -> i
     }
 }
 
-/// The vault root and the working date of a queue verb: today when the flag is absent.
-pub(super) fn root_and_date(path: Option<&Path>, date: Option<String>) -> (PathBuf, String) {
-    (
-        crate::opportunity::vault_root(path),
+/// The vault root and the working date of a queue verb: today when the flag is absent. A walk
+/// that finds no queue is the refusal `vault_root_cli` prints, so both come back or neither does.
+pub(super) fn root_and_date(
+    path: Option<&Path>,
+    date: Option<String>,
+) -> Result<(PathBuf, String), i32> {
+    Ok((
+        crate::opportunity::vault_root_cli(path)?,
         date.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string()),
-    )
+    ))
 }
 
 /// The queue prefixes of a batch of ids, sorted and deduplicated.
@@ -1934,7 +1938,7 @@ pub(super) fn head<A: QueueArgs, T>(
     id_of: impl Fn(&T) -> String,
 ) -> Result<QueueStart<A, T>, i32> {
     let a = A::try_parse_from(argv).map_err(|e| crate::util::usage_exit(&e))?;
-    let (root, date) = root_and_date(a.path(), a.date());
+    let (root, date) = root_and_date(a.path(), a.date())?;
     let items = collect(&a).map_err(|e| {
         eprintln!("{e}");
         1

@@ -1471,7 +1471,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(args) => args,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let root = crate::opportunity::vault_root(args.path.as_deref());
+    let root = match crate::opportunity::vault_root_cli(args.path.as_deref()) {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
     if present_queues(&root).is_empty() {
         eprintln!(
             "no registered queue under {}: nothing to audit",

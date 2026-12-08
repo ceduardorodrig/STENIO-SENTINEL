@@ -216,7 +216,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(a) => a,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let root = crate::opportunity::vault_root(a.path.as_deref());
+    let root = match crate::opportunity::vault_root_cli(a.path.as_deref()) {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
     let queue = a.queue.trim().trim_end_matches('-').to_uppercase();
     let Ok(id) = super::canonical_id(&a.id) else {
         return 1;

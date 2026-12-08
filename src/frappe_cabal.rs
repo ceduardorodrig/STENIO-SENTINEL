@@ -365,14 +365,16 @@ pub fn audit(policy: &Policy, cabals: &[Cabal], day: NaiveDate) -> Vec<Finding> 
     out
 }
 
-fn policy_path(args: &Args) -> PathBuf {
+fn policy_path(args: &Args) -> Result<PathBuf, String> {
     if let Some(path) = &args.policy {
-        return path.clone();
+        return Ok(path.clone());
     }
     if let Some(path) = std::env::var_os(POLICY_ENV) {
-        return PathBuf::from(path);
+        return Ok(PathBuf::from(path));
     }
-    crate::opportunity::vault_root(None).join(POLICY_REL)
+    crate::opportunity::vault_root(None)
+        .map(|root| root.join(POLICY_REL))
+        .map_err(|e| crate::hub::guard::failure_text(&e))
 }
 
 fn read_source(records: &str) -> Result<String, String> {
@@ -407,7 +409,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
             return 2;
         }
     };
-    let path = policy_path(&args);
+    let path = match policy_path(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("ERROR {e}");
+            return 2;
+        }
+    };
     let doc = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {

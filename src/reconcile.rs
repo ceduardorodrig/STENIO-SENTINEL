@@ -1199,7 +1199,9 @@ fn resolve_doc(repo_root: &Path, rel: &str) -> PathBuf {
     if primary.is_file() {
         return primary;
     }
-    crate::opportunity::vault_root(None).join(rel)
+    crate::opportunity::vault_root(None)
+        .map(|root| root.join(rel))
+        .unwrap_or_else(|_| primary)
 }
 
 fn resolve_manifest(repo_root: &Path, override_path: Option<&Path>) -> Option<PathBuf> {

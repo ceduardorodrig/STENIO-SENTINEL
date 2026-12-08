@@ -407,7 +407,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(a) => a,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let (root, date) = super::root_and_date(a.path.as_deref(), a.date.clone());
+    let (root, date) = match super::root_and_date(a.path.as_deref(), a.date.clone()) {
+        Ok(start) => start,
+        Err(code) => return code,
+    };
     match run(&root, &a.repo, a.pr, &date, a.worker.as_deref(), a.dry_run) {
         Ok(answer) => {
             let closed = answer["closed"].as_array().cloned().unwrap_or_default();

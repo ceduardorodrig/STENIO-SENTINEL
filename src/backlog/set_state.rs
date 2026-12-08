@@ -119,7 +119,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(a) => a,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let root = crate::opportunity::vault_root(a.path.as_deref());
+    let root = match crate::opportunity::vault_root_cli(a.path.as_deref()) {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
     let Ok((id, prefix)) = super::id_and_prefix(&a.id) else {
         return 1;
     };
