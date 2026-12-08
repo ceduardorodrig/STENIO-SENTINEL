@@ -507,12 +507,22 @@ fn must_run(text: &str, base: &str) -> bool {
     })
 }
 
+/// One policy file judged at the head, and the whole-document hash it locked.
+struct AclEvidence {
+    path: String,
+    lock_sha256: String,
+}
+
 /// What the engine verified about a pull request.
 struct Verified {
     pull: Pull,
     checks: Vec<String>,
     files: Vec<String>,
     ships: Vec<String>,
+    /// Every `policy.hujson` the pull request changes, with the lock hash computed on the exact
+    /// head. The policy repository cannot require a status check, so the merge path is where the
+    /// ACL gate becomes mandatory.
+    acl: Vec<AclEvidence>,
 }
 
 /// `approved` is the head the owner approved: for exactly that head, files that guard the checks
@@ -593,6 +603,58 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
             "unreadable",
             format!("{seen} of {} changed files could be read", pull.files),
         ));
+    }
+
+    // A path ending in `policy.hujson` is an ACL policy: the engine runs `stenio acl check`
+    // itself, on the file at the exact head, with the lock beside it. The check is in the engine
+    // because a `pull_request` workflow runs the pull request's own copy and the policy
+    // repository cannot require a status check (branch protection answers 403 on the free plan).
+    let mut acl = Vec::new();
+    for path in files.iter().filter(|path| path.ends_with("policy.hujson")) {
+        if !plain(path) {
+            return Err(refuse("unreadable", format!("policy path {path}")));
+        }
+        let content = forge
+            .raw(&format!("repos/{repo}/contents/{path}?ref={head}"))
+            .map_err(|e| {
+                refuse(
+                    "acl_failed",
+                    format!("{path} at {head} cannot be read: {e}"),
+                )
+            })?;
+        let lock_path = match path.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/policy.lock"),
+            None => "policy.lock".to_string(),
+        };
+        let lock_text = forge
+            .raw(&format!("repos/{repo}/contents/{lock_path}?ref={head}"))
+            .map_err(|e| {
+                refuse(
+                    "acl_failed",
+                    format!("{lock_path} at {head} cannot be read: {e}"),
+                )
+            })?;
+        let report = crate::acl::check_texts(&content, Some(&lock_text))
+            .map_err(|e| refuse("acl_failed", format!("{path} at {head}: {e}")))?;
+        if !report.ok() {
+            let said: Vec<String> = report
+                .findings
+                .iter()
+                .take(8)
+                .map(|f| format!("{}: {}", f.rule, f.message))
+                .collect();
+            return Err(refuse(
+                "acl_failed",
+                format!(
+                    "{path} does not pass `stenio acl check` on {head}: {}",
+                    said.join("; ")
+                ),
+            ));
+        }
+        acl.push(AclEvidence {
+            path: path.clone(),
+            lock_sha256: report.sha256,
+        });
     }
 
     let mut checks = Vec::new();
@@ -728,6 +790,7 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
         checks,
         files,
         ships,
+        acl,
     })
 }
 
@@ -1220,7 +1283,9 @@ pub fn run(
         "url": seen.pull.url, "base": seen.pull.base, "head": seen.pull.head,
         "files": seen.pull.files, "paths": seen.files.iter().take(50).collect::<Vec<_>>(),
         "checks": seen.checks, "published_under_claim": seen.ships, "fence": held["fence"],
-        "owner_approval": approval, "review": evidence, "warnings": warnings});
+        "owner_approval": approval, "review": evidence, "warnings": warnings,
+        "acl": seen.acl.iter().map(|a| json!({"path": a.path, "lock_sha256": a.lock_sha256}))
+            .collect::<Vec<_>>()});
     ledger.record(worker, repo, "merge_attempt", &body)?;
     let answer = forge
         .merge(&format!("repos/{repo}/pulls/{pr}/merge"), &seen.pull.head)
