@@ -58,6 +58,95 @@ fn collect_namespaces(content: &str, needle: &str, namespaces: &mut Vec<String>)
     }
 }
 
+/// The calls that tell the user something went wrong. One list, so the catch-scoped check of
+/// FRONT-FEEDBACK-ON-ERROR (GB-665) cannot drift from the file-wide one.
+const FEEDBACK_CALLS: &[&str] = &[
+    "toast.",
+    "setErr",
+    "setError(",
+    "isErr",
+    "notify(",
+    "snackbar",
+    "alert(",
+    "showError(",
+    "onStatus(",
+    "setStatus(",
+    "setFeedback(",
+];
+
+fn has_visual_feedback(text: &str) -> bool {
+    FEEDBACK_CALLS.iter().any(|call| text.contains(call))
+}
+
+/// A catch that logs and then hands the work to a fallback which reports status
+/// (`return fallbackServerExtract(file, onStatusUpdate)`) is not a silent failure: the user hears
+/// from the path the catch hands over to. Only the statement right after the block counts.
+fn delegates_to_status_callback(lines: &[&str], end: usize) -> bool {
+    lines
+        .get(end + 1..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .is_some_and(|next| {
+            (next.starts_with("return ") || next.starts_with("return await "))
+                && ["onStatus", "setStatus", "onProgress", "onUpdate"]
+                    .iter()
+                    .any(|callback| next.contains(callback))
+        })
+}
+
+/// Inclusive line spans of the `catch` blocks of a TypeScript source, by brace depth.
+///
+/// GB-665: the rule has to know whether the `console.error` and the feedback call sit in the same
+/// catch path. A `catch` is the keyword, not the stem of `catchError(`, and a block closes when the
+/// depth that its own `{` opened returns to zero.
+fn catch_spans(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for (idx, line) in lines.iter().copied().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let Some(at) = line.find("catch") else {
+            continue;
+        };
+        let before_is_word = line[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        let after = line[at + "catch".len()..].trim_start();
+        if !before_is_word || !(after.starts_with('{') || after.starts_with('(')) {
+            continue;
+        }
+        let (mut depth, mut started, mut end) = (0i32, false, idx);
+        'block: for (offset, body) in lines[idx..].iter().enumerate() {
+            for c in body.chars() {
+                if !started {
+                    // Everything before the `{` that opens the block is the catch clause itself.
+                    if c == '{' {
+                        started = true;
+                        depth = 1;
+                    }
+                    continue;
+                }
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = idx + offset;
+                    break 'block;
+                }
+            }
+        }
+        if started && depth == 0 && !spans.iter().any(|(start, _)| *start == idx) {
+            spans.push((idx, end));
+        }
+    }
+    spans
+}
+
 pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) -> Vec<Violation> {
     let mut violations = Vec::new();
     let path_str = path.to_string_lossy().to_string();
@@ -475,27 +564,32 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 16. FRONT-FEEDBACK-ON-ERROR: Visual Error Feedback in UI ──────────
-    // One implementation: the error that is only logged is the violation; a file that
-    // already notifies the user (toast, banner, error state) is not.
+    // One implementation: the error that is only logged is the violation; feedback that sits in
+    // the same catch path as the log is the answer (GB-665), and a log outside every catch still
+    // falls back to what the file declares.
     if (path_str.ends_with(".tsx") || path_str.ends_with(".ts"))
         && !path_str.ends_with(".test.ts")
         && !path_str.ends_with(".test.tsx")
     {
-        for (line_idx, line) in content.lines().enumerate() {
+        let lines: Vec<&str> = content.lines().collect();
+        let spans = catch_spans(&lines);
+        let file_feedback = has_visual_feedback(content);
+        for (line_idx, line) in lines.iter().enumerate() {
             let is_bare_console_error =
                 line.contains("console.error(") || line.contains("console.warn(");
             if is_bare_console_error {
-                // Checks whether the file or proximate context provides visual feedback
-                let has_visual_feedback = content.contains("toast.")
-                    || content.contains("setErr")
-                    || content.contains("isErr")
-                    || content.contains("notify(")
-                    || content.contains("snackbar")
-                    || content.contains("alert(");
+                let caught = spans
+                    .iter()
+                    .find(|(start, end)| *start <= line_idx && line_idx <= *end);
+                let feedback = match caught {
+                    Some((start, end)) => {
+                        has_visual_feedback(&lines[*start..=*end].join("\n"))
+                            || delegates_to_status_callback(&lines, *end)
+                    }
+                    None => file_feedback,
+                };
 
-                if !has_visual_feedback
-                    && !whitelist.is_ignored(&path_str, "FRONT-FEEDBACK-ON-ERROR", line)
-                {
+                if !feedback && !whitelist.is_ignored(&path_str, "FRONT-FEEDBACK-ON-ERROR", line) {
                     violations.push(Violation {
                         rule_id: "FRONT-FEEDBACK-ON-ERROR".to_string(),
                         rule_name: "Silent UI Error Without Visual User Feedback".to_string(),
@@ -1207,5 +1301,26 @@ mod tests {
             "const r = el.getBoundingClientRect();\nboundsRef.current = r;",
             "PERF-NO-LAYOUT-THRASH"
         ));
+    }
+
+    /// GB-665: feedback in the same catch path is the answer, so the log alone is not a finding;
+    /// a log-only catch next to a catch that does notify is still one.
+    #[test]
+    fn feedback_is_judged_inside_the_catch_path_that_logs() {
+        let together = "try {\n  save();\n} catch (err) {\n  setError(err.message);\n  console.error(err);\n}\n";
+        assert!(!reported("a.tsx", together, "FRONT-FEEDBACK-ON-ERROR"));
+        let elsewhere = "try {\n  save();\n} catch (err) {\n  toast.error(err.message);\n}\ntry {\n  load();\n} catch (err) {\n  console.warn(err);\n}\n";
+        assert!(reported("a.tsx", elsewhere, "FRONT-FEEDBACK-ON-ERROR"));
+        assert!(reported(
+            "a.tsx",
+            "console.error(e)\n",
+            "FRONT-FEEDBACK-ON-ERROR"
+        ));
+        // The two witnesses of the row: an error state in the catch, and a catch that hands over
+        // to a fallback carrying the status callback.
+        let state = "try {\n  save();\n} catch (err) {\n  console.error(err);\n  setErrorMessage(err.message);\n}\n";
+        assert!(!reported("a.tsx", state, "FRONT-FEEDBACK-ON-ERROR"));
+        let fallback = "async function extract(file: File, onStatusUpdate: Status) {\n  try {\n    return await decode(file);\n  } catch (err) {\n    console.warn('fallback', err);\n  }\n  return fallbackServerExtract(file, onStatusUpdate);\n}\n";
+        assert!(!reported("a.ts", fallback, "FRONT-FEEDBACK-ON-ERROR"));
     }
 }

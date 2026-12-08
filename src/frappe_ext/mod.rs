@@ -14,9 +14,12 @@ use std::path::{Path, PathBuf};
 mod access_log; // FRAPPE-ACCESS-LOG-SYNC-ASSERT
 mod dead_except; // FRAPPE-DEAD-EXCEPT
 mod declared; // FRAPPE-DOCTYPE-DECLARED-EVERYWHERE
+mod llm_gateway; // FRAPPE-LLM-SINGLE-GATEWAY
 mod masked_literal; // TEST-NO-MASKED-LITERAL
+mod patch_mention; // FRAPPE-PATCH-MENTIONED
 mod patch_order; // FRAPPE-PATCH-ORDER-DEPENDENCY
 mod privacy_lists; // FRAPPE-PRIVACY-LIST-NAMES-EXIST
+mod ruff_target; // RUFF-FORMAT-PEP758
 mod rules_stale; // MIRACENA-DOCTYPE-NO-RULES
 mod sidebar_lists; // FRAPPE-SIDEBAR-ALLOWLIST-PARITY
 mod test_cleanup; // FRAPPE-TEST-CLEANUP-DEFERRED
@@ -33,9 +36,12 @@ pub(crate) static ITEMS: &[&Item] = &[
     &access_log::ITEM,
     &dead_except::ITEM,
     &declared::ITEM,
+    &llm_gateway::ITEM,
     &masked_literal::ITEM,
+    &patch_mention::ITEM,
     &patch_order::ITEM,
     &privacy_lists::ITEM,
+    &ruff_target::ITEM,
     &rules_stale::ITEM,
     &sidebar_lists::ITEM,
     &test_cleanup::ITEM,
