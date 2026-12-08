@@ -31,6 +31,7 @@ mod dep_provider_model;
 mod english_codebase;
 pub mod english_debt;
 mod english_required;
+mod hitl_canonical;
 mod incident;
 mod inline_style;
 mod live_claim;
@@ -74,6 +75,7 @@ pub static RULES: &[&DocRule] = &[
     &dep_provider_model::RULE,
     &severity_parity::RULE,
     &transcript_echo::RULE,
+    &hitl_canonical::RULE,
 ];
 
 /// What the rules may look at.

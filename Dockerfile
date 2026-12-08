@@ -19,6 +19,7 @@ RUN mkdir -p src \
 
 COPY src ./src
 COPY backlog-queues.toml ./
+COPY rules.toml ./
 COPY templates ./templates
 
 # A COPY keeps the mtime of the build context, which is older than the dummy
