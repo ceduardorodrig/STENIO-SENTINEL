@@ -13,6 +13,8 @@ mod calendar_map;
 mod css_token_resolution;
 #[path = "frappe_desk/desk_field_real.rs"]
 mod desk_field_real;
+#[path = "frappe_desk/desk_object_graph.rs"]
+mod desk_object_graph;
 #[path = "frappe_desk/fieldname_shadow.rs"]
 mod fieldname_shadow;
 #[path = "frappe_desk/fix.rs"]
@@ -58,6 +60,11 @@ pub(super) struct Item {
 }
 
 const ITEMS: &[Item] = &[
+    Item {
+        explain: &desk_object_graph::EXPLAIN,
+        run: desk_object_graph::run,
+        cases: desk_object_graph::cases,
+    },
     Item {
         explain: &css_token_resolution::EXPLAIN,
         run: css_token_resolution::run,

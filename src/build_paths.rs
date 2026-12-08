@@ -96,22 +96,10 @@ impl Scan {
             return;
         }
         self.skips.sort_by_key(|skip| skip.label());
-        let mut counts: Vec<(&'static str, usize)> = Vec::new();
-        for skip in &self.skips {
-            match counts.iter_mut().find(|(name, _)| name == &skip.label()) {
-                Some((_, count)) => *count += 1,
-                None => counts.push((skip.label(), 1)),
-            }
-        }
-        let total: usize = counts.iter().map(|(_, count)| *count).sum();
-        let detail: Vec<String> = counts
-            .into_iter()
-            .map(|(label, count)| format!("{count} × {label}"))
-            .collect();
+        let (total, detail) = crate::skip_note::tally(self.skips.iter().map(|skip| skip.label()));
         self.skips.clear();
         self.notes.push(format!(
-            "{RULE_ID}: {display}: {total} source(s) not resolved statically ({})",
-            detail.join(", ")
+            "{RULE_ID}: {display}: {total} source(s) not resolved statically ({detail})"
         ));
     }
 }
