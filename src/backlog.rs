@@ -35,6 +35,25 @@
 //! from the table header, so the layout can grow (e.g. `Recurrence`) without touching the
 //! engine.
 
+/// The three values every `backlog` writer needs before it touches the queue: the parsed
+/// arguments, the vault root, and the date its note carries (`--date`, else today). The `Args`
+/// type belongs to each verb, which is why this is a macro and not a function.
+macro_rules! write_preamble {
+    ($ty:ty, $argv:expr) => {{
+        let a = match <$ty>::try_parse_from($argv) {
+            Ok(a) => a,
+            Err(e) => return crate::util::usage_exit(&e),
+        };
+        let root = crate::opportunity::vault_root(a.path.as_deref());
+        let date = a
+            .date
+            .clone()
+            .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        (a, root, date)
+    }};
+}
+pub(crate) use write_preamble;
+
 pub mod artefact;
 pub mod close;
 pub mod close_from_pr;

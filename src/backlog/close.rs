@@ -667,15 +667,7 @@ pub fn proven(
 
 /// Entry point of `stenio backlog close`. Exit codes: 0 done, 1 refused, 2 usage, 3 ledger unavailable.
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match CloseArgs::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => return crate::util::usage_exit(&e),
-    };
-    let root = crate::opportunity::vault_root(a.path.as_deref());
-    let date = a
-        .date
-        .clone()
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+    let (a, root, date) = crate::backlog::write_preamble!(CloseArgs, argv);
     let mut items = match collect_items(&a) {
         Ok(items) => items,
         Err(e) => {

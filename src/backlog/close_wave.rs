@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::close::{self, CloseItem, Skip};
-use crate::hub::store::{NewEvent, Store, append};
+use crate::hub::store::Store;
 use crate::hub::{config, guard, receipt, remote};
 
 /// A wave line: one row, its closing note, and optionally the state it closes as.
@@ -130,19 +130,11 @@ fn record_wave(worker: &str, events: &[(String, String, Value)]) -> Result<(), S
             let mut store = Store::open(&path).map_err(|e| e.to_string())?;
             store
                 .write(|tx| {
-                    for (kind, resource, payload) in events {
-                        append(
-                            tx,
-                            NewEvent {
-                                worker,
-                                run: None,
-                                kind,
-                                resource,
-                                payload: payload.clone(),
-                            },
-                        )?;
-                    }
-                    Ok(())
+                    crate::hub::store::append_all(
+                        tx,
+                        worker,
+                        events.iter().map(|(k, r, p)| (k.as_str(), r.as_str(), p)),
+                    )
                 })
                 .map_err(|e| e.to_string())
         }
@@ -189,15 +181,7 @@ fn events_of(
 
 /// Entry point of `stenio backlog close-wave`.
 pub fn run_cli(argv: &[String]) -> i32 {
-    let a = match Args::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => return crate::util::usage_exit(&e),
-    };
-    let root = crate::opportunity::vault_root(a.path.as_deref());
-    let date = a
-        .date
-        .clone()
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+    let (a, root, date) = crate::backlog::write_preamble!(Args, argv);
     let read = match read(&a.from, "resolved") {
         Ok(items) => items,
         Err(why) => {

@@ -199,6 +199,18 @@ pub fn write_event(
 ) -> HubResult<()> {
     store.write(|tx| {
         gate(tx)?;
+        append_all(tx, worker, std::iter::once((kind, resource, payload)))
+    })
+}
+
+/// Appends `events` in one transaction, in the order given: the batch form of the loop inside
+/// [`write_event`], for a verb that records a whole wave at once and must not interleave.
+pub fn append_all<'a>(
+    tx: &Connection,
+    worker: &str,
+    events: impl IntoIterator<Item = (&'a str, &'a str, &'a Value)>,
+) -> HubResult<()> {
+    for (kind, resource, payload) in events {
         append(
             tx,
             NewEvent {
@@ -209,8 +221,8 @@ pub fn write_event(
                 payload: payload.clone(),
             },
         )?;
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// The process that performs an act, as far as it can tell.
