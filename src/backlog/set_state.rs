@@ -6,15 +6,12 @@
 //! would archive a live row by another name. `in-progress` is accepted as the command-line spelling
 //! of the table's canonical `in progress`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use super::close::{clean_note, rows_of};
-use super::integrity::cells;
-use super::{BACKLOG_REL, extract_id, normalize_header, registry, resolve_queue_dir};
-use crate::opportunity::guarded_write;
+use super::close::clean_note;
+use super::merge::Snapshot;
 
 /// States this verb may write. Closing a row belongs to `backlog close`.
 const ACTIVE_CHOICES: [&str; 4] = ["open", "in-progress", "in progress", "blocked"];
@@ -57,15 +54,16 @@ struct SetStateArgs {
 /// The computed in-place change of one row.
 #[derive(Clone, Debug)]
 pub struct StateChange {
-    pub path: PathBuf,
-    pub before: String,
-    pub after: String,
+    /// The file as the plan read it, with its fingerprint.
+    pub snapshot: Snapshot,
     /// The state cell as it was.
     pub old: String,
     /// The state cell as it will be written.
     pub new: String,
     /// The whole row after the change.
     pub row: String,
+    /// The row's line before the change; the write refuses when it no longer reads so.
+    pub expect: String,
 }
 
 /// The canonical cell for a state word accepted on the command line.
@@ -85,50 +83,16 @@ pub fn plan_set_state(
     state: &str,
     note: &str,
 ) -> Result<StateChange, String> {
-    let id = id.trim().to_uppercase();
+    let id = super::ids::canonical(id).map_err(|e| e.to_string())?;
     if clean_note(note).is_empty() {
         return Err("--note must not be empty".to_string());
     }
     let new = canonical(state)
         .ok_or_else(|| format!("state '{state}' is not one of open, in-progress, blocked"))?;
-    let q = registry()
-        .into_iter()
-        .find(|q| extract_id(&id, &q.prefix).is_some())
-        .ok_or_else(|| format!("{id}: no queue has this prefix (backlog-queues.toml)"))?;
-    let dir = resolve_queue_dir(root, &q)
-        .ok_or_else(|| format!("{id}: queue {} not found under {}", q.name, root.display()))?;
-    let path = dir.join(BACKLOG_REL);
-    let before =
-        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut lines: Vec<String> = before.split('\n').map(str::to_string).collect();
-    let at = match rows_of(&lines, &id, &q.prefix).as_slice() {
-        [one] => *one,
-        [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
-        many => {
-            let locs: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
-            return Err(format!(
-                "{id} identifies {} rows of {BACKLOG_REL} (lines {}): renumber first; nothing written",
-                many.len(),
-                locs.join(", ")
-            ));
-        }
-    };
-    let header: Vec<String> = lines[..at]
-        .iter()
-        .rev()
-        .map(|l| cells(l))
-        .find(|c| c.first().is_some_and(|f| normalize_header(f) == "id"))
-        .map(|c| c.iter().map(|h| normalize_header(h)).collect())
-        .ok_or_else(|| format!("{id}: no table header above the row; nothing written"))?;
-    let mut row = cells(&lines[at]);
-    if row.len() != header.len() {
-        return Err(format!(
-            "{id}: line {} has {} cells, the header has {} (an unescaped '|'?); fix the row first; nothing written",
-            at + 1,
-            row.len(),
-            header.len()
-        ));
-    }
+    let q = super::queue_of(&id)?;
+    let (path, before, lines, at) = super::active_row(root, &q, &id)?;
+    let header = super::governing_header(&lines, at, &id)?;
+    let mut row = super::row_cells(&lines, at, &header, &id)?;
     let state_col = header
         .iter()
         .position(|h| matches!(h.as_str(), "state" | "estado"))
@@ -139,14 +103,13 @@ pub fn plan_set_state(
     }
     row[state_col] = new.to_string();
     let updated_row = format!("| {} |", row.join(" | "));
-    lines[at] = updated_row.clone();
+    let expect = lines[at].clone();
     Ok(StateChange {
-        path,
-        before,
-        after: lines.join("\n"),
+        snapshot: Snapshot::of(&path, before),
         old,
         new: new.to_string(),
         row: updated_row,
+        expect,
     })
 }
 
@@ -157,88 +120,49 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Err(e) => return crate::util::usage_exit(&e),
     };
     let root = crate::opportunity::vault_root(a.path.as_deref());
-    let id = a.id.trim().to_uppercase();
-    let prefix = match registry()
-        .into_iter()
-        .find(|q| extract_id(&id, &q.prefix).is_some())
-    {
-        Some(q) => q.prefix.trim_end_matches('-').to_uppercase(),
-        None => {
-            eprintln!("{id}: no queue has this prefix (backlog-queues.toml)");
-            return 1;
-        }
+    let Ok((id, prefix)) = super::id_and_prefix(&a.id) else {
+        return 1;
     };
-    if let Err(e) = super::outside::refuse_changed(&root, std::slice::from_ref(&prefix)) {
-        eprintln!("{e}");
-        return e.exit_code();
+    if let Some(code) = super::refuse_outside(&root, std::slice::from_ref(&prefix)) {
+        return code;
     }
     let note = clean_note(&a.note);
-    let res = crate::hub::guard::guarded(
+    let res = super::guarded_change(
         &root,
-        std::slice::from_ref(&prefix),
+        &prefix,
         a.worker.as_deref(),
         a.dry_run,
-        || {
-            let change = plan_set_state(&root, &id, &a.state, &a.note)?;
-            if !a.dry_run && change.before != change.after {
-                guarded_write(&change.path, &change.before, &change.after)
-                    .map_err(|e| format!("cannot write {}: {e}", change.path.display()))?;
-            }
-            let files = if change.before != change.after {
-                vec![change.path.clone()]
-            } else {
-                Vec::new()
-            };
-            Ok((
-                change,
-                crate::hub::guard::Written {
-                    rows: vec![id.clone()],
-                    files,
-                },
-            ))
-        },
+        || plan_set_state(&root, &id, &a.state, &a.note),
+        &id,
+        |c| (&c.snapshot, &c.expect, &c.row),
     );
-    match res {
-        Ok(change) => {
-            let verb = if a.dry_run {
-                "would set-state"
-            } else {
-                "set-state"
-            };
-            println!("{verb} {id} in {}", change.path.display());
-            println!("  State: {} -> {}", change.old, change.new);
-            println!("  Why: {note}");
-            if a.dry_run {
-                println!("  {}", change.row);
-            }
-            0
+    super::finish(res, |change| {
+        let verb = if a.dry_run {
+            "would set-state"
+        } else {
+            "set-state"
+        };
+        println!("{verb} {id} in {}", change.snapshot.path.display());
+        println!("  State: {} -> {}", change.old, change.new);
+        println!("  Why: {note}");
+        if a.dry_run {
+            println!("  {}", change.row);
         }
-        Err(e) => {
-            eprintln!("{}", crate::hub::guard::failure_text(&e));
-            e.exit_code()
-        }
-    }
+        0
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backlog::test_support::{TempVault, merged_text};
+    use std::fs;
 
-    struct TempVault(PathBuf);
-
-    impl TempVault {
-        fn new(name: &str) -> Self {
-            let root = crate::scratch::scratch_dir(&format!("stenio-set-state-{name}"))
-                .expect("scratch directory");
-            let _ = fs::create_dir_all(root.join("governance"));
-            Self(root)
-        }
-    }
-
-    impl Drop for TempVault {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    /// The vault of one set-state test: a directory this call alone names and holds.
+    fn vault(name: &str) -> TempVault {
+        let root = crate::scratch::scratch_dir(&format!("stenio-set-state-{name}"))
+            .expect("scratch directory");
+        TempVault::at(root)
     }
 
     const INITIAL: &str = "\
@@ -249,9 +173,14 @@ mod tests {
 ";
 
     fn seeded(name: &str) -> TempVault {
-        let dir = TempVault::new(name);
+        let dir = vault(name);
         fs::write(dir.0.join("governance/backlog.md"), INITIAL).ok();
         dir
+    }
+
+    /// The text the write merges into the file, computed the way every write does it.
+    fn written(change: &StateChange, id: &str) -> String {
+        merged_text(&change.snapshot, id, &change.expect, &change.row)
     }
 
     #[test]
@@ -265,15 +194,14 @@ mod tests {
             change.row,
             "| GB-999 | Blocked work | `area.md` | 🟡 | blocked | test | — |"
         );
-        assert!(change.after.contains(&change.row));
+        let after = written(&change, "GB-999");
+        assert!(after.contains(&change.row));
         // The other row and every other cell are untouched.
         assert!(
-            change
-                .after
-                .contains("| GB-998 | Another row | `area.md` | 🔵 | in progress | test | — |")
+            after.contains("| GB-998 | Another row | `area.md` | 🔵 | in progress | test | — |")
         );
-        assert_eq!(change.after.lines().count(), INITIAL.lines().count());
-        assert!(!change.after.contains("| open |"));
+        assert_eq!(after.lines().count(), INITIAL.lines().count());
+        assert!(!after.contains("| open |"));
     }
 
     #[test]
@@ -297,7 +225,7 @@ mod tests {
 
     #[test]
     fn the_row_must_stay_well_formed() {
-        let dir = TempVault::new("malformed");
+        let dir = vault("malformed");
         fs::write(
             dir.0.join("governance/backlog.md"),
             "| ID | Item | Ref | Sev | State |\n|---|---|---|---|---|\n\

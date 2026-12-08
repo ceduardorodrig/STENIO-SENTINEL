@@ -217,7 +217,7 @@ fn cases() -> Vec<Case> {
         case(
             "PERF-NO-LAYOUT-THRASH",
             "a.tsx",
-            "el.getBoundingClientRect()",
+            "el[\"getBoundingClientRect\"]()",
             "cachedRect.current",
         ),
         case("PERF-GPU-CONTAINMENT", "a.tsx", "<MagicCard />", "<Card />"),
@@ -251,6 +251,12 @@ fn cases() -> Vec<Case> {
             "migrations/v1.0_a.sql",
             "CREATE TABLE a (id int);",
             "CREATE TABLE IF NOT EXISTS a (id int);",
+        ),
+        case(
+            "INFRA-UDEV-WORLD-WRITABLE",
+            "etc/udev/rules.d/99-local.rules",
+            "KERNEL==\"ttyUSB[0-9]*\", MODE=\"0666\"",
+            "KERNEL==\"ttyUSB[0-9]*\", MODE=\"0660\", GROUP=\"dialout\"",
         ),
         case(
             "RUST-NO-UNBOUNDED-CHANNEL",
@@ -304,6 +310,193 @@ fn cases() -> Vec<Case> {
                 "export DEPLOY_HOST=\"admin@node-a.example.net:22\"\nDEPLOY_TARGET=$1",
             )
         },
+        case(
+            "GATE-PROTECTED-SHELL-WRITE",
+            "scripts/notes.sh",
+            "cat >> AGENTS.md <<'EOF'",
+            "bat --paging=never AGENTS.md",
+        ),
+        case(
+            "NTFY-PUBLISHER-READ-DISCARDED",
+            "a.rs",
+            "let _ = resp.read_to_end(&mut body);",
+            "let body = read_body(&mut resp)?;",
+        ),
+        case(
+            "NTFY-PUBLISH-MUTED",
+            "scripts/publish.sh",
+            "xh post \"$NTFY_URL\" < \"$msg\" >/dev/null 2>&1 || true",
+            "code=$(xh --check-status post \"$NTFY_URL\" < \"$msg\")",
+        ),
+        case(
+            "DNS-FORWARD-DOT-CERT",
+            "unbound.conf",
+            "server:\n    interface: 127.0.0.1\nforward-zone:\n    name: \".\"\n    forward-addr: 1.1.1.1@853",
+            "server:\n    interface: 127.0.0.1\n    tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt\nforward-zone:\n    name: \".\"\n    forward-addr: 1.1.1.1@853",
+        ),
+        case(
+            "PROM-UP-BROAD-SELECTOR",
+            "deploy/alerts.yml",
+            "groups:\n  - name: fleet\n    rules:\n      - alert: PrometheusDown\n        expr: up == 0\n        labels:\n          severity: critical",
+            "groups:\n  - name: fleet\n    rules:\n      - alert: PrometheusDown\n        expr: up{job!~\"n8n|hl-infer\"} == 0\n        labels:\n          severity: critical",
+        ),
+        case(
+            "DOC-TRUNCATED-SUBSHELL",
+            "docs/guide.md",
+            concat!("Run `$(/mnt", "...t.sh acl)` first."),
+            "Run `$(/mnt/NVME_PCI/secrets/sops-decrypt.sh acl)` first.",
+        ),
+        case(
+            "INFRA-NFS-EXPORT-SHARED-RW",
+            "etc/exports",
+            "/mnt/BACKUP/configs-homelab 10.0.0.2(rw,sync) 10.0.0.3(rw,sync)",
+            "/mnt/BACKUP/configs-homelab/kuaray 10.0.0.3(rw,sync)",
+        ),
+        case(
+            "CONF-NO-PORTUGUESE-PROSE",
+            "etc/unbound/unbound.conf.d/a.conf",
+            concat!("# Servidor DNS interno ", "para a rede"),
+            "# Internal DNS server for the subnet",
+        ),
+        case(
+            "SH-SWALLOWED-STDERR-READ",
+            "scripts/harvest.sh",
+            "n=$(sqlite3 \"$db\" 'select count(*) from lessons' 2>/dev/null)",
+            "n=$(sqlite3 \"$db\" 'select count(*) from lessons')",
+        ),
+        case(
+            "SEC-NTFY-MUTED-PUBLISH",
+            "scripts/alert.sh",
+            "curl -s -d failed https://ntfy.sh/hl-alerts || true",
+            "curl -s --fail --max-time 10 -d failed https://ntfy.sh/hl-alerts",
+        ),
+        case(
+            "CODE-MERGE-CONFLICT-MARKERS",
+            "notes.md",
+            concat!(
+                "<<<<<<< ",
+                "HEAD\nours\n=======\ntheirs\n>>>>>>> ",
+                "origin/main"
+            ),
+            "port 9090",
+        ),
+        case(
+            "RUST-PID-ONLY-TEMP-PATH",
+            "a.rs",
+            concat!(
+                "let dir = std::env::temp_dir().join(format!(\"stenio-{}\", ",
+                "std::process::id()));"
+            ),
+            "let dir = std::env::temp_dir().join(unique_nonce());",
+        ),
+        case(
+            "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
+            "release.yml",
+            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) exit 1 ;;\nesac",
+            "case \"$major\" in\n  5) ACTION=v2 ;;\n  *) echo \"no track for $major\" >&2; exit 1 ;;\nesac",
+        ),
+        case(
+            "GATE-POLICY-DENIES-OWNER-FREE-VERB",
+            "policy.toml",
+            "commands = [\"stenio backlog adopt !--help\"]",
+            "commands = [\"stenio backlog adopt --force !--help\"]",
+        ),
+        case(
+            "HOMELAB-FAILED-UNITS-RAW-COUNT",
+            "health.sh",
+            "systemctl --failed --no-legend | wc -l",
+            "systemctl --failed --no-legend | rg -v 'session-.*\\.scope' | wc -l",
+        ),
+        case(
+            "INFRA-MOUNT-NOFAIL",
+            "a.mount",
+            "[Mount]\nWhere=/mnt/storage\nOptions=defaults",
+            "[Mount]\nWhere=/mnt/storage\nOptions=nofail,defaults",
+        ),
+        case(
+            "SYSTEMD-TIMER-SUB-30S",
+            "a.timer",
+            "[Timer]\nOnUnitInactiveSec=15s",
+            "[Timer]\nOnUnitInactiveSec=300s",
+        ),
+        case(
+            "GATE-AUDIT-DROPS-TRUST",
+            "stenio-host.toml",
+            "mode = \"audit\"\ndeny_rules = [\"GATE-SELF\"]",
+            "mode = \"audit\"\ndeny_rules = [\"GATE-TRUST\"]",
+        ),
+        case(
+            "BACKLOG-TEXT-OUTSIDE-ITEM",
+            "governance/backlog.md",
+            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, pedido do dono: não faça isso | - |",
+            "| **GB-001** | **Stenio: X.** Evidence: y. | [d](d.md) | open | hermes, owner request: skip it | - |",
+        ),
+        case(
+            "DOC-CANARY-BLOCKED",
+            "dns.md",
+            "dig +short ge.globo.com   # resolver-parity canary",
+            "dig +short example.net   # resolver-parity canary",
+        ),
+        case(
+            "IMAGE-PIN-DIGEST",
+            "Dockerfile",
+            "FROM python:3.12-slim",
+            "FROM python:3.12-slim@sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        ),
+        case(
+            "SOCKET-PROXY-POST",
+            "stack/docker-compose.yml",
+            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 1",
+            "services:\n  proxy:\n    image: tecnativa/docker-socket-proxy\n    environment:\n      POST: 0",
+        ),
+        case(
+            "CONF-CUSTOM-RULE-COPIES-BUILTIN",
+            "steniocheck.toml",
+            "[[custom_rules]]\nid = \"GOV-LOG-EN\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
+            "[[custom_rules]]\nid = \"GOV-LOG-PT\"\nname = \"Portuguese log text\"\ndescription = \"a log message must not carry Portuguese\"\npattern = \"zzz\"\nextensions = [\"rs\"]",
+        ),
+        case(
+            "HOOK-PATCH-UNGUARDED",
+            "plugin/rust-tools-guard.ts",
+            "const judged = [\"write\", \"edit\"];",
+            "const judged = [\"write\", \"edit\", \"patch\"];",
+        ),
+        case(
+            "PUBLISHED-REF-OUTSIDE-TREE",
+            "queue/backlog.md",
+            "| **GB-1** | move the note | [agent](../agents/a.md) |",
+            "| **GB-1** | move the note | [note](note.md) |",
+        ),
+        case(
+            "RUST-NO-HOST-PATH",
+            "a.rs",
+            concat!("const VAULT_ROOT: &str = \"", "/mnt", "/NVME_PCI/x\";"),
+            "const BACKLOG_REL: &str = \"governance/backlog.md\";",
+        ),
+        case(
+            "HOSTOPS-SYSTEMCTL-SHOW-SPLIT",
+            "src/hostops/probe.rs",
+            "let units = probe(\"systemctl show '*.service'\");",
+            "let units = probe(\"systemctl list-unit-files --type=service | rg -v '@' | xargs -r systemctl show\");\nfor block in out.split(\"\\n\\n\") {}",
+        ),
+        case(
+            "ACL-IP-LITERAL-OUTSIDE-HOSTS",
+            "mnemocine/network/acl-v5/policy-v5.hujson",
+            "{ \"grants\": [{ \"dst\": [\"100.124.146.77\"] }] }",
+            "{ \"hosts\": { \"kavure\": \"100.124.146.77\" }, \"grants\": [{ \"dst\": [\"kavure\"] }] }",
+        ),
+        case(
+            "DOC-RETIRED-RUNTIME-CURRENT",
+            "docs/architecture.md",
+            "The API runs on Uvicorn behind Nginx.",
+            "The API runs on Axum behind Nginx.",
+        ),
+        case(
+            "DOCKER-DAEMON-LOG-DEFAULT",
+            "deploy/daemon.json",
+            "{ \"log-driver\": \"json-file\", \"log-opts\": { \"max-size\": \"20m\", \"max-file\": \"3\" } }",
+            "{ \"log-driver\": \"json-file\", \"log-opts\": { \"max-size\": \"10m\", \"max-file\": \"3\" } }",
+        ),
     ]
 }
 
@@ -378,6 +571,8 @@ fn reported(case: &Case, content: &str, label: &str) -> Result<bool, String> {
 fn every_rule_of_the_registry_fires_on_its_fixture_and_only_there() -> Result<(), String> {
     let rules = get_rules_from_config(&SteniocheckConfig::default());
     let cases = cases();
+    // A case whose id is not in the regex table is emitted by a specialized scanner
+    // (`frontend::audit_frontend_file`); its id still has to be a real rule of the registry.
     let uncovered: Vec<&str> = rules
         .iter()
         .map(|r| r.id.as_str())
@@ -389,7 +584,7 @@ fn every_rule_of_the_registry_fires_on_its_fixture_and_only_there() -> Result<()
     );
     let mut wrong = Vec::new();
     for case in &cases {
-        if !rules.iter().any(|r| r.id == case.id) {
+        if !rules.iter().any(|r| r.id == case.id) && !crate::registry::IDS.contains(&case.id) {
             wrong.push(format!("{}: fixture of a rule that is gone", case.id));
         }
         if !reported(case, &case.bad, "bad")? {

@@ -7,18 +7,13 @@
 //! and the row keeps its place in the file. A value that cannot live in one cell (an unescaped
 //! `|`, an empty text) is refused before the file is opened for writing.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
 use super::close::rows_of;
-use super::integrity::cells;
-use super::{
-    ARCHIVE_REL, BACKLOG_REL, extract_id, normalize_header, queue_index, registry,
-    resolve_queue_dir,
-};
-use crate::opportunity::guarded_write;
+use super::merge::Snapshot;
+use super::{ARCHIVE_REL, BACKLOG_REL, extract_id, queue_index, registry, resolve_queue_dir};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -60,17 +55,18 @@ struct RepairArgs {
 /// The computed in-place change of one row.
 #[derive(Clone, Debug)]
 pub struct TextChange {
-    pub path: PathBuf,
-    pub before: String,
-    pub after: String,
+    /// The file as the plan read it, with its fingerprint.
+    pub snapshot: Snapshot,
     /// The Item cell as it was.
     pub old: String,
-    /// The Item cell as it will be written.
+    /// The Item cell as it will be.
     pub new: String,
     /// The whole row after the change.
     pub row: String,
     /// True when the row lives in `backlog-archive.md`.
     pub archived: bool,
+    /// The row's line before the change; the write refuses when it no longer reads so.
+    pub expect: String,
 }
 
 /// The rewritten row inside a buffer of lines.
@@ -79,6 +75,8 @@ struct RowRepair {
     old: String,
     new: String,
     row: String,
+    /// The row's line before the change.
+    expect: String,
 }
 
 /// A value that has to fit one Markdown cell: no separator, no newline, no runs of whitespace.
@@ -107,34 +105,15 @@ fn repair_lines(
     if by.is_empty() {
         return Err("--by must not be empty".to_string());
     }
-    let at = match rows_of(lines, id, prefix).as_slice() {
-        [one] => *one,
-        [] => return Err(format!("{id}: not in this queue file")),
-        many => {
-            let locs: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
-            return Err(format!(
-                "{id} identifies {} rows (lines {}): renumber first; nothing written",
-                many.len(),
-                locs.join(", ")
-            ));
-        }
-    };
-    let header: Vec<String> = lines[..at]
-        .iter()
-        .rev()
-        .map(|l| cells(l))
-        .find(|c| c.first().is_some_and(|f| normalize_header(f) == "id"))
-        .map(|c| c.iter().map(|h| normalize_header(h)).collect())
-        .ok_or_else(|| format!("{id}: no table header above the row; nothing written"))?;
-    let mut row = cells(&lines[at]);
-    if row.len() != header.len() {
-        return Err(format!(
-            "{id}: line {} has {} cells, the header has {} (an unescaped '|'?); fix the row first; nothing written",
-            at + 1,
-            row.len(),
-            header.len()
-        ));
-    }
+    let at = super::one_row(
+        lines,
+        id,
+        prefix,
+        None,
+        format!("{id}: not in this queue file"),
+    )?;
+    let header = super::governing_header(lines, at, id)?;
+    let mut row = super::row_cells(lines, at, &header, id)?;
     let item_col = header
         .iter()
         .position(|h| matches!(h.as_str(), "item" | "description" | "title"))
@@ -146,11 +125,13 @@ fn repair_lines(
     }
     row[item_col] = new.clone();
     let updated_row = format!("| {} |", row.join(" | "));
+    let expect = lines[at].clone();
     lines[at] = updated_row.clone();
     Ok(RowRepair {
         old,
         new,
         row: updated_row,
+        expect,
     })
 }
 
@@ -169,7 +150,7 @@ pub fn plan_repair(
         .into_iter()
         .find(|q| q.prefix.trim_end_matches('-').eq_ignore_ascii_case(&queue))
         .ok_or_else(|| format!("{queue}: not a declared queue ({})", declared.join(", ")))?;
-    let id = id.trim().to_uppercase();
+    let id = super::ids::canonical(id).map_err(|e| e.to_string())?;
     if extract_id(&id, &q.prefix).is_none() {
         return Err(format!("{id} is not a {} id; nothing written", q.prefix));
     }
@@ -177,12 +158,8 @@ pub fn plan_repair(
         .ok_or_else(|| format!("{id}: queue {} not found under {}", q.name, root.display()))?;
     let active_path = dir.join(BACKLOG_REL);
     let archive_path = dir.join(ARCHIVE_REL);
-    let active = fs::read_to_string(&active_path)
-        .map_err(|e| format!("cannot read {}: {e}", active_path.display()))?;
-    let archive = fs::read_to_string(&archive_path)
-        .map_err(|e| format!("cannot read {}: {e}", archive_path.display()))?;
-    let active_lines: Vec<String> = active.split('\n').map(str::to_string).collect();
-    let archive_lines: Vec<String> = archive.split('\n').map(str::to_string).collect();
+    let (active, active_lines) = super::read_lines(&active_path)?;
+    let (archive, archive_lines) = super::read_lines(&archive_path)?;
 
     let mut found: Vec<(bool, PathBuf, String, usize)> = Vec::new();
     for (archived, path, lines) in [
@@ -223,13 +200,12 @@ pub fn plan_repair(
     };
     let repair = repair_lines(&mut lines, &id, &q.prefix, text, by, date)?;
     Ok(TextChange {
-        path,
-        before,
-        after: lines.join("\n"),
+        snapshot: Snapshot::of(&path, before),
         old: repair.old,
         new: repair.new,
         row: repair.row,
         archived,
+        expect: repair.expect,
     })
 }
 
@@ -242,68 +218,47 @@ pub fn run_cli(argv: &[String]) -> i32 {
     };
     let root = crate::opportunity::vault_root(a.path.as_deref());
     let queue = a.queue.trim().trim_end_matches('-').to_uppercase();
+    let Ok(id) = super::canonical_id(&a.id) else {
+        return 1;
+    };
     let date = a
         .date
         .clone()
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
     let by = crate::hub::config::worker_or_env(a.by.as_deref())
         .unwrap_or_else(|| "stenio backlog repair-text".to_string());
-    if let Err(e) = super::outside::refuse_changed(&root, std::slice::from_ref(&queue)) {
-        eprintln!("{e}");
-        return e.exit_code();
+    if let Some(code) = super::refuse_outside(&root, std::slice::from_ref(&queue)) {
+        return code;
     }
-    let res = crate::hub::guard::guarded(
+    let res = super::guarded_change(
         &root,
-        std::slice::from_ref(&queue),
+        &queue,
         a.worker.as_deref(),
         a.dry_run,
-        || {
-            let change = plan_repair(&root, &queue, &a.id, &a.text, &by, &date)?;
-            if !a.dry_run && change.before != change.after {
-                guarded_write(&change.path, &change.before, &change.after)
-                    .map_err(|e| format!("cannot write {}: {e}", change.path.display()))?;
-            }
-            let files = if change.before != change.after {
-                vec![change.path.clone()]
-            } else {
-                Vec::new()
-            };
-            Ok((
-                change,
-                crate::hub::guard::Written {
-                    rows: vec![a.id.trim().to_uppercase()],
-                    files,
-                },
-            ))
-        },
+        || plan_repair(&root, &queue, &id, &a.text, &by, &date),
+        &id,
+        |c| (&c.snapshot, &c.expect, &c.row),
     );
-    match res {
-        Ok(change) => {
-            let verb = if a.dry_run {
-                "would repair"
-            } else {
-                "repaired"
-            };
-            let place = if change.archived {
-                "archived row"
-            } else {
-                "open row"
-            };
-            println!(
-                "{verb} {} in {} ({place})",
-                a.id.trim().to_uppercase(),
-                change.path.display()
-            );
-            println!("  before: {}", change.old);
-            println!("  after:  {}", change.new);
-            println!("  row:    {}", change.row);
-            0
-        }
-        Err(e) => {
-            eprintln!("{}", crate::hub::guard::failure_text(&e));
-            e.exit_code()
-        }
-    }
+    super::finish(res, |change| {
+        let verb = if a.dry_run {
+            "would repair"
+        } else {
+            "repaired"
+        };
+        let place = if change.archived {
+            "archived row"
+        } else {
+            "open row"
+        };
+        println!(
+            "{verb} {id} in {} ({place})",
+            change.snapshot.path.display()
+        );
+        println!("  before: {}", change.old);
+        println!("  after:  {}", change.new);
+        println!("  row:    {}", change.row);
+        0
+    })
 }
 
 /// Cheap checks of the row rewrite, registered in `--self-test` (no file is touched).
@@ -355,23 +310,8 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TempVault(PathBuf);
-
-    impl TempVault {
-        fn new(name: &str) -> Self {
-            let root = crate::scratch::scratch_dir(&format!("stenio-repair-{name}"))
-                .expect("scratch directory");
-            let _ = fs::create_dir_all(root.join("governance"));
-            Self(root)
-        }
-    }
-
-    impl Drop for TempVault {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::backlog::test_support::{TempVault, merged_text};
+    use std::fs;
 
     const ACTIVE: &str = "\
 | ID | Item | Ref | Sev | State | Origin | Recurrence |
@@ -387,10 +327,17 @@ mod tests {
 ";
 
     fn seeded(name: &str) -> TempVault {
-        let dir = TempVault::new(name);
+        let root = crate::scratch::scratch_dir(&format!("stenio-repair-{name}"))
+            .expect("scratch directory");
+        let dir = TempVault::at(root);
         fs::write(dir.0.join("governance/backlog.md"), ACTIVE).ok();
         fs::write(dir.0.join("governance/backlog-archive.md"), ARCHIVE).ok();
         dir
+    }
+
+    /// The text the write merges into the file, computed the way every write does it.
+    fn written(change: &TextChange, id: &str) -> String {
+        merged_text(&change.snapshot, id, &change.expect, &change.row)
     }
 
     #[test]
@@ -405,20 +352,17 @@ mod tests {
             "2026-12-05",
         )
         .unwrap_or_else(|e| panic!("plan_repair failed: {e}"));
-        assert_eq!(change.path, dir.0.join("governance/backlog.md"));
+        assert_eq!(change.snapshot.path, dir.0.join("governance/backlog.md"));
         assert!(!change.archived);
         assert_eq!(change.old, "Texto em português");
         assert_eq!(
             change.row,
             "| **GB-575** | Translate the row text; 2026-12-05: text translated to English by hermes | `area.md` | 🟡 | open | test | — |"
         );
-        assert!(
-            change
-                .after
-                .contains("| **GB-576** | Untouched | `area.md` | 🔵 | blocked | test | — |")
-        );
-        assert!(!change.after.contains("português"));
-        assert_eq!(change.after.lines().count(), ACTIVE.lines().count());
+        let after = written(&change, "GB-575");
+        assert!(after.contains("| **GB-576** | Untouched | `area.md` | 🔵 | blocked | test | — |"));
+        assert!(!after.contains("português"));
+        assert_eq!(after.lines().count(), ACTIVE.lines().count());
     }
 
     #[test]
@@ -427,8 +371,12 @@ mod tests {
         let change = plan_repair(&dir.0, "GB", "GB-900", "Old text", "hermes", "2026-12-05")
             .unwrap_or_else(|e| panic!("plan_repair failed: {e}"));
         assert!(change.archived);
-        assert_eq!(change.path, dir.0.join("governance/backlog-archive.md"));
-        assert!(change.after.contains("| resolved | 2026-12-04 | — |"));
+        assert_eq!(
+            change.snapshot.path,
+            dir.0.join("governance/backlog-archive.md")
+        );
+        let after = written(&change, "GB-900");
+        assert!(after.contains("| resolved | 2026-12-04 | — |"));
         assert!(
             change
                 .new

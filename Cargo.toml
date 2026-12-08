@@ -1,6 +1,6 @@
 [package]
 name = "stenio-sentinel"
-version = "5.10.1"
+version = "5.11.0"
 edition = "2024"
 description = "Sub-millisecond static governance engine, anti-bypass quality gate, and architectural integrity sentinel for AI coding agents written in Rust 2024."
 license = "AGPL-3.0-only"
@@ -54,8 +54,20 @@ base64 = "0.22"
 # trait in scope to sign raw bytes the way OpenSSH does.
 signature = "3"
 
+# Local builds and every PR: parallelism first. One codegen unit serialises LLVM
+# on the whole crate and pays a thin-LTO pass on every touch — 4m35s measured on a
+# 12-thread machine for a one-file edit. 16 units keeps the cores busy and skips LTO.
 [profile.release]
 opt-level = 3
+lto = false
+codegen-units = 16
+strip = true
+panic = "abort"
+
+# What ships: tagged releases (`release.yml`) and the container image. Same shape
+# as the old release profile, so the published artefact does not change.
+[profile.dist]
+inherits = "release"
 lto = "thin"
 codegen-units = 1
 strip = true

@@ -40,6 +40,7 @@ pub mod receipt;
 pub mod remote;
 pub mod resource;
 pub mod route;
+mod schema;
 mod selftest;
 pub mod server;
 pub mod signers;
@@ -47,6 +48,7 @@ pub mod skill;
 pub mod spec;
 pub mod store;
 pub mod view;
+pub mod wave_report;
 
 use serde_json::{Map, Value, json};
 

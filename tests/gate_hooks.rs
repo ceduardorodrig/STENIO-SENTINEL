@@ -13,6 +13,10 @@ struct Home(PathBuf);
 impl Home {
     fn new(label: &str) -> Home {
         let dir = scratch::scratch_dir(&format!("stenio-gt-{label}")).expect("scratch directory");
+        // The tests in this file pin the declared refusals; the default mode is audit.
+        let config = dir.join(".config/stenio");
+        std::fs::create_dir_all(&config).expect("config folder");
+        std::fs::write(config.join("gate.toml"), "mode = \"enforce\"\n").expect("gate mode");
         Home(dir)
     }
 
@@ -242,7 +246,11 @@ fn a_small_host_gets_no_unbounded_journal_read() {
     let home = Home::new("small");
     let config = home.0.join(".config/stenio");
     std::fs::create_dir_all(&config).expect("config folder");
-    std::fs::write(config.join("gate.toml"), "small_hosts = [\"tiny\"]\n").expect("config");
+    std::fs::write(
+        config.join("gate.toml"),
+        "mode = \"enforce\"\nsmall_hosts = [\"tiny\"]\n",
+    )
+    .expect("config");
     let run = |command: &str| {
         let payload = format!(
             r#"{{"tool_name":"Bash","tool_input":{{"command":"{command}"}},"session_id":"s1"}}"#

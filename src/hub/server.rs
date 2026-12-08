@@ -30,6 +30,7 @@ use super::{
     HubError, HubResult, audit, gate_audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt,
     spec, view,
 };
+use crate::backlog::drift;
 
 /// How long the queue write claim of one engine write lasts if its end never arrives.
 const WRITE_LEASE_MS: i64 = 120_000;
@@ -335,17 +336,31 @@ fn sample_window(args: &Map<String, Value>) -> Option<quota::Window> {
     })
 }
 
-/// One operation of an authenticated client on the ledger at `db`.
+/// One operation of an authenticated client on the ledger at `db`, judging owner grants
+/// against the host's signer file. Unit tests call this one; the server calls
+/// `dispatch_with_trust` with the trust it serves.
+#[cfg(test)]
 pub fn dispatch(
     db: &Path,
     client: &Client,
     op: &str,
+    args: Map<String, Value>,
+) -> HubResult<Value> {
+    dispatch_with_trust(db, client, op, args, &Trust::system())
+}
+
+/// The same operation, judging owner grants against a signer file the caller names.
+pub fn dispatch_with_trust(
+    db: &Path,
+    client: &Client,
+    op: &str,
     mut args: Map<String, Value>,
+    trust: &Trust,
 ) -> HubResult<Value> {
     let mut cfg = Config::load()?;
     // Quota sources are read by the clients, with their own credentials.
     cfg.quota.source.clear();
-    let mut store = Store::open(db)?;
+    let mut store = Store::open_trusting(db, trust.clone())?;
     // A write claim made by an unjoined writer is named after the client.
     let writer_of = |store: &mut Store, args: &Map<String, Value>| -> HubResult<String> {
         match text(args, "worker") {
@@ -377,6 +392,17 @@ pub fn dispatch(
         }
         "queue_history" => {
             return store.read(|c| Ok(json!({"ok": true, "events": guard::recorded_writes(c)?})));
+        }
+        "queue_adopts" => {
+            return store.read(|c| {
+                Ok(json!({"ok": true,
+                    "events": crate::backlog::outside::records(c)?}))
+            });
+        }
+        // The facts `stenio backlog drift` compares with the queue files of the client. Read-only
+        // and computed on the ledger that holds them, so a client never needs the database file.
+        "queue_drift" => {
+            return store.read(|c| Ok(json!({"ok": true, "facts": drift::facts(c)?.to_json()})));
         }
         "queue_check" => {
             ledger::sweep_now(&mut store)?;
@@ -548,7 +574,13 @@ pub fn dispatch(
                 .read(|c| ledger::claims(c, "WHERE released IS NULL AND resource = ?1", [&name]))?;
             let now = now_ms();
             let holder = live.iter().find(|c| c.live(now)).map(|c| c.holder.clone());
-            return Ok(json!({"ok": true, "holder": holder}));
+            // A row handed back as `done` answers with the hand-back it waits under: a worker
+            // that does not hold it may still record the receipt that reviews it.
+            let review = match name.strip_prefix("row:") {
+                Some(row) => store.read(|c| ledger::review_basis(c, row))?,
+                None => None,
+            };
+            return Ok(json!({"ok": true, "holder": holder, "review": review}));
         }
         "quota_need" => {
             let worker = required(&args, "worker")?;
@@ -729,15 +761,13 @@ struct Server {
     db: PathBuf,
     clients: PathBuf,
     hosts: Vec<String>,
+    /// The signer file this server verifies owner grants against.
+    trust: Trust,
 }
 
-/// The `Host` header without its port, keeping the brackets of an IPv6 literal.
-pub(super) fn host_name(value: &str) -> &str {
-    if value.starts_with('[') {
-        return value.find(']').map_or(value, |end| &value[..=end]);
-    }
-    value.rsplit_once(':').map_or(value, |(name, _)| name)
-}
+/// The `Host` header without its port, keeping the brackets of an IPv6 literal: one reading of the
+/// header for the whole engine, so the ledger server and the MCP HTTP policy cannot disagree.
+pub(super) use crate::mcp_http_policy::host_name;
 
 fn reject(status: StatusCode, why: &str) -> Response {
     (status, why.to_string()).into_response()
@@ -799,8 +829,9 @@ async fn operate(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
         return reject(StatusCode::BAD_REQUEST, "expected {op, args}");
     };
     let db = server.db.clone();
+    let trust = server.trust.clone();
     let done = tokio::task::spawn_blocking(move || {
-        let outcome = dispatch(&db, &client, &request.op, request.args);
+        let outcome = dispatch_with_trust(&db, &client, &request.op, request.args, &trust);
         match outcome {
             Ok(body) => json!({"exit": 0, "body": body}),
             Err(e) => json!({"exit": e.exit_code(), "body": e.to_json()}),
@@ -813,17 +844,19 @@ async fn operate(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     }
 }
 
-/// Serves the ledger at `db` until the process is stopped.
-pub fn serve(
+/// Serves the ledger at `db` until the process is stopped, verifying owner grants against a
+/// signer file the caller names.
+pub fn serve_with_trust(
     db: PathBuf,
     clients: PathBuf,
     bind: IpAddr,
     port: u16,
     hosts: &[String],
+    trust: Trust,
 ) -> HubResult<()> {
     // Both must be usable before the port opens.
     let known = read_clients(&clients)?;
-    Store::open(&db)?;
+    Store::open_trusting(&db, trust.clone())?;
     let mut allowed: Vec<String> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
     allowed.extend(["localhost", "127.0.0.1", "[::1]"].map(String::from));
     if !bind.is_unspecified() {
@@ -833,11 +866,12 @@ pub fn serve(
         });
     }
     // The approval page answers only when the signer file declares it.
-    let page = approve::Page::new(db.clone(), allowed.clone(), Trust::system());
+    let page = approve::Page::new(db.clone(), allowed.clone(), trust.clone());
     let server = Arc::new(Server {
         db,
         clients,
         hosts: allowed,
+        trust,
     });
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))

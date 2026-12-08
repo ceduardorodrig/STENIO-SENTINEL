@@ -43,6 +43,15 @@ pub fn present_queues(root: &Path) -> Vec<QueueFiles> {
         .collect()
 }
 
+/// [`present_queues`], limited to `wanted` (a prefix without the dash) when one is given. Every
+/// caller that reads one queue at a time asks here, so the filter exists once.
+pub fn present_for(root: &Path, wanted: Option<&str>) -> Vec<QueueFiles> {
+    present_queues(root)
+        .into_iter()
+        .filter(|q| wanted.is_none_or(|wanted| wanted == q.prefix))
+        .collect()
+}
+
 /// Directories under `root` that are mirrored to a public repository.
 pub fn published_dirs(root: &Path) -> Vec<PathBuf> {
     super::registry()

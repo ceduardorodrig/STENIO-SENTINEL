@@ -46,6 +46,18 @@ pub enum Severity {
     Warning,
 }
 
+/// The class a rule id declares: the segment before the first `-` (`LANG`, `ARCH`, `SEC`, …).
+///
+/// Every rule id in `registry::IDS` carries one, so a consumer groups findings without parsing
+/// names, and the JSON of a finding states its class instead of `null` (GB-704). An id without a
+/// dash is its own class: never an empty string, which would read as "no class".
+pub fn class_of(rule_id: &str) -> &str {
+    match rule_id.split_once('-') {
+        Some((class, _)) if !class.is_empty() => class,
+        _ => rule_id,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Rule {
     pub id: String,
@@ -172,6 +184,24 @@ impl Rule {
             }
         }
         self.file_extensions.iter().any(|e| e == ext)
+    }
+    /// Limits the rule to files whose path contains one of these fragments (e.g. `Dockerfile`).
+    pub fn only_in(mut self, fragments: &[&str]) -> Self {
+        self.path_includes = fragments.iter().map(|f| f.to_string()).collect();
+        self
+    }
+    /// Inverts the rule: the file must contain the pattern, and is reported at line 1 when it
+    /// does not. `must_match` was reachable only from `steniocheck.toml` custom rules before.
+    pub fn must_contain(mut self) -> Self {
+        self.must_match = true;
+        self
+    }
+    /// Reports only inside a file that also matches `context`; elsewhere the rule is silent.
+    /// (Different from `with_context`, which keeps a weaker severity outside the context.)
+    pub fn only_within(mut self, context: &str) -> Self {
+        self.requires_pattern = Some(context.to_string());
+        self.severity_without_requires = None;
+        self
     }
 }
 
@@ -600,77 +630,13 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Isolate responsibilities: develop product features in sumaenimahub/ and governance sentinel engine changes in governance/stenio in separate tasks and commits."),
     ));
 
-    // ── 21. Frontend & GPU: Zero-Repaint in 3D Animations & Hovers ─────────
-    rules.push(Rule::new(
-        "PERF-GPU-ZERO-REPAINT",
-        "frontend",
-        Severity::Warning,
-        "Paint Transition in 3D Container / Hover",
-        "Transitions on 'box-shadow', 'backdrop-filter', or 'background-color' force expensive GPU repaints every frame.",
-        r"(?m)(transition:.*(box-shadow|backdrop-filter)|magic-card-tilt-container.*transition-(colors|all))",
-        &["css", "tsx"],
-        Some("Animate opacity (0 -> 1) on an isolated ::after pseudo-element on the GPU Compositor instead of transitioning shadows or filters."),
-    ));
-
-    // ── 22. Frontend & GPU: Prohibition of Layout Thrashing in Events ──────
-    rules.push(Rule::new(
-        "PERF-NO-LAYOUT-THRASH",
-        "frontend",
-        Severity::Warning,
-        "Layout Thrashing in Event Handlers",
-        "Synchronous geometry queries (getBoundingClientRect / offset*) in mouse handlers trigger forced synchronous reflows at 1000Hz.",
-        r"\.getBoundingClientRect\(\)",
-        &["ts", "tsx"],
-        Some("Cache client rects in a useRef on onMouseEnter or buffer coordinates and process on requestAnimationFrame ticks."),
-    ));
-
-    // ── 23. Frontend & GPU: Arandu Card Grid Containment (.card-cell) ──────
-    rules.push(Rule::new(
-        "PERF-GPU-CONTAINMENT",
-        "frontend",
-        Severity::Warning,
-        "Card Grid Missing CSS Containment",
-        "Dense card grids with 3D tilt/hover require CSS containment (.card-cell) to prevent layout invalidation of sibling cards.",
-        r"<MagicCard",
-        &["tsx"],
-        Some("Wrap each MagicCard in a container: <div className=\"card-cell\"><MagicCard ... /></div>."),
-    ));
-
-    // ── 24. Frontend & GPU: will-change Restricted to Interactive States ───
-    rules.push(Rule::new(
-        "PERF-GPU-WILL-CHANGE",
-        "frontend",
-        Severity::Warning,
-        "Static will-change at Rest",
-        "Static 'will-change' consumes persistent GPU textures at rest. Restrict strictly to :hover / interaction selectors.",
-        r"will-change:\s*(transform|opacity)",
-        &["css"],
-        Some("Apply 'will-change: transform' strictly under interactive selectors (:hover, .is-hovered) and release at rest."),
-    ));
-
-    // ── 25. Frontend: Decoupling Network Calls from Pages ──────────────────
-    rules.push(Rule::new(
-        "FRONT-MODULAR-HOOKS",
-        "frontend",
-        Severity::Warning,
-        "Direct Network Invocation in Page Layer",
-        "Pages are pure layout orchestrators (<400 lines). Direct API or WebSocket calls violate architectural decoupling.",
-        r"(fetch\(|axios\.|new WebSocket\()",
-        &["tsx"],
-        Some("Extract API calls and mutation logic into a Custom Hook in 'src/features/<domain>/hooks/'."),
-    ));
-
-    // ── 26. Frontend: Prohibition of Silenced Errors without Visual Feedback
-    rules.push(Rule::new(
-        "FRONT-FEEDBACK-ON-ERROR",
-        "frontend",
-        Severity::Warning,
-        "UI Error without Visual Feedback",
-        "Catch blocks that only log to console leave users without visual feedback when an action fails.",
-        r"console\.(error|warn)\(",
-        &["tsx", "ts"],
-        Some("Add notification via toast.error('Message') or update component error state for visual feedback."),
-    ));
+    // ── 21-26. Frontend & GPU rules: one implementation, in `frontend.rs` ──
+    // PERF-GPU-ZERO-REPAINT, PERF-NO-LAYOUT-THRASH, PERF-GPU-CONTAINMENT,
+    // PERF-GPU-WILL-CHANGE, FRONT-MODULAR-HOOKS and FRONT-FEEDBACK-ON-ERROR are
+    // context-aware detectors (path, cache ref, containment wrapper, hover scope, visual
+    // feedback) that this regex table cannot express. They are emitted by
+    // `frontend::audit_frontend_file`; a second regex copy here reported each finding
+    // twice with a different predicate, so the copy was removed.
 
     // ── 27. Frontend: Prohibition of Hardcoded Localhost URLs ─────────────
     rules.push(Rule::new(
@@ -716,6 +682,25 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
                 .unwrap_or_default(),
         ),
     );
+
+    // ── 29.1 Host: udev rule that grants write access to everyone (GB-427) ──
+    // A MODE whose other-write bit is set (`0666`, `0777`, `666`) lets any local user write the
+    // device node. Rules shipped by a package are excluded: the package owns its own mode, and
+    // rewriting it in the mirror changes nothing on the device.
+    let mut udev = Rule::new(
+        "INFRA-UDEV-WORLD-WRITABLE",
+        "infra",
+        Severity::Error,
+        "udev Rule World-Writable Device Mode",
+        "A udev rule outside the package directories grants the other (world) write bit through MODE, so every local user can write the device node (GB-427).",
+        r#"(?im)\bMODE\s*(?::|\+=|=)\s*"?0?[0-7]{2}[67]\b"?"#,
+        &["rules"],
+        Some(
+            "Grant the group, not everyone: `MODE=\"0660\", GROUP=\"plugdev\"`; a mode shipped by a package belongs to the package.",
+        ),
+    );
+    udev.path_excludes = vec!["lib/udev/rules.d/".to_string()];
+    rules.push(udev);
 
     // ── 30. Rust: Prohibition of Unbounded Asynchronous Channels ───────────
     rules.push(Rule::new(
@@ -801,7 +786,483 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
         Some("Rename directory to lowercase kebab-case (e.g. sumaenima-hub, stirps-petri)."),
     ));
 
-    // ── 37. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
+    // ── 37. Governance: Shell Redirection into a Protected Instruction File ──
+    rules.push(Rule::new(
+        "GATE-PROTECTED-SHELL-WRITE",
+        "gov",
+        Severity::Error,
+        "Shell Redirection into a Protected Instruction File",
+        "A shell redirection or `tee` that writes AGENTS.md, SOUL.md, CLAUDE.md or GEMINI.md bypasses the approval guard the file tools honour (GB-560): the same content reaches the instruction file with no consent and no audit line.",
+        r"(?m)(?:>>?|\btee\s+(?:-a\s+)?)\s*[^\s|;&]*\b(?:AGENTS|SOUL|CLAUDE|GEMINI)\.md\b",
+        &["sh", "bash"],
+        Some("Write the instruction file with the file tool, so the approval guard and the audit see the change, and keep the note in the commit message instead."),
+    ));
+
+    // ── 38. Observability: Publisher Discards the Response Body Read ─────────
+    rules.push(Rule::new(
+        "NTFY-PUBLISHER-READ-DISCARDED",
+        "infra",
+        Severity::Warning,
+        "Publisher Discards the Response Body Read Error",
+        "`let _ = ...read_to_end(...)` throws away the transport error, so 'the server did not answer' and 'the server answered with an empty body' are reported as the same failure (GB-540); the publisher then blames the wrong side.",
+        r"let\s+_\s*=[^;\n]*read_to_end\(",
+        &["rs"],
+        Some("Bind the result and report it: `let n = body.read_to_end(&mut buf)?;` or log the transport error beside the HTTP status."),
+    ));
+
+    // ── 39. Observability: Publish Whose Result Is Muted ────────────────────
+    rules.push(Rule::new(
+        "NTFY-PUBLISH-MUTED",
+        "infra",
+        Severity::Warning,
+        "ntfy Publish Muted with a Discarded Exit Status",
+        "A publish whose output is discarded and whose exit status is forced to zero reports a delivery it never observed (GB-553): an HTTP 400 or 413 is logged as 'sent'.",
+        r"(?m)^[^\n]*(?:curl|\bxh\b)[^\n]*(?:ntfy|NTFY_)[^\n]*(?:>\s*/dev/null|2>&1)[^\n]*(?:\|\||;|&&|\s)true\b",
+        &["sh", "bash"],
+        Some("Keep the status: request it (`curl -fsS -w '%{http_code}'`, `xh --check-status`), log 'FAILED <code>' and exit non-zero."),
+    ));
+
+    // ── 40. Infrastructure: DoT Forward Zone Without a Certificate Bundle ───
+    rules.push(Rule {
+        must_match: true,
+        requires_pattern: Some(r"forward-tls-upstream:\s*(?:yes|true)|@853".to_string()),
+        ..Rule::new(
+            "DNS-FORWARD-DOT-CERT",
+            "infra",
+            Severity::Error,
+            "DNS-over-TLS Forward Zone Without a Certificate Bundle",
+            "An unbound forward-zone that asks for TLS (`forward-tls-upstream: yes` or `@853`) without `tls-cert-bundle` in the server clause is accepted by unbound-checkconf and fails at runtime with a certificate verify error (GB-565).",
+            r"tls-cert-bundle\s*:",
+            &["conf"],
+            Some("Add `tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt` to the server clause, then restart unbound."),
+        )
+    });
+
+    // ── 41. Observability: Prometheus Rule with a Bare `up` Selector ────────
+    rules.push(Rule::new(
+        "PROM-UP-BROAD-SELECTOR",
+        "infra",
+        Severity::Warning,
+        "Prometheus Alert Rule with a Bare `up` Selector",
+        "`up == 0` with no job or instance matcher is a superset of every scoped `up{job=...}` rule, so demoting the narrower rule changes nothing: the broad one still pages for the same targets (GB-537).",
+        r"(?m)^\s*-?\s*expr:\s*up\s*==\s*0\s*$",
+        &["yml", "yaml"],
+        Some("Scope the broad rule to the targets it owns (`up{job!~\"a|b\"} == 0`) or delete it and keep the per-job rules."),
+    ));
+
+    // ── 42. GB-577..613 batch: five deterministic shapes the fleet kept finding by hand ──
+
+    // GB-607: a documented command substitution cut by the output redaction layer names a path
+    // that no longer exists on disk, so a verifier reads the fix as unapplied.
+    rules.push(Rule::new(
+        "DOC-TRUNCATED-SUBSHELL",
+        "doc",
+        Severity::Error,
+        "Truncated Command Substitution in a Document",
+        "A command substitution carrying an ellipsis is a path the redaction layer cut: the documented command is not the one on disk.",
+        r"\$\([^)\n]*\.\.\.",
+        &["md"],
+        Some("Write the full path inside $(...), read the file with --raw when the output is redacted, and re-verify that it resolves."),
+    ));
+
+    // GB-599: a backup tree exported rw to two or more clients lets any host rewrite the restore
+    // source; each per-host subdirectory must be rw to exactly one client.
+    let mut shared_export = Rule::new(
+        "INFRA-NFS-EXPORT-SHARED-RW",
+        "infra",
+        Severity::Error,
+        "Shared Backup Export Opens Write To Several Clients",
+        "An /etc/exports line grants rw on a backup tree to two or more clients, so any of them can rewrite the restore source.",
+        r"^\s*/mnt/BACKUP\S*\s+(?:\S+\(rw[^)]*\)\s*){2,}",
+        &[""],
+        Some(
+            "Export each per-host backup subdirectory rw to exactly one client and keep the shared trees ro.",
+        ),
+    );
+    shared_export.path_includes = vec!["etc/exports".to_string()];
+    rules.push(shared_export);
+
+    // GB-587: Portuguese prose in a managed host config (a comment or a unit Description) is the
+    // drift the vault gate never sees, because it judges the vault and not /etc.
+    let mut conf_portuguese = Rule::new(
+        "CONF-NO-PORTUGUESE-PROSE",
+        "gov",
+        Severity::Error,
+        "Portuguese Prose in a Managed Host Configuration",
+        "A comment or unit Description in a managed config surface is Portuguese; the fleet reads English (governance/language-policy.md).",
+        r"(?i)^\s*(?:#|Description\s*=).*\b(?:não|nao|configuração|configuracao|arquivo|caminho|servidor|serviço|servico|porta|habilitar|desabilitar|permitir|bloqueado|sempre|quando|depois|antes|através|atras|está|esta|para|uma)\b",
+        &["conf", "service"],
+        Some(
+            "Translate the comment or Description into English; the evidence lives in the unit or drop-in, not in a chat message.",
+        ),
+    );
+    conf_portuguese.path_includes = vec![
+        "/etc/".to_string(),
+        "etc/systemd/".to_string(),
+        "etc/unbound/".to_string(),
+        "etc/config-backup".to_string(),
+    ];
+    rules.push(conf_portuguese);
+
+    // GB-597: a data-source read with stderr silenced turns a failed read into an empty answer,
+    // and the count of zero is reported as fact.
+    rules.push(Rule::new(
+        "SH-SWALLOWED-STDERR-READ",
+        "infra",
+        Severity::Warning,
+        "Data-Source Read Silenced, Empty Read Is Not an Answer",
+        "A command substitution on sqlite3, jq, ssh, fd or cat discards stderr, so a failed read and an empty result are indistinguishable.",
+        r"\$\([^\n]*\b(?:sqlite3|jq|ssh|fd|cat)\b[^\n]*2>\s*/dev/null",
+        &["sh", "bash"],
+        Some("Let stderr through, or test -n \"$var\" before the value feeds a count or a decision."),
+    ));
+
+    // GB-579: an ntfy publish that mutes its own failure tells the timer the alert was delivered.
+    rules.push(Rule::new(
+        "SEC-NTFY-MUTED-PUBLISH",
+        "sec",
+        Severity::Error,
+        "Ntfy Publish Silences Its Own Failure",
+        "A curl/xh publish to ntfy ends in || true, || :, or 2>/dev/null, so a failed delivery is reported as success to the timer.",
+        r"(?i)\b(?:curl|xh)\b[^|\n]*\bntfy\b[^|\n]*(?:\|\|\s*(?:true|:)|2>\s*/dev/null)",
+        &["sh", "bash"],
+        Some("Let the publish fail and bound it with --max-time/--timeout; the unit failure must stay visible."),
+    ));
+
+    // ── 43. Batch pr151: rules the fleet kept finding by hand ──
+
+    // GB-756: a merge conflict cannot land as content.
+    rules.push(Rule::new(
+        "CODE-MERGE-CONFLICT-MARKERS",
+        "gov",
+        Severity::Error,
+        "Merge Conflict Marker Committed",
+        "A line of seven '<', '=' or '>' is a conflict marker: the file was added to the index with the unresolved conflict inside it, so the repository ships a document that renders garbage.",
+        r"(?m)^(<{7}|={7}|>{7})( |$)",
+        &["md", "rs", "ts", "tsx", "js", "py", "sh", "yml", "yaml", "toml", "json"],
+        Some("Resolve the conflict, delete the marker lines and both sides you did not keep, then stage the file again."),
+    ));
+    // GB-764 / GB-758 / GB-762: a temp path whose only uniqueness is the pid collides in a sandbox.
+    rules.push(Rule::new(
+        "RUST-PID-ONLY-TEMP-PATH",
+        "rust",
+        Severity::Warning,
+        "Temporary Path Unique Only By Process Id",
+        "A temp directory or file named from std::process::id() alone is unique per process only where a process has its own pid (GB-758/GB-762): in an agent sandbox every process reports pid 1, two runs share one path and one of them deletes the other's tree.",
+        r#"\.join\(format!\("[^"]*\{\}"\s*,\s*std::process::id\(\)\s*\)"#,
+        &["rs"],
+        Some("Add entropy that is not the pid (a counter, a nonce, the test's own label) or use a crate that creates the exclusive directory for you."),
+    ));
+    // GB-745: a release must fail naming the engine major that has no action track.
+    rules.push(Rule::new(
+        "CI-RELEASE-TRACK-DEFAULT-UNNAMED",
+        "ci",
+        Severity::Error,
+        "Release Track Map Defaults Without Naming The Major",
+        "The release workflow maps the engine major to the action track; a default arm that exits silently makes a new major fail at 'Move major tag', after the binary is published and the number burnt (GB-745).",
+        r"(?m)^\s*\*\)\s*exit\s+[1-9]+\s*;;?\s*$",
+        &["yml", "yaml"],
+        Some("Name the missing major in the default arm: `*) echo \"no action track declared for $major\" >&2; exit 1 ;;`."),
+    ));
+    // GB-771: the deny list must not pre-deny a verb that needs no terminal.
+    rules.push(Rule::new(
+        "GATE-POLICY-DENIES-OWNER-FREE-VERB",
+        "gov",
+        Severity::Warning,
+        "Agent Deny List Refuses An Owner-Free Verb",
+        "`stenio backlog adopt` needs no terminal since PR #137 (README: it records a backlog_adopt event with --why); a GATE-SELF pattern on the bare command refuses an agent shell that changes nothing, and the pattern cannot be satisfied because it matches the command text before the process runs.",
+        r#""stenio backlog adopt !--help""#,
+        &["toml"],
+        Some("Deny only the acceptance of a changed file: `\"stenio backlog adopt --force !--help\"`."),
+    ));
+    // GB-763: counting systemctl --failed raw starts from a floor of dead session scopes.
+    rules.push(Rule::new(
+        "HOMELAB-FAILED-UNITS-RAW-COUNT",
+        "infra",
+        Severity::Warning,
+        "Failed Units Counted Without Excluding Session Scopes",
+        "A pipeline that counts `systemctl --failed` directly mixes dead ssh session-*.scope units with real failures: kuaray answers 42, of which 41 are session scopes, so the one real failure is invisible (GB-763).",
+        r"(?m)^[^\n]*systemctl\s+--failed(?:\s+-[-a-z=0-9]+)*\s*\|\s*(?:wc\s+-l|rg\s+-c)",
+        &["sh"],
+        Some("Filter the transient scopes before counting (`| rg -v 'session-.*\\.scope'`) and print the excluded count, or report through `stenio health`."),
+    ));
+
+    // ── 44. Batch pr153: rules the fleet kept finding by hand ──
+
+    // ── 38. Infrastructure: A Data Mount That Cannot Survive A Dead Disk ────
+    // GB-706: /mnt/storage (sdb1) was unmounted since 2026-11-15, mnt-storage.mount failed
+    // on a dependency and the kernel logged medium errors. A mount unit whose options are
+    // bare `defaults` (or `auto`) makes a dead disk a boot dependency and declares no
+    // degradation. Only the bare-token shape is accused: `nofail,defaults` and
+    // `defaults,nofail` both name the option the rule asks for.
+    rules.push(Rule::new(
+        "INFRA-MOUNT-NOFAIL",
+        "infra",
+        Severity::Error,
+        "Mount Entry Without nofail",
+        "A mount unit whose Options= is exactly `defaults` or `auto` declares no `nofail`: a dead or late disk then blocks the boot and the failure is not contained. GB-706 measured /mnt/storage unmounted for three weeks with systemd-fsck exit 4 and kernel medium errors.",
+        r"(?m)^\s*Options=\s*(?:defaults|auto)\s*$",
+        &["mount"],
+        Some("Add `nofail` to Options= (`Options=nofail,defaults`, or the fstab options column) so a missing disk degrades the mount instead of the boot."),
+    ));
+    // ── 39. Systemd: A Recurring Timer Under Thirty Seconds ────────────────
+    // GB-724: hl-netwatch-metrics.timer ran OnUnitInactiveSec=15s on ybytu (952 MB, 2 vCPU)
+    // and forked six probes 5760 times a day. A recurrent cadence below 30 s is refused with
+    // the value read from the unit; a delay (OnBootSec, OnStartupSec) is not a recurring
+    // cadence and stays silent.
+    rules.push(Rule::new(
+        "SYSTEMD-TIMER-SUB-30S",
+        "infra",
+        Severity::Error,
+        "Recurring Timer Fires Under Thirty Seconds",
+        "A timer whose OnUnitInactiveSec= or OnUnitActiveSec= is below 30 s forks its service thousands of times a day; on a small host the fork+exec storm is the load. GB-724 measured 15 s, 5760 forks/day, on a 952 MB host.",
+        r"(?m)^\s*On(?:UnitInactive|UnitActive)Sec=(?:[1-9]|1[0-9]|2[0-9])s\s*$",
+        &["timer"],
+        Some("Raise the cadence to 30 s or more, or replace the per-run probes with one long-running collector that samples in-process."),
+    ));
+    // ── 40. Gate: Audit Mode Must Keep The Trust Anchor Denied ─────────────
+    // GB-733: the owner made traceability the condition of running any command, and
+    // GATE-TRUST is the only rule whose removal makes the record self-audited. A host policy
+    // that declares `mode = "audit"` is judged: deny_rules must still name GATE-TRUST. A
+    // policy without audit mode is not judged at all (the context keeps the rule silent).
+    let mut audit_mode = Rule::new(
+        "GATE-AUDIT-DROPS-TRUST",
+        "gate",
+        Severity::Error,
+        "Audit Mode Without GATE-TRUST In deny_rules",
+        "A host policy that runs in audit mode must keep GATE-TRUST in deny_rules: audit mode records instead of blocking, so a policy that drops the trust anchor audits itself and proves nothing.",
+        r#"(?m)^\s*deny_rules\s*=\s*\[[^\]]*"GATE-TRUST""#,
+        &["toml"],
+        Some(
+            "Add \"GATE-TRUST\" to deny_rules of the audit-mode host policy, or leave audit mode.",
+        ),
+    );
+    audit_mode.must_match = true;
+    audit_mode.requires_pattern = Some(r#"(?m)^\s*mode\s*=\s*"audit"\s*$"#.to_string());
+    audit_mode.severity_without_requires = None;
+    rules.push(audit_mode);
+    // ── 41. Backlog: Non-English Text Outside The Item Cell ────────────────
+    // GB-722: `backlog repair-text` rewrites the Item cell only, so Portuguese in the Origin
+    // cell keeps a row failing LANG-ENGLISH-REQUIRED after the Item was translated. This rule
+    // names that unreachable half: a queue row whose text after the Item cell carries a
+    // diacritic. It is scoped to the queue files by path.
+    let mut outside_item = Rule::new(
+        "BACKLOG-TEXT-OUTSIDE-ITEM",
+        "backlog",
+        Severity::Warning,
+        "Non-English Text Outside The Item Cell",
+        "A queue row carries accented non-English text after the Item cell, where `stenio backlog repair-text` never writes: the verb translates the Item cell only and the row keeps failing LANG-ENGLISH-REQUIRED.",
+        r"(?m)^\|(?:[^|\n]*\|){3}[^\n]*[ãõáéíóúçÃÕÁÉÍÓÚÇ]",
+        &["md"],
+        Some(
+            "Translate the Origin/Evidence cell by hand, or move the wording the verb can reach into the Item cell.",
+        ),
+    );
+    outside_item.path_includes = vec!["backlog".to_string()];
+    rules.push(outside_item);
+    // ── 42. Documentation: A Parity Canary The Deny Lists Block ────────────
+    // GB-731: three notes named ge.globo.com as the resolver-parity canary while both deny
+    // lists carried it, so the documented check answered 0.0.0.0 and proved nothing.
+    rules.push(Rule::new(
+        "DOC-CANARY-BLOCKED",
+        "doc",
+        Severity::Error,
+        "Documented Canary Is On The Deny Lists",
+        "A document names a domain as a resolver-parity canary while the Pi-hole/AdGuard deny lists carry it, so the documented check answers 0.0.0.0 and proves nothing. GB-731 measured ge.globo.com in three notes.",
+        r"(?i)(?:\bcanary\b[^\n]{0,120}\b[a-z0-9.-]*globo\.com\b|globo\.com[^\n]{0,120}\bcanary\b)",
+        &["md"],
+        Some("Pick a canary domain neither deny list carries, and prove it with `dig` on every resolver before documenting it."),
+    ));
+
+    // ── 45. Batch pr154: rules the fleet kept finding by hand ──
+
+    // ── 37. Infra: a container image pinned by tag alone (GB-331) ──────────
+    // An upstream base tag moved between two builds (local and registry images of one tag held
+    // different framework versions) and a third-party stack image moved under its tag before a
+    // production deploy. A pull that must be reproducible names a digest; the em dash here is
+    // the end of the line, so `image:tag@sha256:…` and `FROM scratch` stay silent.
+    rules.push(
+        Rule::new(
+            "IMAGE-PIN-DIGEST",
+            "infra",
+            Severity::Error,
+            "Container Image Pinned by Tag Without a Digest",
+            "A published tag can be re-pointed at any time. An image named by tag alone gives two builds of the same commit two different runtimes.",
+            r"(?m)^\s*FROM\s+(?:--platform=\S+\s+)?[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+\s*(?:[Aa][Ss]\s+\w+)?\s*$",
+            &["", "dockerfile", "prod"],
+            Some("Name the digest: FROM image:tag@sha256:<64 hex>; `docker buildx imagetools inspect image:tag` prints it."),
+        )
+        .only_in(&["Dockerfile"]),
+    );
+    // ── 38. Infra: a docker socket proxy with POST enabled (GB-323) ────────
+    // Three of five socket proxies ran with POST and CONTAINERS enabled and no authentication —
+    // root over the docker socket, reachable from the tailnet. The rule judges a file that
+    // actually runs the proxy, so a read-only proxy and an unrelated compose stay silent.
+    rules.push(
+        Rule::new(
+            "SOCKET-PROXY-POST",
+            "infra",
+            Severity::Error,
+            "Docker Socket Proxy Allows POST",
+            "A socket proxy with POST=1 hands root-equivalent control of the host to anything that can reach it; it is a write path to every container and volume.",
+            r#"(?m)^\s*POST\s*[:=]\s*["']?(?:1|true)\s*$"#,
+            &["yml", "yaml", "env"],
+            Some("Keep the proxy read-only: POST: 0 and CONTAINERS: 0. A verb enabled for a named consumer is a declared exception, not a default."),
+        )
+        .only_within("docker-socket-proxy"),
+    );
+    // ── 39. Governance: a repository copy of a built-in rule (GB-382) ──────
+    // The GOV-LOG-EN custom rule is a copy in ten repository files in three versions, so a fix
+    // in one repository never reaches the others. The built-in rule is the one definition.
+    rules.push(
+        Rule::new(
+            "CONF-CUSTOM-RULE-COPIES-BUILTIN",
+            "gov",
+            Severity::Error,
+            "Custom Rule Re-declares a Built-in Rule Id",
+            "A steniocheck.toml that declares an id the engine already ships is a drifting copy: it overrides the built-in rule in that repository and nowhere else.",
+            r#"(?m)^\s*id\s*=\s*"GOV-LOG-EN"\s*$"#,
+            &["toml"],
+            Some("Delete the [[rule]] block: GOV-LOG-EN ships with the engine. Change the built-in rule once, in the engine."),
+        )
+        .only_in(&["steniocheck.toml"]),
+    );
+    // ── 40. Governance: the OpenCode guard ignores the patch tool (GB-359) ─
+    // The plugin's tool switch lists write and edit only, so a config clobber made through
+    // `patch` never reaches the clobber guard. The file must name the tool it judges.
+    rules.push(
+        Rule::new(
+            "HOOK-PATCH-UNGUARDED",
+            "gov",
+            Severity::Error,
+            "Guard Plugin Does Not Judge the Patch Tool",
+            "A guard that lists the tools it judges and omits one of them fails open for that tool: the edit lands and no hook sees it.",
+            r"\bpatch\b",
+            &["ts"],
+            Some("Pass every file of a patch to the clobber guard before it is written."),
+        )
+        .only_in(&["rust-tools-guard"])
+        .must_contain(),
+    );
+    // ── 41. Governance: a queue row that leaves its directory (GB-344) ─────
+    // A published queue row pointed at ../agents/ and the vault scan said nothing, while the
+    // published copy reported three errors. A published queue is self-contained or it is red.
+    rules.push(
+        Rule::new(
+            "PUBLISHED-REF-OUTSIDE-TREE",
+            "gov",
+            Severity::Error,
+            "Queue Row Links Outside Its Directory",
+            "A queue row whose link starts with ../ resolves only in the tree it was written in; the published copy ships a broken reference.",
+            r"(?m)^\|\s*[*`]*\*\*[A-Z]{2}-\d+\*\*[*`]*\s*\|.*\]\(\.\./",
+            &["md"],
+            Some("Link inside the queue directory, or move the note with it. A published queue is self-contained."),
+        )
+        .only_in(&["backlog.md"]),
+    );
+
+    // ── 46. Batch pr156: rules the fleet kept finding by hand ──
+
+    // ── 36.1 Rust: Absolute Host Path in a Constant (GB-657) ───────────────
+    // A const naming a vault or data root that hardcodes /mnt, /home or /srv only works on
+    // the machine it was written on. The root is discoverable from the working tree or
+    // receivable as --path, so the literal is a defect, not a default.
+    rules.push(Rule::new(
+        "RUST-NO-HOST-PATH",
+        "rust",
+        Severity::Error,
+        "Absolute Host Path in a Rust Constant",
+        "A const naming a vault or data root must not hardcode an absolute host path (/mnt, /home, /srv); discover it from the tree or receive it as --path.",
+        r#"(?m)^\s*(?:pub\s+)?const\s+[A-Z0-9_]*(?:VAULT|ROOT|DATA)[A-Z0-9_]*\s*:\s*&(?:'static\s+)?str\s*=\s*"(?:/mnt|/home|/srv)/"#,
+        &["rs"],
+        Some("Discover the root from the working tree, or take it from --path / STENIO_VAULT."),
+    ));
+    // ── 36.2 Host operations: systemctl show inventory and block split (GB-659) ──
+    // `systemctl show '*.service'` lists only the units loaded in memory, so a timer-driven
+    // collector between runs disappears. And systemd promises no property order, so a parser
+    // that starts a block on Id= attributes properties to the wrong unit; the blank line
+    // systemd prints after each unit is the only separator.
+    let mut systemctl_split = Rule::new(
+        "HOSTOPS-SYSTEMCTL-SHOW-SPLIT",
+        "infra",
+        Severity::Error,
+        "systemctl show Inventory Glob or Id= Block Split",
+        "`systemctl show '*.service'` lists only loaded units, and its property order is not promised: inventory with list-unit-files and split blocks on the blank line systemd prints, never on Id=.",
+        r#"(?m)(?:systemctl\s+show\s+['"]?\*\.service|(?:split|split_inclusive)\(\s*"Id=")"#,
+        &["rs"],
+        Some(
+            "Inventory with `systemctl list-unit-files --type=service | rg -v '@' | xargs systemctl show`, and split the output on the blank line, not on Id=.",
+        ),
+    );
+    systemctl_split.path_includes = vec!["hostops".to_string()];
+    rules.push(systemctl_split);
+    // ── 36.3 ACL: tailnet IP literal outside the hosts section (GB-692) ────
+    // A grant or test pinned to a 100.64.0.0/10 literal survives a node rebuild with every
+    // assertion green while the ledger path points at the old address. The alias in `hosts`
+    // is the one place a literal belongs (the retired v3/v4 generations are kept as history).
+    let mut acl_literal = Rule::new(
+        "ACL-IP-LITERAL-OUTSIDE-HOSTS",
+        "sec",
+        Severity::Error,
+        "Tailnet IP Literal Outside the hosts Section",
+        "A grant or test must reference a host alias, not a 100.64.0.0/10 literal: a rebuild re-IPs the node and every pinned assertion stays green.",
+        r#"(?m)"(?:src|dst|accept|deny)"\s*:\s*(?:\[\s*)?"100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.\d{1,3}\.\d{1,3}""#,
+        &["hujson"],
+        Some(
+            "Declare the address once in `hosts` and reference its alias in grants[].src/dst and tests[].accept/deny.",
+        ),
+    );
+    acl_literal.path_excludes = vec!["acl-v3".to_string(), "acl-v4".to_string()];
+    rules.push(acl_literal);
+    // ── 36.4 Documents: retired runtime presented as current (GB-694) ──────
+    // A live document that says the API runs Uvicorn describes a stack that was retired;
+    // the honest history belongs in ADR, archive, handoff, changelog, licence and versioning
+    // documents, which are allowed by path below.
+    let mut retired_runtime = Rule::new(
+        "DOC-RETIRED-RUNTIME-CURRENT",
+        "doc",
+        Severity::Warning,
+        "Retired Runtime Presented as Current",
+        "A live document must not present FastAPI, Uvicorn or Alembic as the runtime today; retired stacks belong in ADR, archive, handoff, changelog, licence or versioning documents.",
+        r"(?i)\b(?:api|server|backend|stack|service)\b[^.\n]{0,40}\b(?:runs?|uses?|serves?|is\s+built\s+(?:on|with)|is\s+served\s+(?:by|with))\b[^.\n]{0,40}\b(?:fastapi|uvicorn|alembic)\b",
+        &["md"],
+        Some(
+            "Describe the current Rust runtime, or move the retired-stack statement to a historical document.",
+        ),
+    );
+    retired_runtime.path_excludes = vec![
+        "docs/adr/".to_string(),
+        "docs/archive/".to_string(),
+        "handoff".to_string(),
+        "CHANGELOG".to_string(),
+        "changelog".to_string(),
+        "versioning.md".to_string(),
+        "third-party".to_string(),
+        "backlog.md".to_string(),
+        "backlog-archive.md".to_string(),
+    ];
+    rules.push(retired_runtime);
+    // ── 36.5 Docker: daemon log default differs from the fleet policy (GB-699) ──
+    // Every container that does not override LogConfig inherits the daemon default. A
+    // daemon.json shipped with a tree must therefore declare json-file with max-size 10m and
+    // max-file 3; a host whose file is absent cannot be read from here and is not judged.
+    let mut daemon_default = Rule::new(
+        "DOCKER-DAEMON-LOG-DEFAULT",
+        "infra",
+        Severity::Warning,
+        "Docker Daemon Log Default Differs from the Fleet Policy",
+        "A daemon.json must declare the log driver json-file with max-size 10m and max-file 3: it is the default every new container inherits.",
+        r#"(?s)"log-driver"\s*:\s*"json-file".*"max-size"\s*:\s*"10m".*"max-file"\s*:\s*"3""#,
+        &["json"],
+        Some(
+            "Declare \"log-driver\": \"json-file\" with \"max-size\": \"10m\" and \"max-file\": \"3\" in daemon.json.",
+        ),
+    );
+    daemon_default.must_match = true;
+    daemon_default.path_includes = vec!["daemon.json".to_string()];
+    rules.push(daemon_default);
+
+    // ── 47. Custom and Dynamically Learned Rules (steniocheck.toml) ────────
 
     if let Some(custom_rules) = &config.custom_rules {
         for cr in custom_rules {
@@ -933,6 +1394,42 @@ fn declares_doctype(folder: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod udev_and_layout_tests {
+    use super::*;
+
+    /// GB-427: the rule refuses a world-writable mode and never judges a rule a package ships.
+    #[test]
+    fn a_package_udev_rule_is_out_of_scope() {
+        let rules = get_rules_from_config(&SteniocheckConfig::default());
+        let Some(udev) = rules.iter().find(|r| r.id == "INFRA-UDEV-WORLD-WRITABLE") else {
+            panic!("INFRA-UDEV-WORLD-WRITABLE is not in the rule set");
+        };
+        assert!(udev.covers_path("etc/udev/rules.d/99-local.rules"));
+        assert!(udev.covers_path("/mnt/mirror/kavure/etc/udev/rules.d/50-x.rules"));
+        assert!(!udev.covers_path("usr/lib/udev/rules.d/60-persistent-input.rules"));
+        let Ok(re) = regex::Regex::new(&udev.pattern) else {
+            panic!("pattern does not compile");
+        };
+        assert!(re.is_match("KERNEL==\"ttyUSB[0-9]*\", MODE=\"0666\""));
+        assert!(re.is_match("MODE=\"0777\""));
+        assert!(re.is_match("MODE=0666"));
+        assert!(!re.is_match("KERNEL==\"ttyUSB[0-9]*\", MODE=\"0660\""));
+        assert!(!re.is_match("MODE=\"0644\""));
+    }
+
+    /// GB-467: bracket notation is the same forced reflow as the dot form. The rule now has a
+    /// single detector; `frontend.rs` tests pin both notations and the cached exemption.
+    #[test]
+    fn bracket_notation_has_one_home() {
+        let rules = get_rules_from_config(&SteniocheckConfig::default());
+        assert!(
+            !rules.iter().any(|r| r.id == "PERF-NO-LAYOUT-THRASH"),
+            "a second regex copy would emit the rule twice"
+        );
+    }
 }
 
 #[cfg(test)]

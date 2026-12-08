@@ -5,6 +5,14 @@
 //! the rollout of the binary to every declared target (see [`crate::rollout`]), then the engine self-test and the two delivery scopes. Every step prints one PASS/FAIL/SKIP
 //! line and the command exits non-zero on any FAIL. Commands are argv vectors (never a shell),
 //! every value is validated first, and the [`Runner`] trait keeps the sequence testable offline.
+//!
+//! `--auto` closes the last manual stop before that sequence: it derives the tag from
+//! `Cargo.toml`, proves the seven preconditions from the repository state (clean tree, default
+//! branch, `HEAD` = origin, version already bumped, tag absent here and on the remote, commits to
+//! release, green main), prints the whole plan and only then creates and pushes an annotated tag.
+//! It refuses by naming the precondition that failed; without `--yes` it prints the plan and
+//! touches nothing. The level of the bump (major/minor/patch) is a judgement and stays in the
+//! pull request — the engine never guesses it.
 
 use clap::Parser;
 use serde_json::Value;
@@ -19,6 +27,10 @@ use crate::verify_release::{Out, safe};
 const DEFAULT_IMAGE_REPO: &str = "ghcr.io/ceduardorodrig/stenio-sentinel";
 /// The three workflows GitHub must conclude successfully for a release tag.
 const REQUIRED_RUNS: usize = 3;
+/// The workflows that must conclude successfully on the branch *before* a tag exists: `ci.yml`
+/// (push to main) and `docker.yml` (push to main). `release.yml` only runs for the tag, so it is
+/// the third run of [`REQUIRED_RUNS`] after `--auto` pushes.
+const MAIN_RUNS: usize = 2;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -26,8 +38,35 @@ const REQUIRED_RUNS: usize = 3;
     about = "Waits for CI, installs the engine with a rollback copy and redeploys the kuaray container (PASS/FAIL per step)"
 )]
 struct RelArgs {
-    #[arg(long, help = "Release tag, e.g. v4.18.0")]
+    #[arg(
+        long,
+        default_value = "",
+        help = "Release tag, e.g. v4.18.0 (with --auto: derived from Cargo.toml when omitted)"
+    )]
     tag: String,
+    #[arg(
+        long,
+        help = "Derive the tag from Cargo.toml and create/push it when absent, after proving every precondition from the repository state"
+    )]
+    auto: bool,
+    #[arg(
+        long,
+        requires = "auto",
+        help = "Act: create and push the tag (without it --auto prints the plan and touches nothing)"
+    )]
+    yes: bool,
+    #[arg(
+        long,
+        default_value = "origin",
+        help = "Remote the tag is pushed to and compared against"
+    )]
+    remote: String,
+    #[arg(
+        long,
+        default_value = "main",
+        help = "Branch whose HEAD is released; HEAD must equal <remote>/<branch>"
+    )]
+    branch: String,
     #[arg(
         long,
         default_value = ".",
@@ -216,18 +255,21 @@ fn version_of(o: &Out) -> String {
         .to_string()
 }
 
-fn tag_commit(r: &dyn Runner, repo: &Path, tag: &str) -> Result<String, String> {
-    let rev = format!("{tag}^{{commit}}");
-    let argv = vec![
+/// One `git -C <repo> <args...>` invocation. The argv is built, never a shell string, so a tag or
+/// a branch name cannot turn into a command.
+fn git_out(r: &dyn Runner, repo: &Path, args: &[&str]) -> Result<Out, String> {
+    let mut argv = vec![
         "git".to_string(),
         "-C".to_string(),
         repo.display().to_string(),
-        "rev-parse".to_string(),
-        "--verify".to_string(),
-        "-q".to_string(),
-        rev,
     ];
-    let o = r.run(None, &argv, Duration::from_secs(30))?;
+    argv.extend(args.iter().map(|a| a.to_string()));
+    r.run(None, &argv, Duration::from_secs(60))
+}
+
+fn tag_commit(r: &dyn Runner, repo: &Path, tag: &str) -> Result<String, String> {
+    let rev = format!("{tag}^{{commit}}");
+    let o = git_out(r, repo, &["rev-parse", "--verify", "-q", &rev])?;
     if !out_ok(&o) || one_line(&o).is_empty() {
         return Err(format!(
             "tag {tag} does not exist in {}: create and push it first",
@@ -238,14 +280,7 @@ fn tag_commit(r: &dyn Runner, repo: &Path, tag: &str) -> Result<String, String> 
 }
 
 fn head_commit(r: &dyn Runner, repo: &Path) -> Result<String, String> {
-    let argv = vec![
-        "git".to_string(),
-        "-C".to_string(),
-        repo.display().to_string(),
-        "rev-parse".to_string(),
-        "HEAD".to_string(),
-    ];
-    let o = r.run(None, &argv, Duration::from_secs(30))?;
+    let o = git_out(r, repo, &["rev-parse", "HEAD"])?;
     if !out_ok(&o) {
         return Err("cannot read HEAD".to_string());
     }
@@ -256,6 +291,7 @@ fn ci_runs(
     r: &dyn Runner,
     commit: &str,
     wait: Duration,
+    required: usize,
 ) -> Result<Vec<(String, String, String)>, String> {
     let start = Instant::now();
     loop {
@@ -285,11 +321,11 @@ fn ci_runs(
         // A list that is still short is not "CI already finished": GitHub registers the runs a few
         // seconds after the push, and a count below the required set ended the wait instantly —
         // the release of 4.62.0 failed on 2 of 3 runs seconds after the tag (GB-472).
-        match ci_wait(runs.len(), completed, start.elapsed(), wait) {
+        match ci_wait(runs.len(), completed, start.elapsed(), wait, required) {
             CiWait::Ready => return Ok(runs),
             CiWait::TimedOut => {
                 return Err(format!(
-                    "timeout after {}s: {} run(s) of {} registered, {REQUIRED_RUNS} expected",
+                    "timeout after {}s: {} run(s) of {required} registered for {}",
                     wait.as_secs(),
                     runs.len(),
                     short(commit)
@@ -302,8 +338,14 @@ fn ci_runs(
 }
 
 /// Whether a poll of `gh run list` is the answer, still arriving, or past the deadline.
-fn ci_wait(runs: usize, completed: bool, elapsed: Duration, wait: Duration) -> CiWait {
-    if runs >= REQUIRED_RUNS && completed {
+fn ci_wait(
+    runs: usize,
+    completed: bool,
+    elapsed: Duration,
+    wait: Duration,
+    required: usize,
+) -> CiWait {
+    if runs >= required && completed {
         CiWait::Ready
     } else if elapsed > wait {
         CiWait::TimedOut
@@ -343,7 +385,7 @@ fn check_origin(r: &dyn Runner, a: &RelArgs, commit: &str) -> Line {
         a.repo.display().to_string(),
         "ls-remote".to_string(),
         "--tags".to_string(),
-        "origin".to_string(),
+        a.remote.clone(),
         format!("refs/tags/{}", a.tag),
         format!("refs/tags/{}^{{}}", a.tag),
     ];
@@ -392,7 +434,7 @@ fn check_ci(r: &dyn Runner, a: &RelArgs, commit: &str) -> Line {
     if a.skip_ci {
         return skip("ci", "--skip-ci: runs not checked");
     }
-    match ci_runs(r, commit, Duration::from_secs(a.wait_secs)) {
+    match ci_runs(r, commit, Duration::from_secs(a.wait_secs), REQUIRED_RUNS) {
         Ok(runs) => {
             let failed: Vec<&str> = runs
                 .iter()
@@ -416,6 +458,312 @@ fn check_ci(r: &dyn Runner, a: &RelArgs, commit: &str) -> Line {
         }
         Err(e) => fail("ci", e),
     }
+}
+
+// ── `--auto`: from a green branch to a pushed tag ─────────────────────────────
+
+/// A precondition `--auto` could not prove: the label the refusal is printed under, and the reason
+/// in the terms of the repository state that contradicts it.
+struct Refusal {
+    name: &'static str,
+    why: String,
+}
+
+fn refused(name: &'static str, why: impl Into<String>) -> Refusal {
+    Refusal {
+        name,
+        why: why.into(),
+    }
+}
+
+/// The facts `--auto` proved, and the ones the plan it prints quotes back.
+struct Prepared {
+    commit: String,
+    version: String,
+    previous: String,
+    commits: usize,
+    runs: usize,
+}
+
+/// The `[package] version` of a manifest. A `version` under `[dependencies]` names a crate, not
+/// this engine, so only the `[package]` table is read.
+fn package_version(manifest: &str) -> Option<String> {
+    let mut package = false;
+    for line in manifest.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            package = l == "[package]";
+        } else if package
+            && let Some(v) = l.strip_prefix("version = \"")
+            && let Some(v) = v.strip_suffix('"')
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Every precondition `--auto` can decide from the repository state, in the order a human would
+/// check them. Nothing here writes a ref: the tag is created only after this returns Ok.
+fn auto_preflight(r: &dyn Runner, a: &RelArgs) -> Result<Prepared, Refusal> {
+    let repo = &a.repo;
+    let status =
+        git_out(r, repo, &["status", "--porcelain"]).map_err(|e| refused("worktree", e))?;
+    if !out_ok(&status) {
+        return Err(refused(
+            "worktree",
+            "git status failed: whether the tree is committed cannot be proven",
+        ));
+    }
+    let dirty = status
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    if dirty > 0 {
+        return Err(refused(
+            "worktree",
+            format!("{dirty} uncommitted change(s): a tag must name a committed tree"),
+        ));
+    }
+    let current = git_out(r, repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map_err(|e| refused("branch", e))?;
+    if !out_ok(&current) {
+        return Err(refused("branch", "cannot read the current branch"));
+    }
+    let current = one_line(&current);
+    if current != a.branch {
+        return Err(refused(
+            "branch",
+            format!(
+                "HEAD is on '{current}', not '{}': a release is cut from {}",
+                a.branch, a.branch
+            ),
+        ));
+    }
+    // `--no-tags` on purpose: `release.yml` force-moves the `v1`/`v2` action tracks on every
+    // release, so a plain `--tags` fetch exits 1 ("would clobber existing tag", measured on this
+    // repository) and would turn every release into a refusal. The release tag is compared with
+    // `ls-remote`, which is the remote's truth and never rewrites a local ref.
+    let fetched =
+        git_out(r, repo, &["fetch", "--no-tags", &a.remote]).map_err(|e| refused("fetch", e))?;
+    if !out_ok(&fetched) {
+        return Err(refused(
+            "fetch",
+            format!(
+                "git fetch --no-tags {} exited {}: the true state of the remote is unknown",
+                a.remote, fetched.code
+            ),
+        ));
+    }
+    let head = head_commit(r, repo).map_err(|e| refused("main-synced", e))?;
+    let remote_ref = format!("{}/{}", a.remote, a.branch);
+    let synced = git_out(r, repo, &["rev-parse", "--verify", "-q", &remote_ref])
+        .map_err(|e| refused("main-synced", e))?;
+    if !out_ok(&synced) || one_line(&synced).is_empty() {
+        return Err(refused(
+            "main-synced",
+            format!("{remote_ref} does not exist: push the branch first"),
+        ));
+    }
+    let remote_sha = one_line(&synced);
+    if remote_sha != head {
+        return Err(refused(
+            "main-synced",
+            format!(
+                "HEAD {} is not {remote_ref} {}: the tag would release a commit the remote does not have",
+                short(&head),
+                short(&remote_sha)
+            ),
+        ));
+    }
+    let manifest = std::fs::read_to_string(repo.join("Cargo.toml"))
+        .map_err(|e| refused("version", format!("cannot read Cargo.toml: {e}")))?;
+    let version = package_version(&manifest)
+        .ok_or_else(|| refused("version", "Cargo.toml has no [package] version"))?;
+    let named = a.tag.trim_start_matches('v');
+    if named != version {
+        return Err(refused(
+            "version",
+            format!(
+                "Cargo.toml declares {version} but the tag is {}: bump [package] version in the pull request first — major, minor or patch is a judgement, the engine does not choose it",
+                a.tag
+            ),
+        ));
+    }
+    let local_ref = format!("refs/tags/{}", a.tag);
+    let local = git_out(r, repo, &["rev-parse", "--verify", "-q", &local_ref])
+        .map_err(|e| refused("tag-absent", e))?;
+    if out_ok(&local) && !one_line(&local).is_empty() {
+        return Err(refused(
+            "tag-absent",
+            format!(
+                "{} already exists locally: a tag is never moved (git-tag(1): unless -f is given, the named tag must not yet exist)",
+                a.tag
+            ),
+        ));
+    }
+    let plain = format!("refs/tags/{}", a.tag);
+    let peeled = format!("refs/tags/{}^{{}}", a.tag);
+    let listed = git_out(
+        r,
+        repo,
+        &["ls-remote", "--tags", &a.remote, &plain, &peeled],
+    )
+    .map_err(|e| refused("tag-absent", e))?;
+    if !out_ok(&listed) {
+        return Err(refused(
+            "tag-absent",
+            format!(
+                "cannot list the tags of {}: the absence of {} cannot be proven",
+                a.remote, a.tag
+            ),
+        ));
+    }
+    if listed.stdout.lines().any(|l| !l.trim().is_empty()) {
+        return Err(refused(
+            "tag-absent",
+            format!(
+                "{} already exists on {}: a tag is never moved (git-push(1): a ref update that is not a fast-forward is rejected without force)",
+                a.tag, a.remote
+            ),
+        ));
+    }
+    let previous = git_out(
+        r,
+        repo,
+        &["describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD"],
+    )
+    .map_err(|e| refused("changelog", e))?;
+    let previous = if out_ok(&previous) {
+        one_line(&previous)
+    } else {
+        String::new()
+    };
+    let range = if previous.is_empty() {
+        "HEAD".to_string()
+    } else {
+        format!("{previous}..HEAD")
+    };
+    let log =
+        git_out(r, repo, &["log", "--format=%s", &range]).map_err(|e| refused("changelog", e))?;
+    if !out_ok(&log) {
+        return Err(refused(
+            "changelog",
+            format!("git log {range} failed: the release notes cannot be shown to exist"),
+        ));
+    }
+    let commits = log.stdout.lines().filter(|l| !l.trim().is_empty()).count();
+    if commits == 0 {
+        return Err(refused(
+            "changelog",
+            format!(
+                "no commit in {range}: the release notes would be empty, there is nothing to release"
+            ),
+        ));
+    }
+    if a.skip_ci {
+        return Err(refused(
+            "main-ci",
+            "--auto refuses --skip-ci: a release never starts from an unchecked branch",
+        ));
+    }
+    let runs = ci_runs(r, &head, Duration::from_secs(a.wait_secs), MAIN_RUNS)
+        .map_err(|e| refused("main-ci", e))?;
+    let red: Vec<String> = runs
+        .iter()
+        .filter(|(_, _, c)| c != "success")
+        .map(|(n, _, c)| format!("{n}={c}"))
+        .collect();
+    if !red.is_empty() {
+        return Err(refused(
+            "main-ci",
+            format!("the branch is red at {}: {}", short(&head), red.join(", ")),
+        ));
+    }
+    Ok(Prepared {
+        commit: head,
+        version,
+        previous: if previous.is_empty() {
+            "the first tag".to_string()
+        } else {
+            previous
+        },
+        commits,
+        runs: runs.len(),
+    })
+}
+
+/// The two commands that publish a release: an annotated tag at `HEAD` (git-tag(1): annotated tags
+/// are the ones meant for release) and a push of that single ref — never `--tags`, never `-f`.
+fn tag_plan(a: &RelArgs, version: &str) -> [(&'static str, Vec<String>); 2] {
+    let repo = a.repo.display().to_string();
+    [
+        (
+            "tag-create",
+            vec![
+                "git".to_string(),
+                "-C".to_string(),
+                repo.clone(),
+                "tag".to_string(),
+                "-a".to_string(),
+                "-m".to_string(),
+                format!("stenio {version}"),
+                a.tag.clone(),
+            ],
+        ),
+        (
+            "tag-push",
+            vec![
+                "git".to_string(),
+                "-C".to_string(),
+                repo,
+                "push".to_string(),
+                a.remote.clone(),
+                format!("refs/tags/{}", a.tag),
+            ],
+        ),
+    ]
+}
+
+/// Creates and pushes the tag. A refused push leaves the tag local on purpose: deleting it is the
+/// owner's decision, and the next `--auto` refuses on `tag-absent` until it is gone.
+fn publish_tag(r: &dyn Runner, a: &RelArgs, version: &str) -> Result<String, String> {
+    for (name, argv) in tag_plan(a, version) {
+        let why = if name == "tag-create" {
+            "nothing was pushed"
+        } else {
+            "the tag stays local: delete it with `git tag -d <tag>` before retrying"
+        };
+        match r.run(None, &argv, Duration::from_secs(120)) {
+            Ok(o) if out_ok(&o) => {}
+            Ok(o) => return Err(format!("{name} exited {}: {why}", o.code)),
+            Err(e) => return Err(format!("{name}: {e}")),
+        }
+    }
+    Ok(format!(
+        "{} created at HEAD and pushed to {}",
+        a.tag, a.remote
+    ))
+}
+
+/// The plan `--auto` prints before it acts: its own preconditions, the tag, then every step the
+/// tag unlocks.
+fn auto_plan(a: &RelArgs) -> Vec<(&'static str, String)> {
+    let version = a.tag.trim_start_matches('v');
+    let repo = a.repo.display();
+    let mut steps: Vec<(&'static str, String)> = vec![(
+        "auto-preflight",
+        format!(
+            "git -C {repo} status --porcelain; rev-parse --abbrev-ref HEAD == {}; fetch --no-tags {}; rev-parse HEAD == {}/{}; Cargo.toml [package] version == {version}; refs/tags/{} absent here and on {}; one commit or more since the last v* tag; gh run list --commit <HEAD> all green",
+            a.branch, a.remote, a.remote, a.branch, a.tag, a.remote
+        ),
+    )];
+    for (name, argv) in tag_plan(a, version) {
+        steps.push((name, argv.join(" ")));
+    }
+    steps.extend(plan(a));
+    steps
 }
 
 fn check_build(r: &dyn Runner, a: &RelArgs) -> Line {
@@ -1191,8 +1539,12 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
 }
 
 fn valid(a: &RelArgs) -> bool {
-    safe(&a.tag, ".")
-        && !a.tag.starts_with('-')
+    let tag_ok = (a.auto && a.tag.is_empty()) || (safe(&a.tag, ".") && !a.tag.starts_with('-'));
+    tag_ok
+        && safe(&a.remote, "/._-")
+        && !a.remote.starts_with('-')
+        && safe(&a.branch, "/._-")
+        && !a.branch.starts_with('-')
         && safe(&a.host, "")
         && !a.host.starts_with('-')
         && safe(&a.container, "")
@@ -1279,6 +1631,100 @@ fn plan_text(steps: &[(&str, String)]) -> String {
         .join("\n")
 }
 
+/// Prints one line per step and returns the exit code: non-zero when any step failed.
+fn report(lines: &[Line]) -> i32 {
+    for l in lines {
+        let tag = match l.status {
+            Status::Pass => "PASS",
+            Status::Fail => "FAIL",
+            Status::Skip => "SKIP",
+            Status::Warn => "WARN",
+        };
+        println!("{tag} {:<16} {}", l.name, l.detail);
+    }
+    let bad = lines.iter().filter(|l| l.status == Status::Fail).count();
+    println!("{} step(s): {} FAIL", lines.len(), bad);
+    i32::from(bad > 0)
+}
+
+/// `--auto`: prove every precondition from the repository state, print the whole plan, and only
+/// with `--yes` create and push the tag before running the sequence it unlocks.
+fn run_auto(mut a: RelArgs) -> i32 {
+    if a.without_lease {
+        println!(
+            "REFUSE {:<16} --auto keeps the release claim: a tag is created only by the worker that holds release:{}; the manual path (git tag, then --tag <tag> --without-lease) stays the owner's",
+            "lease", a.release_name
+        );
+        return 1;
+    }
+    if a.tag.is_empty() {
+        let derived = std::fs::read_to_string(a.repo.join("Cargo.toml"))
+            .ok()
+            .and_then(|m| package_version(&m));
+        match derived {
+            Some(v) => a.tag = format!("v{v}"),
+            None => {
+                println!(
+                    "REFUSE {:<16} Cargo.toml has no [package] version: pass --tag",
+                    "version"
+                );
+                return 1;
+            }
+        }
+    }
+    // The whole plan first, before a single ref is touched: the owner reads what will run.
+    for (name, cmd) in auto_plan(&a) {
+        println!("PLAN {name:<16} {cmd}");
+    }
+    let prepared = match auto_preflight(&Real, &a) {
+        Ok(p) => p,
+        Err(r) => {
+            println!("REFUSE {:<16} {}", r.name, r.why);
+            return 1;
+        }
+    };
+    println!(
+        "PREFLIGHT {:<7} {} at {} on {}/{}; {} green run(s); {} commit(s) since {}",
+        "ok",
+        a.tag,
+        short(&prepared.commit),
+        a.remote,
+        a.branch,
+        prepared.runs,
+        prepared.commits,
+        prepared.previous
+    );
+    if a.dry_run {
+        return 0;
+    }
+    if !a.yes {
+        println!(
+            "REFUSED {:<15} nothing created or pushed: pass --yes to run the plan above",
+            "yes"
+        );
+        return 2;
+    }
+    if let Err(why) = lease_gate(&a, std::io::stdin().is_terminal(), false) {
+        println!("FAIL {:<16} {why}", "lease");
+        return 1;
+    }
+    match publish_tag(&Real, &a, &prepared.version) {
+        Ok(detail) => println!("PASS {:<16} {detail}", "tag-push"),
+        Err(e) => {
+            println!("FAIL {:<16} {e}", "tag-push");
+            return 1;
+        }
+    }
+    println!(
+        "stenio release-engine --auto tag={} repo={} host={} container={}",
+        a.tag,
+        a.repo.display(),
+        a.host,
+        a.container
+    );
+    report(&run_steps(&Real, &a))
+}
+
 pub fn run_cli(argv: &[String]) -> i32 {
     let a = match RelArgs::try_parse_from(argv) {
         Ok(a) => a,
@@ -1286,9 +1732,18 @@ pub fn run_cli(argv: &[String]) -> i32 {
             return crate::util::usage_exit(&e);
         }
     };
-    if !valid(&a) {
-        eprintln!("unsafe characters in a tag, host, container, service or path: refusing to run");
+    if a.tag.is_empty() && !a.auto {
+        eprintln!("give --tag v<version>, or --auto to derive it from Cargo.toml");
         return 2;
+    }
+    if !valid(&a) {
+        eprintln!(
+            "unsafe characters in a tag, branch, remote, host, container, service or path: refusing to run"
+        );
+        return 2;
+    }
+    if a.auto {
+        return run_auto(a);
     }
     if a.dry_run {
         for (name, cmd) in plan(&a) {
@@ -1308,19 +1763,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         a.host,
         a.container
     );
-    let lines = run_steps(&Real, &a);
-    for l in &lines {
-        let tag = match l.status {
-            Status::Pass => "PASS",
-            Status::Fail => "FAIL",
-            Status::Skip => "SKIP",
-            Status::Warn => "WARN",
-        };
-        println!("{tag} {:<16} {}", l.name, l.detail);
-    }
-    let bad = lines.iter().filter(|l| l.status == Status::Fail).count();
-    println!("{} step(s): {} FAIL", lines.len(), bad);
-    i32::from(bad > 0)
+    report(&run_steps(&Real, &a))
 }
 
 // ── offline tests with a scripted runner ───────────────────────────────────
@@ -1357,6 +1800,28 @@ const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// The object an annotated tag points to, which is never the commit it names.
 const TAG_OBJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+/// The two `refs/tags/<tag>` arguments `git ls-remote` needs: the tag and its peeled object.
+fn tag_refs(tag: &str) -> (String, String) {
+    (format!("refs/tags/{tag}"), format!("refs/tags/{tag}^{{}}"))
+}
+
+/// The argv of the `gh run list` the release preflight reads, for one commit.
+fn gh_runs_argv(commit: &str) -> Vec<String> {
+    [
+        "gh",
+        "run",
+        "list",
+        "--commit",
+        commit,
+        "--json",
+        "workflowName,status,conclusion",
+        "--limit",
+        "50",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One `[[package]]` block of a `Cargo.lock`, enough for [`lockfile_versions`].
@@ -1385,6 +1850,10 @@ fn fixture_tree(old: &str, new: &str) -> (RelArgs, PathBuf) {
     let _ = std::fs::create_dir_all(&install);
     let a = RelArgs {
         tag: "v4.18.0".to_string(),
+        auto: false,
+        yes: false,
+        remote: "origin".into(),
+        branch: "main".into(),
         repo: repo.clone(),
         host: "kuaray".into(),
         container: "miracena-stenio".into(),
@@ -1409,6 +1878,15 @@ fn fixture_tree(old: &str, new: &str) -> (RelArgs, PathBuf) {
     let _ = std::fs::write(
         repo.join("Cargo.lock"),
         package_entry("stenio", a.tag.trim_start_matches('v')),
+    );
+    // Only the `[package]` table names the engine: the dependency below carries its own version
+    // and must not be read as ours.
+    let _ = std::fs::write(
+        repo.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"stenio\"\nversion = \"{}\"\n\n[dependencies]\nclap = {{ version = \"4.5\" }}\n",
+            a.tag.trim_start_matches('v')
+        ),
     );
     (a, root)
 }
@@ -1533,6 +2011,246 @@ fn scripted(
         ok("0 error(s), 23 warning(s)"),
     );
     m
+}
+
+/// The answers `--auto` reads before it tags: a clean tree on `main`, `HEAD` = origin/main, the
+/// version already bumped, no tag here or there, two commits since the last release, two green runs.
+fn auto_answers(a: &RelArgs) -> std::collections::BTreeMap<String, (i32, String)> {
+    let repo = a.repo.display().to_string();
+    let tag = a.tag.clone();
+    let mut m = std::collections::BTreeMap::new();
+    let ok = |s: &str| (0, format!("{s}\n"));
+    let git = |args: &[&str]| {
+        let mut argv = vec!["git".to_string(), "-C".to_string(), repo.clone()];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        key(&argv)
+    };
+    m.insert(git(&["status", "--porcelain"]), ok(""));
+    m.insert(git(&["rev-parse", "--abbrev-ref", "HEAD"]), ok("main"));
+    m.insert(git(&["fetch", "--no-tags", "origin"]), ok(""));
+    m.insert(git(&["rev-parse", "HEAD"]), ok(SHA_A));
+    m.insert(
+        git(&["rev-parse", "--verify", "-q", "origin/main"]),
+        ok(SHA_A),
+    );
+    m.insert(
+        git(&["rev-parse", "--verify", "-q", &format!("refs/tags/{tag}")]),
+        (1, String::new()),
+    );
+    let (tag_ref, tag_peel) = tag_refs(&tag);
+    m.insert(
+        git(&["ls-remote", "--tags", "origin", &tag_ref, &tag_peel]),
+        ok(""),
+    );
+    m.insert(
+        git(&["describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD"]),
+        ok("v4.17.0"),
+    );
+    m.insert(
+        git(&["log", "--format=%s", "v4.17.0..HEAD"]),
+        ok("feat: a\nfix: b"),
+    );
+    let runs = |conclusions: [&str; 2]| {
+        let body = conclusions
+            .iter()
+            .zip(["ci", "docker"])
+            .map(|(c, n)| {
+                format!(
+                    "{{\"workflowName\":\"{n}\",\"status\":\"completed\",\"conclusion\":\"{c}\"}}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        (0, format!("[{body}]"))
+    };
+    m.insert(key(&gh_runs_argv(SHA_A)), runs(["success", "success"]));
+    m
+}
+
+/// Runs the preflight over the answers of `auto_answers`, with one mutation, and returns the label
+/// of the refusal (or "none" when it passed).
+fn auto_verdict(
+    a: &RelArgs,
+    change: impl Fn(&mut std::collections::BTreeMap<String, (i32, String)>),
+) -> &'static str {
+    let mut answers = auto_answers(a);
+    change(&mut answers);
+    match auto_preflight(&Fake(answers), a) {
+        Ok(_) => "none",
+        Err(r) => r.name,
+    }
+}
+
+/// `--auto` before the tag: the pass path, one mutation per precondition it can decide, and the
+/// two git commands it publishes with.
+fn auto_cases() -> Vec<(String, bool)> {
+    // The fixture skips CI for the sequence tests; `--auto` refuses that, so it runs the gate.
+    let (mut a, tree) = fixture_tree("4.17.0", "4.18.0");
+    a.skip_ci = false;
+    let repo = a.repo.display().to_string();
+    let tag = a.tag.clone();
+    let (tag_ref, tag_peel) = tag_refs(&tag);
+    let pass = auto_preflight(&Fake(auto_answers(&a)), &a)
+        .is_ok_and(|p| p.version == "4.18.0" && p.commit == SHA_A && p.runs == 2 && p.commits == 2);
+    let key_of = |args: &[&str]| {
+        let mut argv = vec!["git".to_string(), "-C".to_string(), repo.clone()];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        key(&argv)
+    };
+    let dirty = auto_verdict(&a, |m| {
+        m.insert(
+            key_of(&["status", "--porcelain"]),
+            (0, " M src/main.rs\n".to_string()),
+        );
+    });
+    let wrong_branch = auto_verdict(&a, |m| {
+        m.insert(
+            key_of(&["rev-parse", "--abbrev-ref", "HEAD"]),
+            (0, "feat/x\n".to_string()),
+        );
+    });
+    let behind = auto_verdict(&a, |m| {
+        m.insert(
+            key_of(&["rev-parse", "HEAD"]),
+            (0, "cccccccccccccccccccccccccccccccccccccccc\n".to_string()),
+        );
+    });
+    let local_tag = auto_verdict(&a, |m| {
+        m.insert(
+            key_of(&["rev-parse", "--verify", "-q", &format!("refs/tags/{tag}")]),
+            (0, format!("{SHA_A}\n")),
+        );
+    });
+    let remote_tag = auto_verdict(&a, |m| {
+        m.insert(
+            key_of(&["ls-remote", "--tags", "origin", &tag_ref, &tag_peel]),
+            (0, format!("{SHA_A}\trefs/tags/{tag}\n")),
+        );
+    });
+    let nothing = auto_verdict(&a, |m| {
+        m.insert(
+            key_of(&["log", "--format=%s", "v4.17.0..HEAD"]),
+            (0, "\n".to_string()),
+        );
+    });
+    let red = auto_verdict(&a, |m| {
+        let full = std::collections::BTreeMap::from([(
+            key(&gh_runs_argv(SHA_A)),
+            (
+                0,
+                "[{\"workflowName\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"workflowName\":\"docker\",\"status\":\"completed\",\"conclusion\":\"failure\"}]"
+                    .to_string(),
+            ),
+        )]);
+        m.extend(full);
+    });
+    let short = auto_verdict(&a, |m| {
+        m.insert(
+            key(&gh_runs_argv(SHA_A)),
+            (
+                0,
+                "[{\"workflowName\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]"
+                    .to_string(),
+            ),
+        );
+    });
+    let mut skipping = a.clone();
+    skipping.skip_ci = true;
+    let skip_ci = auto_verdict(&skipping, |_| {});
+    // The tag is only published with the two commands of the plan, and a refused push says the tag
+    // stays local instead of claiming a release.
+    let mut act = std::collections::BTreeMap::new();
+    for (_, argv) in tag_plan(&a, "4.18.0") {
+        act.insert(key(&argv), (0, String::new()));
+    }
+    let published = publish_tag(&Fake(act), &a, "4.18.0");
+    let mut refused_push = std::collections::BTreeMap::new();
+    let mut argv_pairs = tag_plan(&a, "4.18.0").into_iter();
+    if let Some((_, create)) = argv_pairs.next() {
+        refused_push.insert(key(&create), (0, String::new()));
+    }
+    if let Some((_, push)) = argv_pairs.next() {
+        refused_push.insert(key(&push), (1, String::new()));
+    }
+    let push_said = publish_tag(&Fake(refused_push), &a, "4.18.0")
+        .is_err_and(|e| e.contains("tag-push exited 1") && e.contains("stays local"));
+    let ordered: Vec<&str> = auto_plan(&a).iter().map(|(n, _)| *n).collect();
+    let base: Vec<&str> = plan(&a).iter().map(|(n, _)| *n).collect();
+    let plan_first = ordered.len() == base.len() + 3
+        && ordered.first() == Some(&"auto-preflight")
+        && ordered.get(1) == Some(&"tag-create")
+        && ordered.get(2) == Some(&"tag-push")
+        && ordered.get(3..) == Some(base.as_slice());
+    let manifest = package_version(
+        "[package]\nname = \"x\"\nversion = \"5.1.0\"\n\n[dependencies]\nclap = { version = \"4.5\" }\n",
+    );
+    let _ = std::fs::remove_dir_all(&tree);
+    vec![
+        (
+            "--auto proves every precondition and reports the version, commit, runs and commits"
+                .to_string(),
+            pass,
+        ),
+        (
+            "--auto refuses an uncommitted tree".to_string(),
+            dirty == "worktree",
+        ),
+        (
+            "--auto refuses a branch that is not the release branch".to_string(),
+            wrong_branch == "branch",
+        ),
+        (
+            "--auto refuses a HEAD the remote does not have".to_string(),
+            behind == "main-synced",
+        ),
+        (
+            "--auto refuses a tag that already exists locally".to_string(),
+            local_tag == "tag-absent",
+        ),
+        (
+            "--auto refuses a tag that already exists on the remote".to_string(),
+            remote_tag == "tag-absent",
+        ),
+        (
+            "--auto refuses when nothing was committed since the last release".to_string(),
+            nothing == "changelog",
+        ),
+        ("--auto refuses a red branch".to_string(), red == "main-ci"),
+        (
+            "--auto waits for the second workflow instead of tagging on one green run".to_string(),
+            short == "main-ci",
+        ),
+        (
+            "--auto refuses --skip-ci: a release never starts unchecked".to_string(),
+            skip_ci == "main-ci",
+        ),
+        (
+            "--auto refuses a tag whose version Cargo.toml does not declare".to_string(),
+            auto_verdict(
+                &RelArgs {
+                    tag: "v4.19.0".to_string(),
+                    ..a.clone()
+                },
+                |_| {},
+            ) == "version",
+        ),
+        (
+            "--auto publishes the annotated tag and the one ref, never --tags or -f".to_string(),
+            published.is_ok_and(|d| d.contains("v4.18.0") && d.contains("origin")),
+        ),
+        (
+            "--auto reports a refused push as a local tag, not as a release".to_string(),
+            push_said,
+        ),
+        (
+            "--auto prints its preconditions and the tag before the sequence".to_string(),
+            plan_first,
+        ),
+        (
+            "package_version reads [package] and ignores a dependency's version".to_string(),
+            manifest.as_deref() == Some("5.1.0"),
+        ),
+    ]
 }
 
 /// Cases for `--self-test`: the sequence passes when both hosts agree, fails on version drift,
@@ -1676,20 +2394,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     a13.skip_ci = false;
     let mut ci_failed = scripted(&a13, "4.18.0");
     ci_failed.insert(
-        key(
-            &[
-                "gh",
-                "run",
-                "list",
-                "--commit",
-                SHA_A,
-                "--json",
-                "workflowName,status,conclusion",
-                "--limit",
-                "50",
-            ]
-            .map(String::from),
-        ),
+        key(&gh_runs_argv(SHA_A)),
         (
             0,
             r#"[{"workflowName":"ci","status":"completed","conclusion":"success"},{"workflowName":"docker","status":"completed","conclusion":"failure"},{"workflowName":"release","status":"completed","conclusion":"success"}]"#
@@ -1918,6 +2623,9 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             hook_fixture_step_cases(),
         ),
     ]
+    .into_iter()
+    .chain(auto_cases())
+    .collect()
 }
 
 /// The rollout over a scripted pair of targets: a service and a plain client.
@@ -2059,14 +2767,17 @@ mod tests {
     fn ci_wait_waits_for_the_expected_runs() {
         let long = Duration::from_secs(1200);
         let short = Duration::from_secs(0);
-        assert_eq!(ci_wait(2, true, short, long), CiWait::Wait);
-        assert_eq!(ci_wait(0, false, short, long), CiWait::Wait);
-        assert_eq!(ci_wait(3, false, short, long), CiWait::Wait);
-        assert_eq!(ci_wait(3, true, short, long), CiWait::Ready);
+        assert_eq!(ci_wait(2, true, short, long, REQUIRED_RUNS), CiWait::Wait);
+        assert_eq!(ci_wait(0, false, short, long, REQUIRED_RUNS), CiWait::Wait);
+        assert_eq!(ci_wait(3, false, short, long, REQUIRED_RUNS), CiWait::Wait);
+        assert_eq!(ci_wait(3, true, short, long, REQUIRED_RUNS), CiWait::Ready);
         assert_eq!(
-            ci_wait(2, true, Duration::from_secs(1201), long),
+            ci_wait(2, true, Duration::from_secs(1201), long, REQUIRED_RUNS),
             CiWait::TimedOut
         );
+        // Before a tag exists only `ci.yml` and `docker.yml` run for the commit.
+        assert_eq!(ci_wait(2, true, short, long, MAIN_RUNS), CiWait::Ready);
+        assert_eq!(ci_wait(1, true, short, long, MAIN_RUNS), CiWait::Wait);
     }
 }
 

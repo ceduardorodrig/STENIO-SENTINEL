@@ -16,6 +16,10 @@ struct Home(PathBuf);
 impl Home {
     fn new(label: &str) -> Home {
         let dir = scratch::scratch_dir(&format!("stenio-gr-{label}")).expect("scratch directory");
+        // The tests in this file pin the declared refusals; the default mode is audit.
+        let config = dir.join(".config/stenio");
+        std::fs::create_dir_all(&config).expect("config folder");
+        std::fs::write(config.join("gate.toml"), "mode = \"enforce\"\n").expect("gate mode");
         Home(dir)
     }
 
@@ -421,7 +425,12 @@ fn r17_variables_loops_and_subshells() {
 fn r18_a_host_file_with_a_mistake_is_not_dropped_in_silence() {
     let home = Home::new("r18");
     std::fs::create_dir_all(home.0.join(".config/stenio")).expect("config dir");
-    let write = |text: &str| home.file(".config/stenio/gate.toml", text.as_bytes());
+    let write = |text: &str| {
+        home.file(
+            ".config/stenio/gate.toml",
+            format!("mode = \"enforce\"\n{text}").as_bytes(),
+        )
+    };
     write("protected_trees = [\"/srv/keep\"]\nprotected_rots = [\"/srv/other\"]\n");
     let (code, said) = home.check("ls");
     assert_eq!(code, 1, "{said}");

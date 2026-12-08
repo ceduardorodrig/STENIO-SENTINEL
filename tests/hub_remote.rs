@@ -76,6 +76,10 @@ impl Fixture {
             .next()
             .unwrap_or(defaults);
         fs::write(root.join("hub.toml"), head)?;
+        // The fixture owns its trust root, so a machine whose `/etc/stenio/owner-signers.toml`
+        // enforces owner grants does not decide whether this suite passes (GB-623).
+        let trust = root.join("owner-signers.toml");
+        fs::write(&trust, "enforce = false\n")?;
         let mut clients = String::new();
         for (name, role) in [("alpha", "worker"), ("beta", "worker"), ("boss", "owner")] {
             let mut c = bin(&root);
@@ -98,6 +102,8 @@ impl Fixture {
             .env("STENIO_HUB_DB", root.join("state/hub.db"))
             .args(["hub", "serve", "--port", "0", "--clients"])
             .arg(root.join("clients.toml"))
+            .arg("--signers")
+            .arg(&trust)
             .stderr(Stdio::piped());
         let mut child = serve.spawn()?;
         let mut line = String::new();

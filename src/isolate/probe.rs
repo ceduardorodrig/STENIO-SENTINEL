@@ -294,6 +294,43 @@ fn literal_argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
 
+/// The arguments of a `stenio run` that names no ledger; a row implies the claim it refuses.
+fn no_ledger_argv<'a>(net: &'a str, row: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec!["--no-ledger", "--net", net];
+    if let Some(row) = row {
+        args.push("--row");
+        args.push(row);
+    }
+    args.extend(["--timeout", "5", "--", "true"]);
+    args
+}
+
+/// One probe case, reported and counted the same way in `--check` and in the real run.
+fn record(label: &str, outcome: Result<(), String>, passed: &mut i32, failed: &mut i32) {
+    match outcome {
+        Ok(()) => {
+            println!("PASS {label}");
+            *passed += 1;
+        }
+        Err(e) => {
+            println!("FAIL {label} ({})", e.lines().next().unwrap_or(""));
+            *failed += 1;
+        }
+    }
+}
+
+/// A `stenio run` of the probe that names no ledger, with an optional row.
+fn probe_no_ledger(
+    exe: &Path,
+    home: &Path,
+    net: &str,
+    row: Option<&str>,
+) -> std::io::Result<std::process::Output> {
+    let mut argv = vec!["run"];
+    argv.extend(no_ledger_argv(net, row));
+    probe_run(exe, home, &argv)
+}
+
 /// `stenio run probe --check`: the runner-compatible form. Every attempt's command line, and both
 /// pre-start refusals, are parsed with the same parser `stenio run` uses, so a probe that could
 /// not start (an unknown `--net`, a missing row, a broken flag) fails on a host without
@@ -310,57 +347,26 @@ fn check_attempts() -> Result<i32, String> {
     let mut failed = 0;
     for attempt in &attempts {
         let label = format!("{}-starts", attempt.mode);
-        match parse_run_argv(&attempt_argv(attempt, root, &[])) {
-            Ok(()) => {
-                println!("PASS {label}");
-                passed += 1;
-            }
-            Err(e) => {
-                println!("FAIL {label} ({})", e.lines().next().unwrap_or(""));
-                failed += 1;
-            }
-        }
+        record(
+            &label,
+            parse_run_argv(&attempt_argv(attempt, root, &[])),
+            &mut passed,
+            &mut failed,
+        );
     }
     let mut refusals = Vec::new();
     if let Some(row) = &infra_row {
         refusals.push((
             "infra-no-claim-arguments",
-            literal_argv(&[
-                "--no-ledger",
-                "--net",
-                "public",
-                "--row",
-                row,
-                "--timeout",
-                "5",
-                "--",
-                "true",
-            ]),
+            literal_argv(&no_ledger_argv("public", Some(row))),
         ));
     }
     refusals.push((
         "infra-public-read-only-arguments",
-        literal_argv(&[
-            "--no-ledger",
-            "--net",
-            "none",
-            "--timeout",
-            "5",
-            "--",
-            "true",
-        ]),
+        literal_argv(&no_ledger_argv("none", None)),
     ));
     for (label, argv) in refusals {
-        match parse_run_argv(&argv) {
-            Ok(()) => {
-                println!("PASS {label}");
-                passed += 1;
-            }
-            Err(e) => {
-                println!("FAIL {label} ({})", e.lines().next().unwrap_or(""));
-                failed += 1;
-            }
-        }
+        record(label, parse_run_argv(&argv), &mut passed, &mut failed);
     }
     if !infra_ok {
         println!("FAIL infrastructure-queue-declared (no queue declares the profile)");
@@ -522,23 +528,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     // A run that names the infrastructure row without the ledger must be refused before anything
     // starts: this is the regression of `--no-ledger --row HB-...`.
     if let Some(row) = &infra_row {
-        let out = probe_run(
-            &exe,
-            &home,
-            &[
-                "run",
-                "--no-ledger",
-                "--net",
-                "public",
-                "--row",
-                row,
-                "--timeout",
-                "5",
-                "--",
-                "true",
-            ],
-        )
-        .map_err(|e| format!("cannot check the no-claim refusal: {e}"))?;
+        let out = probe_no_ledger(&exe, &home, "public", Some(row))
+            .map_err(|e| format!("cannot check the no-claim refusal: {e}"))?;
         let why = String::from_utf8_lossy(&out.stderr);
         let refused = !out.status.success() && why.contains("live ledger claim");
         println!(
@@ -565,21 +556,8 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     )
     .is_ok()
     {
-        let out = probe_run(
-            &exe,
-            &home,
-            &[
-                "run",
-                "--no-ledger",
-                "--net",
-                "none",
-                "--timeout",
-                "5",
-                "--",
-                "true",
-            ],
-        )
-        .map_err(|e| format!("cannot check the public read-only refusal: {e}"))?;
+        let out = probe_no_ledger(&exe, &home, "none", None)
+            .map_err(|e| format!("cannot check the public read-only refusal: {e}"))?;
         let why = String::from_utf8_lossy(&out.stderr);
         let refused = !out.status.success() && why.contains("public address declared read-only");
         println!(
