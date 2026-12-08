@@ -36,12 +36,14 @@ mod hitl_canonical;
 mod incident;
 mod inline_style;
 mod live_claim;
+mod note_citation;
 mod offset_sanity;
 mod panel_app;
 mod panel_label;
 mod panel_parity;
 mod publish_cover;
 mod publish_weakness;
+mod queue_row_repair;
 mod quote_source;
 mod raci;
 mod research_cite;
@@ -61,6 +63,8 @@ pub static RULES: &[&DocRule] = &[
     &live_claim::RULE,
     &bind_claim::RULE,
     &raci::RULE,
+    &note_citation::RULE,
+    &queue_row_repair::RULE,
     &quote_source::RULE,
     &citation_offset_hint::RULE,
     &table_total::RULE,
