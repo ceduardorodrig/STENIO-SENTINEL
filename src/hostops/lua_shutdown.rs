@@ -1,10 +1,8 @@
 //! `HL-LUA-NO-HYPRCTL-IN-SHUTDOWN` (GB-239): blocking IPC inside Hyprland teardown handlers.
 
-use super::lua_load_api::lua_calls;
-use super::{SourceFile, case, fixture, violation};
+use super::{SourceFile, case, fixture};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
-use crate::rule::Severity;
 
 pub const RULE_ID: &str = "HL-LUA-NO-HYPRCTL-IN-SHUTDOWN";
 
@@ -21,33 +19,25 @@ pub const EXPLAIN: RuleExplanation = RuleExplanation {
 };
 
 pub fn lint(files: &[SourceFile]) -> Vec<Violation> {
-    let mut out = Vec::new();
-    for f in files.iter().filter(|f| f.path.ends_with(".lua")) {
-        for call in lua_calls(&f.content) {
-            let Some(event @ ("hyprland.shutdown" | "config.unload")) = call.event.as_deref()
-            else {
-                continue;
-            };
-            let blocking = matches!(call.name.as_str(), "os.execute" | "io.popen");
-            let ipc = call.name.starts_with("hl.exec")
-                && (call.text.contains("hyprctl") || call.text.contains("session"));
-            if blocking || ipc {
-                out.push(violation(
-                    RULE_ID,
-                    Severity::Error,
-                    &f.path,
-                    call.line,
-                    &call.text,
-                    format!(
-                        "{} inside the {event} handler: hyprland.shutdown does not fire on SIGTERM/reboot, and an IPC call from the handler cannot be answered by the blocked compositor",
-                        call.name
-                    ),
-                    "Save from an event-sourced daemon or a systemd unit instead.",
-                ));
-            }
+    super::lua_lint(RULE_ID, files, |call| {
+        let event = match call.event.as_deref() {
+            Some(e @ ("hyprland.shutdown" | "config.unload")) => e,
+            _ => return None,
+        };
+        let blocking = matches!(call.name.as_str(), "os.execute" | "io.popen");
+        let ipc = call.name.starts_with("hl.exec")
+            && (call.text.contains("hyprctl") || call.text.contains("session"));
+        if !(blocking || ipc) {
+            return None;
         }
-    }
-    out
+        Some((
+            format!(
+                "{} inside the {event} handler: hyprland.shutdown does not fire on SIGTERM/reboot, and an IPC call from the handler cannot be answered by the blocked compositor",
+                call.name
+            ),
+            "Save from an event-sourced daemon or a systemd unit instead.",
+        ))
+    })
 }
 
 pub fn self_test_cases() -> Vec<(String, bool)> {

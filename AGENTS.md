@@ -48,6 +48,33 @@ The `INFRA-COMPOSE-*` checks (YAML syntax, restart policy, **healthcheck presenc
 - `SEC-*` rules are deliberately **not** run on the mirror: it is captured content, not our authored tree.
 - A service may declare the documented exception for **distroless** images instead of a healthcheck: `labels: {homelab.healthcheck: watchdog}` (covered by an external watchdog — the `dns-watchdog` crate in `MNEMOCINE-OPS/provisioning/`).
 
+## Build paths resolved statically (`BUILD-PATH-EXISTS`, GB-193 — 2026-12-04)
+
+`src/build_paths.rs` resolves every path a build would read and reports the ones that do not
+exist, with `path:line`. `docker compose config`, `docker build --check` and even `docker build
+--dry-run` accept a broken path; only the real build fails, usually mid-release.
+
+- **Dockerfile `COPY`/`ADD`** — each source is resolved against the **build context**, never the
+  Dockerfile's directory: the context comes from the compose service that builds it
+  (`build.context`, `dockerfile`); with no compose declaration it is the Dockerfile's parent.
+  A leading `/` and every `../` are stripped, as Docker does
+  ([Dockerfile reference](https://docs.docker.com/reference/dockerfile/#copy)).
+- **Compose** — `build.context`, `build.dockerfile` (relative to its context) and every relative
+  bind mount of a **file** (`./conf/app.conf:/etc/app.conf` and the long `type: bind` form) are
+  checked against the compose file's directory. A missing bind **directory** (`./logs`,
+  `./models`) is a note: Docker creates it empty on first start, so it never fails the start.
+- **Skipped with a note, never accused:** `COPY --from=` (another stage or image), a remote
+  `ADD` URL, a source carrying a build variable (`${ARG}`), a wildcard (resolved through its
+  literal directory prefix), an absolute host path, a named volume, `dockerfile_inline`, a
+  remote build context, and a **variant** Dockerfile (`Dockerfile.umami`) that no compose build
+  declares and whose sources resolve nowhere in the tree — an upstream recipe kept for
+  reference, not ours to judge. The note is one line per file in the `Build Path Subsystem`
+  section.
+- **Generated paths are declared, not tolerated:** `build-path-allowlist.txt` at the audit root,
+  one repository-relative prefix per line, `#` starts a comment.
+- Runs in the `hub` and `homelab` scopes (`--tag infra`, `--only BUILD-PATH-EXISTS`); the read-only
+  mirror and `golden/` copies are not walked, because their paths belong to the source host.
+
 ## DRY engine coverage (`ARCH-DRY-DUPLICATION`, v4.1 — 2026-10-09)
 
 The DRY engine runs in **two layers** and grades severity (it never silences):
@@ -58,6 +85,28 @@ The DRY engine runs in **two layers** and grades severity (it never silences):
 `run_quality_gate` blocks **only** on `Error` DRY findings; `Warning` findings are counted and surfaced without rejecting delivery.
 
 See the vault runbook [`../stenio-troubleshooting.md`](../stenio-troubleshooting.md) §6 for the "single emission point" remediation recipe and the multi-language (Fase 4) decision.
+
+## Shared helpers of the analysis tools (2026-12-04)
+
+The graph, semantic, CI and release tools each carried a private copy of the same prologues; they
+now call one implementation. A change to either side goes to the shared owner, never to a second
+copy — the gate is what caught the duplicates in the first place:
+
+| Repetition | Single owner |
+|---|---|
+| Vault corpus walk (the skipped folders live in one list; `.md` files only) | `vault::markdown_notes` — `graph.rs` and `semantic.rs` read it, so the graph and the index can never see a different corpus |
+| Resolving one wikilink or relative `.md` link (edge, dedupe, broken link) | `graph::LinkSink::connect` |
+| clap parse where `--help`/`--version` is a successful run | `util::parse_cli` (exit code from `util::usage_exit`) |
+| `pre-release`/`verify-release` prologue (argv + the `[frappe]` config section) | `config::release_prologue` over `config::ReleaseArgs` |
+| Rule-id prefixes a narrowed scope keeps | `selectors::scope_keeps` — `pipeline.rs` and `ci.rs` both read it |
+| A GB-272 Cargo compile exclusion finding | `ci::exclusion_violation` |
+| The `.sh` scripts a CI step calls, one level deep | `ci::scan_called_scripts` |
+
+Measured with `stenio --gate --path .` on 2026-12-04: **80 findings before, 69 after**; every
+finding that named `graph.rs`, `semantic.rs`, `compare_engines.rs`, `sweep.rs`, `ci.rs` or
+`verify_release.rs` is gone and no new one appeared. Two of the 15 were echoes: a cross-file
+finding is printed once, but a per-file tally that greps the whole line counts the duplicate target
+too, so a slice's size is the finding's **left-hand path**, not every path the line mentions.
 
 ## Backlog traceability coverage (`DOC-BACKLOG-*`, v4.4.0 — 2026-10-12)
 
@@ -103,6 +152,34 @@ parent). This lets the operational tooling live in a dedicated repository
 
 `src/tools.rs` carries **no Guardian anchors**, so the change is tamper-neutral
 (verified with `stenio --guardian`: 13 modules, zero tampering).
+
+## Docker socket proxy coverage (`INFRA-COMPOSE-SOCKET-PROXY*`, v5.9.0 — 2026-12-04)
+
+Nothing in the engine read a compose file for `POST` or for the port bind, so the fleet's
+Docker socket proxies were audited by hand for months and the leak in `GET /containers/{id}/json`
+went unseen (GB-323). Two rules now read the proxy's own compose, from the same
+`check_compose_file()` materialization point as the other `INFRA-COMPOSE-*` checks — so they
+also cover the NAS mirror (`audit_compose_dir()`):
+
+- **`INFRA-COMPOSE-SOCKET-PROXY`** (**ERROR**, WARN in the read-only mirror) — a service that
+  proxies the daemon (`docker-socket-proxy` image, or any service mounting
+  `/var/run/docker.sock` and declaring `POST`/`EXEC`/`CONTAINERS`/`GET`) must keep
+  `POST=0` and `EXEC=0`: tecnativa's `haproxy.cfg` denies every non-GET request unless
+  `env(POST)` is truthy, and `EXEC` is a shell inside any container. The published port must be
+  loopback (`127.0.0.0/8`, `::1`, `localhost`) or a tailnet address
+  (`100.64.0.0/10`, `*.ts.net`) — a wildcard (`0.0.0.0`, `::`, no host IP) or a LAN address is
+  a finding naming the bind. Under `network_mode: host` the image listens on `:2375` unless
+  `BIND_CONFIG` says otherwise, so a host-networked proxy without a loopback/tailnet
+  `BIND_CONFIG` is the wildcard.
+- **`INFRA-COMPOSE-SOCKET-PROXY-INSPECT`** (**WARN**) — `POST=0` makes the proxy read-only, not
+  safe: `GET /containers/{id}/json` is a read under `/containers` and returns `Config.Env`
+  (`BORG_PASSPHRASE` on psicopompo, `MYSQL_ROOT_PASSWORD` on kuaray). The warning fires when
+  `CONTAINERS=1`, `GET` is not `0`, and the bind is reachable from another machine. It is
+  silent on a loopback-only bind, when no port is published, when `GET=0`, or when the compose
+  declares the L7 guard in front with the label `homelab.socket-proxy.guard: <service>`.
+
+Exemptions are data, not code: the guard label is read from the compose like
+`homelab.restart-exempt` and `homelab.healthcheck`. No new dependency, no Guardian anchor.
 
 ## GPU unification coverage (`HOMELAB-GPU-UNIFIED`, v4.5.0 — 2026-10-12)
 
@@ -418,6 +495,29 @@ the pinned approvals are sent (`merge_approve`) to the ledger host. The host rec
 command is refused inside an agent session or without an interactive terminal, on the remote path
 as well as the local one; the mutation proofs are in `src/hub/owner_test.rs` and
 `tests/hub_remote.rs`.
+
+## Unreleased (GB-317): a network call with no time bound
+
+`INFRA-NET-NO-TIMEOUT` (WARNING during rollout) lives in `src/shell.rs` (`net_findings`,
+`unit_check`) and is registered in `shell::IDS`, so it runs with `--tag shell` and with any
+`--path`. It judges `curl`, `xh`, `wget`, `ssh` and `tailscale ssh` in shell scripts and in a
+unit's `ExecStart=`:
+
+- Bound: `timeout N` in front (also `timeout -k N M`), `--max-time`/`-m` for curl,
+  `--timeout`/`-t` for xh, `--timeout`/`-T`/`--read-timeout` for wget, `-o ConnectTimeout=N`
+  for ssh, or an option bag (`CURL=(-s -m 25 …)` with `curl "${CURL[@]}"`). `--connect-timeout`
+  alone does not count: it bounds the handshake, not a transfer that stalls afterwards.
+- Declared exception: `# net-timeout-exempt: <reason>` on the call's line or alone on the line
+  above it. A marker with no reason silences nothing, the same rule `[[ci.parity_exclude]]` and
+  `homelab.restart-exempt` follow.
+- `ExecStart=` is joined across continuations, so a bound written on the second physical line
+  counts; `TimeoutStartSec` is unlimited when the unit declares none.
+- Motivation: the ntfy publisher's `curl`, the `xh` poll and the Kuma dump's `tailscale ssh` each
+  hung in the fleet (guide `notification-load-reduction.md` §F9, HB-150). Measured on
+  psicopompo 2026-12-04: the three pre-fix lines fire; the shipped, bounded versions are silent;
+  `scripts/sync-opencode-go-models.sh` (an unbounded `xh`) and
+  `scripts/agent-harness/push-host.sh` (`ssh` without `ConnectTimeout`) are the first real
+  findings of the rollout.
 
 ## Unreleased (GB-513): the spec approval gate
 

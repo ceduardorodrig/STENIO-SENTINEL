@@ -6,12 +6,11 @@
 //! come from `docker inspect` (fixed command) and follow `INFRA-COMPOSE-RESTART-POLICY`.
 
 use clap::Parser;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::config::{ParityFile, SteniocheckConfig};
+use crate::config::{ParityFile, SteniocheckConfig, UnitTimeout};
 use crate::verify_release::{Cmd, Ctx, Fake, SshTransport, Transport, safe};
 
 #[derive(Parser, Debug)]
@@ -158,6 +157,271 @@ fn host_output(t: &dyn Transport, cmd: &Cmd) -> Result<String, String> {
     }
 }
 
+const DEFAULT_MARK: &str = "@@@DEFAULT@@@";
+const CAT_MARK: &str = "@@@CAT@@@";
+
+/// A systemd time span, in microseconds, or one of the two states that are not a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Span {
+    Micros(u64),
+    /// `infinity`, and the `0` systemd also reads as "no timeout".
+    Infinite,
+    /// An empty assignment, which resets the value to the manager default.
+    Reset,
+}
+
+/// Parses the time spans `systemctl show` prints and unit files accept (`10s`, `1min 30s`,
+/// `90`, `infinity`). Unit-less numbers are seconds (`systemd.service(5)`).
+fn parse_span(raw: &str) -> Option<Span> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Some(Span::Reset);
+    }
+    if text.eq_ignore_ascii_case("infinity") {
+        return Some(Span::Infinite);
+    }
+    let (mut rest, mut micros, mut tokens) = (text, 0u128, 0u32);
+    while !rest.trim_start().is_empty() {
+        rest = rest.trim_start();
+        let number_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if number_end == 0 {
+            return None;
+        }
+        let number: f64 = rest[..number_end].parse().ok()?;
+        let tail = &rest[number_end..];
+        let unit_end = tail
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(tail.len());
+        let factor = match tail[..unit_end].trim() {
+            "" | "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000.0,
+            "ms" | "msec" | "msecs" => 1_000.0,
+            "us" | "usec" | "usecs" => 1.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000_000.0,
+            "d" | "day" | "days" => 86_400_000_000.0,
+            "w" | "week" | "weeks" => 604_800_000_000.0,
+            _ => return None,
+        };
+        micros = micros.saturating_add((number * factor).round() as u128);
+        tokens += 1;
+        rest = &tail[unit_end..];
+    }
+    if tokens == 0 {
+        return None;
+    }
+    if micros == 0 {
+        return Some(Span::Infinite);
+    }
+    Some(Span::Micros(u64::try_from(micros).unwrap_or(u64::MAX)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimeoutSetting {
+    span: Span,
+    /// `arquivo:linha` of the assignment that set it.
+    origin: String,
+}
+
+/// Walks `systemctl cat` output in the order systemd merges it: the main unit file first, then
+/// every drop-in by lexicographic name, so the last assignment of a scalar directive wins
+/// (`systemd.unit(5)`, "Multiple drop-in files ... are applied in lexicographic order").
+fn chain_timeouts(cat: &str) -> BTreeMap<String, TimeoutSetting> {
+    let mut out = BTreeMap::new();
+    let (mut path, mut line_no, mut section) = (String::new(), 0usize, String::new());
+    let mut prev_blank = true;
+    for raw in cat.lines() {
+        // `systemctl cat` heads every file with a blank line and `# /absolute/path`.
+        if prev_blank && raw.starts_with("# /") {
+            path = raw[2..].trim().to_string();
+            line_no = 0;
+            section.clear();
+            prev_blank = false;
+            continue;
+        }
+        if !path.is_empty() {
+            line_no += 1;
+        }
+        prev_blank = raw.trim().is_empty();
+        let text = raw.trim();
+        if text.is_empty() || text.starts_with('#') || text.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = text.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
+        }
+        if section != "Service" {
+            continue;
+        }
+        let Some((key, value)) = text.split_once('=') else {
+            continue;
+        };
+        let Some(span) = parse_span(value) else {
+            continue;
+        };
+        let setting = TimeoutSetting {
+            span,
+            origin: format!("{path}:{line_no}"),
+        };
+        match key.trim() {
+            // `TimeoutSec=` is the shorthand that sets both.
+            "TimeoutSec" => {
+                out.insert("TimeoutStartSec".to_string(), setting.clone());
+                out.insert("TimeoutStopSec".to_string(), setting);
+            }
+            k @ ("TimeoutStartSec" | "TimeoutStopSec") => {
+                out.insert(k.to_string(), setting);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn prop_map(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
+}
+
+/// Splits the one round trip into `systemctl show` values, manager defaults, and the chain.
+fn timeout_report(out: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>, &str) {
+    let (head, cat) = match out.split_once(CAT_MARK) {
+        Some(pair) => pair,
+        None => (out, ""),
+    };
+    match head.split_once(DEFAULT_MARK) {
+        Some((show, defaults)) => (prop_map(show), prop_map(defaults), cat),
+        None => (prop_map(head), BTreeMap::new(), cat),
+    }
+}
+
+struct TimeoutJudgement {
+    ok: bool,
+    said: String,
+}
+
+/// The three parsed slices a judgement reads: effective values, manager defaults, chain.
+struct TimeoutView<'a> {
+    shown: &'a BTreeMap<String, String>,
+    defaults: &'a BTreeMap<String, String>,
+    chain: &'a BTreeMap<String, TimeoutSetting>,
+}
+
+/// One property: the effective value `systemd show` reports, the minimum, and the assignment
+/// that produced it. A chain that disagrees with `systemctl show` is a FAIL, never a guess.
+fn judge_timeout(
+    label: &str,
+    property: &str,
+    shown_key: &str,
+    default_key: &str,
+    minimum: Option<u64>,
+    view: &TimeoutView<'_>,
+) -> TimeoutJudgement {
+    let raw = view.shown.get(shown_key).cloned().unwrap_or_default();
+    let shown_span = parse_span(&raw);
+    let default_raw = view.defaults.get(default_key).cloned().unwrap_or_default();
+    let default_span = parse_span(&default_raw);
+    let setting = view.chain.get(property);
+    let (span, origin) = match setting {
+        Some(s) if s.span == Span::Reset => (
+            default_span,
+            format!("{} (resets to {default_key}={default_raw})", s.origin),
+        ),
+        Some(s) => (Some(s.span), s.origin.clone()),
+        None => (
+            default_span,
+            format!("default ({default_key}={default_raw})"),
+        ),
+    };
+    if shown_span.is_none() {
+        return TimeoutJudgement {
+            ok: false,
+            said: format!("{label} unreadable ({shown_key} missing)"),
+        };
+    }
+    if let (Some(s), Some(effective)) = (setting, shown_span)
+        && s.span != Span::Reset
+        && s.span != effective
+    {
+        return TimeoutJudgement {
+            ok: false,
+            said: format!(
+                "{label} {raw} from systemd but {} sets a different value: origin unresolved",
+                s.origin
+            ),
+        };
+    }
+    let effective = span.or(shown_span);
+    let below = match (minimum, effective) {
+        (None, _) => false,
+        (_, Some(Span::Infinite)) => false,
+        (Some(min), Some(Span::Micros(micros))) => micros < min.saturating_mul(1_000_000),
+        (Some(_), _) => true,
+    };
+    let comparison = match minimum {
+        Some(min) if below => format!(" < {min}s"),
+        Some(min) => format!(" >= {min}s"),
+        None => String::new(),
+    };
+    let said = format!("{label} {raw}{comparison} from {origin}");
+    TimeoutJudgement { ok: !below, said }
+}
+
+/// Effective `TimeoutStartSec`/`TimeoutStopSec` of one unit, from the whole drop-in chain, with
+/// the `arquivo:linha` that produced each value (GB-315).
+pub fn check_unit_timeouts(t: &dyn Transport, spec: &UnitTimeout) -> Line {
+    let name = format!("unit-timeout {}", spec.unit);
+    if spec.min_stop_secs.is_none() && spec.min_start_secs.is_none() {
+        return line(
+            Verdict::Fail,
+            &name,
+            "no min_stop_secs or min_start_secs declared",
+        );
+    }
+    if !safe(&spec.unit, "@/") {
+        return line(Verdict::Fail, &name, "unsafe unit name");
+    }
+    let out = match host_output(t, &Cmd::UnitTimeoutChain(spec.unit.clone())) {
+        Ok(out) => out,
+        Err(e) => return line(Verdict::Fail, &name, e),
+    };
+    let (shown, defaults, cat) = timeout_report(&out);
+    let chain = chain_timeouts(cat);
+    let view = TimeoutView {
+        shown: &shown,
+        defaults: &defaults,
+        chain: &chain,
+    };
+    let stop = judge_timeout(
+        "stop",
+        "TimeoutStopSec",
+        "TimeoutStopUSec",
+        "DefaultTimeoutStopUSec",
+        spec.min_stop_secs,
+        &view,
+    );
+    let start = judge_timeout(
+        "start",
+        "TimeoutStartSec",
+        "TimeoutStartUSec",
+        "DefaultTimeoutStartUSec",
+        spec.min_start_secs,
+        &view,
+    );
+    let ok = stop.ok && start.ok;
+    let detail = format!("{}; {}", stop.said, start.said);
+    line(
+        if ok { Verdict::Pass } else { Verdict::Fail },
+        &name,
+        detail,
+    )
+}
+
 /// A service that restarted more than `max` times, or whose program could not be executed
 /// (status 203, as for a missing `ExecStart` binary) (GB-424).
 pub fn check_units(t: &dyn Transport, max: u64) -> Line {
@@ -295,16 +559,6 @@ pub fn check_version(t: &dyn Transport, container: &str) -> Line {
     }
 }
 
-fn local_hash(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(
-        Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
-}
-
 pub fn run_cli(argv: &[String]) -> i32 {
     let a = match HostArgs::try_parse_from(argv) {
         Ok(a) => a,
@@ -332,6 +586,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         || files
             .iter()
             .any(|f| !safe(&f.path, "/") || !f.path.starts_with('/'))
+        || parity.unit_timeouts.iter().any(|u| !safe(&u.unit, "@/"))
     {
         eprintln!("unsafe host or path in [parity]: refusing to run");
         return 2;
@@ -348,7 +603,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
     );
     let mut lines: Vec<Line> = files
         .iter()
-        .map(|f| check_parity(&t, f, local_hash(&a.repo_root.join(&f.repo))))
+        .map(|f| {
+            check_parity(
+                &t,
+                f,
+                crate::util::sha256_file_hex(&a.repo_root.join(&f.repo)),
+            )
+        })
         .collect();
     lines.push(check_policies(&t));
     if let Some(max) = parity.unit_restarts_max {
@@ -356,6 +617,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
     }
     if let Some(max) = parity.failed_units_max {
         lines.push(check_failed_units(&t, max));
+    }
+    for spec in parity
+        .unit_timeouts
+        .iter()
+        .filter(|u| u.host.as_deref().is_none_or(|h| h == a.host))
+    {
+        lines.push(check_unit_timeouts(&t, spec));
     }
     if !container.is_empty() {
         lines.push(check_version(&t, &container));
@@ -416,6 +684,25 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         "session-1.scope loaded failed failed x\nsession-22.scope loaded failed failed y\n",
     );
     let said = check_failed_units(&missing, 1);
+    let principal = "# /usr/lib/systemd/system/docker.service\n[Service]\nType=notify\nTimeoutStartSec=0\nTimeoutStopSec=5s\n";
+    let dropin =
+        "\n# /etc/systemd/system/docker.service.d/20-timeout.conf\n[Service]\nTimeoutStopSec=60s\n";
+    let timeout_fake = |cat: &str, stop: &str| {
+        let mut m = BTreeMap::new();
+        let report = format!(
+            "TimeoutStartUSec=infinity\nTimeoutStopUSec={stop}\n@@@DEFAULT@@@\nDefaultTimeoutStartUSec=1min 30s\nDefaultTimeoutStopUSec=10s\n@@@CAT@@@\n{cat}"
+        );
+        m.insert(Cmd::UnitTimeoutChain("docker.service".into()), (0, report));
+        Fake(m)
+    };
+    let timeout_spec = UnitTimeout {
+        host: None,
+        unit: "docker.service".into(),
+        min_stop_secs: Some(30),
+        min_start_secs: None,
+    };
+    let overridden = timeout_fake(&format!("{principal}{dropin}"), "1min");
+    let removed = timeout_fake(principal, "5s");
     vec![
         (
             "verify-host healthy units pass".to_string(),
@@ -463,6 +750,23 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             "verify-host version parity unconfigured".to_string(),
             check_version(&bad, "").verdict == Verdict::Pass,
         ),
+        (
+            "verify-host effective timeout comes from the last drop-in".to_string(),
+            {
+                let l = check_unit_timeouts(&overridden, &timeout_spec);
+                l.verdict == Verdict::Pass
+                && l.detail.contains("stop 1min >= 30s from /etc/systemd/system/docker.service.d/20-timeout.conf:2")
+            },
+        ),
+        (
+            "verify-host fails when the timeout drop-in is removed".to_string(),
+            {
+                let l = check_unit_timeouts(&removed, &timeout_spec);
+                l.verdict == Verdict::Fail
+                    && l.detail
+                        .contains("stop 5s < 30s from /usr/lib/systemd/system/docker.service:4")
+            },
+        ),
     ]
 }
 
@@ -473,5 +777,69 @@ mod tests {
     #[test]
     fn fixtures() {
         assert!(self_test_cases().iter().all(|(_, ok)| *ok));
+    }
+
+    #[test]
+    fn chain_applies_drop_ins_in_lexicographic_order() {
+        let cat = "# /usr/lib/systemd/system/docker.service\n[Service]\nTimeoutStopSec=10s\n\n\
+                   # /etc/systemd/system/docker.service.d/10-first.conf\n[Service]\nTimeoutStopSec=20s\n\n\
+                   # /etc/systemd/system/docker.service.d/20-last.conf\n[Service]\nTimeoutStopSec=60s\n";
+        let chain = chain_timeouts(cat);
+        let stop = chain.get("TimeoutStopSec");
+        assert_eq!(
+            stop.map(|s| (s.span, s.origin.as_str())),
+            Some((
+                Span::Micros(60_000_000),
+                "/etc/systemd/system/docker.service.d/20-last.conf:2"
+            ))
+        );
+    }
+
+    #[test]
+    fn timeout_sec_sets_both_and_zero_is_infinity() {
+        let cat = "# /etc/systemd/system/x.service\n[Service]\nTimeoutSec=0\n";
+        let chain = chain_timeouts(cat);
+        assert_eq!(
+            chain.get("TimeoutStartSec").map(|s| s.span),
+            Some(Span::Infinite)
+        );
+        assert_eq!(
+            chain.get("TimeoutStopSec").map(|s| s.span),
+            Some(Span::Infinite)
+        );
+    }
+
+    #[test]
+    fn span_parser_reads_systemd_syntax() {
+        assert_eq!(parse_span("90"), Some(Span::Micros(90_000_000)));
+        assert_eq!(parse_span("1min 30s"), Some(Span::Micros(90_000_000)));
+        assert_eq!(parse_span("1500ms"), Some(Span::Micros(1_500_000)));
+        assert_eq!(parse_span("infinity"), Some(Span::Infinite));
+        assert_eq!(parse_span("banana"), None);
+    }
+
+    /// The human-visible proof: run with `cargo test --bin stenio effective_timeout -- --nocapture`.
+    #[test]
+    fn effective_timeout_reports_the_drop_in_and_its_line() {
+        let cat = "# /usr/lib/systemd/system/docker.service\n[Service]\nType=notify\n\
+                   TimeoutStartSec=0\nTimeoutStopSec=5s\n\n\
+                   # /etc/systemd/system/docker.service.d/20-timeout.conf\n[Service]\n\
+                   TimeoutStopSec=60s\n";
+        let report = format!(
+            "TimeoutStartUSec=infinity\nTimeoutStopUSec=1min\n@@@DEFAULT@@@\n\
+             DefaultTimeoutStartUSec=1min 30s\nDefaultTimeoutStopUSec=10s\n@@@CAT@@@\n{cat}"
+        );
+        let mut m = BTreeMap::new();
+        m.insert(Cmd::UnitTimeoutChain("docker.service".into()), (0, report));
+        let spec = UnitTimeout {
+            host: None,
+            unit: "docker.service".into(),
+            min_stop_secs: Some(30),
+            min_start_secs: None,
+        };
+        let l = check_unit_timeouts(&Fake(m), &spec);
+        println!("{:?} {}: {}", l.verdict, l.name, l.detail);
+        assert_eq!(l.verdict, Verdict::Pass);
+        assert!(l.detail.contains("docker.service.d/20-timeout.conf:2"));
     }
 }

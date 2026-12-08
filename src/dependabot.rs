@@ -159,18 +159,20 @@ fn covers(update: &Update, lock: &Lockfile) -> bool {
         })
 }
 
+/// The strings of a YAML sequence, or an empty list when the key is absent or not a sequence.
+fn yaml_strings(v: Option<&serde_yaml::Value>) -> Vec<String> {
+    v.and_then(|s| s.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Reads the `updates:` list. A document with no `updates` key yields an empty list.
 pub fn parse_updates(yaml: &str) -> Result<Vec<Update>, String> {
     let doc: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
-    let strings = |v: Option<&serde_yaml::Value>| -> Vec<String> {
-        v.and_then(|s| s.as_sequence())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
     let Some(items) = doc.get("updates").and_then(|u| u.as_sequence()) else {
         return Ok(Vec::new());
     };
@@ -187,7 +189,7 @@ pub fn parse_updates(yaml: &str) -> Result<Vec<Update>, String> {
                 .and_then(|d| d.as_str())
                 .map(|d| vec![d.to_string()])
                 .unwrap_or_default(),
-            globs: strings(item.get("directories")),
+            globs: yaml_strings(item.get("directories")),
         })
         .collect())
 }
@@ -519,15 +521,6 @@ pub fn parse_ignore_major(yaml: &str) -> Result<Vec<IgnoreMajor>, String> {
     let Some(items) = doc.get("updates").and_then(|u| u.as_sequence()) else {
         return Ok(Vec::new());
     };
-    let strs = |v: Option<&serde_yaml::Value>| -> Vec<String> {
-        v.and_then(|s| s.as_sequence())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
     let mut out = Vec::new();
     for item in items {
         let Some(ignores) = item.get("ignore").and_then(|i| i.as_sequence()) else {
@@ -536,7 +529,7 @@ pub fn parse_ignore_major(yaml: &str) -> Result<Vec<IgnoreMajor>, String> {
         let mut why = Vec::new();
         for ig in ignores {
             let name = ig.get("dependency-name").and_then(|n| n.as_str());
-            if strs(ig.get("update-types"))
+            if yaml_strings(ig.get("update-types"))
                 .iter()
                 .any(|t| t == "version-update:semver-major")
             {
@@ -552,7 +545,7 @@ pub fn parse_ignore_major(yaml: &str) -> Result<Vec<IgnoreMajor>, String> {
         if why.is_empty() {
             continue;
         }
-        let mut dirs = strs(item.get("directories"));
+        let mut dirs = yaml_strings(item.get("directories"));
         if let Some(d) = item.get("directory").and_then(|d| d.as_str()) {
             dirs.push(d.to_string());
         }

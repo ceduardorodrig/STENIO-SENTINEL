@@ -330,6 +330,8 @@ fn close(id: &str, note: &str) -> CloseItem {
         id: id.to_string(),
         state: "resolved".to_string(),
         note: note.to_string(),
+        proof: None,
+        provisional: false,
     }
 }
 
@@ -446,4 +448,285 @@ fn batch_file_format() {
     assert_eq!(items[0].state, "resolved");
     assert_eq!(items[1].state, "discarded");
     assert!(parse_batch("GB-001 done\n", "resolved").is_err());
+}
+
+// ── GB-673: a discarded row reads the mother its note names ───────────────────────────────────
+
+fn discard(id: &str, note: &str) -> CloseItem {
+    CloseItem {
+        id: id.to_string(),
+        state: "discarded".to_string(),
+        note: note.to_string(),
+        proof: None,
+        provisional: false,
+    }
+}
+
+/// `GB-002` is discarded; `GB-003` is open beside it. The mother named in the note decides.
+fn discard_vault(name: &str, active: &str, archive: &str) -> Vault {
+    Vault::new(name, active, archive, "GB-002")
+}
+
+#[test]
+fn gb673_mother_is_the_first_id_and_the_explicit_row_form_wins() {
+    use super::mother::named_mother;
+    // The measured 2026-12-04 note: the mother first, the closed target explained afterwards.
+    assert_eq!(
+        named_mother(
+            "consolidado em GB-672 (mae criada porque GB-058 ja fechou como J)",
+            "GB-085"
+        )
+        .as_deref(),
+        Some("GB-672")
+    );
+    // `row:<ID>` is the explicit form and wins over an earlier bare id.
+    assert_eq!(
+        named_mother("superseded by GB-058, row:GB-672", "GB-085").as_deref(),
+        Some("GB-672")
+    );
+    // Not an id: an encoding, a word glued to a prefix, the row itself.
+    assert_eq!(
+        named_mother("written in UTF-8, see emgb-100", "GB-085"),
+        None
+    );
+    assert_eq!(named_mother("GB-085 again", "GB-085"), None);
+}
+
+#[test]
+fn gb673_discard_refuses_a_mother_that_does_not_exist_and_writes_nothing() {
+    let v = discard_vault(
+        "mother-missing",
+        &(row("GB-002", "child", "🟡") + &row("GB-003", "mother", "🟡")),
+        &done("GB-001", "old", "🟡"),
+    );
+    let before = (
+        v.read("governance/backlog.md"),
+        v.read("governance/backlog-archive.md"),
+    );
+    let err = plan(
+        v.root(),
+        &[discard("GB-002", "consolidado em GB-999")],
+        "2026-12-05",
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(err.contains("mother_missing"), "{err}");
+    assert!(err.contains("GB-999") && err.contains("GB-002"), "{err}");
+    assert_eq!(
+        before,
+        (
+            v.read("governance/backlog.md"),
+            v.read("governance/backlog-archive.md")
+        )
+    );
+}
+
+#[test]
+fn gb673_discard_closes_under_an_open_absorbent_mother_and_says_what_it_checked() {
+    let active = row("GB-002", "child", "🟡")
+        + "| **GB-003** | **Stenio: GRAPH.** Status: open. Classe: D | [d](doc.md) | 🟠 | open | 2026-12-04 | — |\n";
+    let v = discard_vault("mother-open", &active, &done("GB-001", "old", "🟡"));
+    let Ok(p) = plan(
+        v.root(),
+        &[discard("GB-002", "consolidado em GB-003")],
+        "2026-12-05",
+    ) else {
+        panic!("plan refused an open, absorbent mother");
+    };
+    assert_eq!(p.checks.len(), 1, "{:?}", p.checks);
+    assert!(p.checks[0].contains("mother GB-003"), "{:?}", p.checks);
+    assert!(p.checks[0].contains("class D"), "{:?}", p.checks);
+    assert!(
+        p.checks[0].contains("human judgement"),
+        "the command must not pretend to judge coverage: {:?}",
+        p.checks
+    );
+    assert!(apply(&p).is_ok());
+    assert!(!v.read("governance/backlog.md").contains("GB-002"));
+    assert!(
+        v.read("governance/backlog-archive.md")
+            .contains("| **GB-002** |")
+    );
+}
+
+#[test]
+fn gb673_discard_refuses_a_mother_archived_as_resolved_and_names_the_archive() {
+    let v = discard_vault(
+        "mother-closed",
+        &(row("GB-002", "child", "🟡") + &row("GB-003", "mother", "🟡")),
+        &done("GB-001", "old", "🟡"),
+    );
+    let err = plan(
+        v.root(),
+        &[discard("GB-002", "consolidado em GB-001")],
+        "2026-12-05",
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(err.contains("mother_closed"), "{err}");
+    assert!(
+        err.contains("GB-001") && err.contains("backlog-archive.md"),
+        "{err}"
+    );
+    assert!(err.contains("resolved"), "{err}");
+    assert!(v.read("governance/backlog.md").contains("GB-002"));
+}
+
+#[test]
+fn gb673_discard_refuses_a_mother_discarded_in_the_same_batch() {
+    let v = discard_vault(
+        "mother-same-batch",
+        &(row("GB-002", "child", "🟡") + &row("GB-003", "mother", "🟡")),
+        "",
+    );
+    let batch = [
+        discard("GB-002", "consolidado em GB-003"),
+        discard("GB-003", "duplicata da faixa"),
+    ];
+    let err = plan(v.root(), &batch, "2026-12-05")
+        .err()
+        .unwrap_or_default();
+    assert!(err.contains("mother_discarded"), "{err}");
+    assert!(err.contains("same batch"), "{err}");
+}
+
+#[test]
+fn gb673_discard_refuses_a_mother_whose_class_cannot_absorb() {
+    let head =
+        "| ID | Item | Ref | Sev | State | Origin | Classe |\n|---|---|---|---|---|---|---|\n";
+    let active = format!(
+        "{head}| **GB-002** | child | [d](doc.md) | 🟡 | open | 2026-12-04 | — |\n| **GB-003** | mother | [d](doc.md) | 🟡 | open | 2026-12-04 | X |\n"
+    );
+    let v = Vault::new(
+        "mother-class",
+        &active,
+        &done("GB-001", "old", "🟡"),
+        "GB-002",
+    );
+    let err = plan(
+        v.root(),
+        &[discard("GB-002", "consolidado em GB-003")],
+        "2026-12-05",
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(err.contains("mother_class"), "{err}");
+    assert!(err.contains("class X"), "{err}");
+}
+
+#[test]
+fn gb673_discard_without_a_mother_still_closes() {
+    // GB-009/176/182/245/321 were exactly this: a standalone discard has no mother to resolve.
+    let v = discard_vault(
+        "standalone",
+        &(row("GB-002", "child", "🟡") + &row("GB-003", "other", "🟡")),
+        &done("GB-001", "old", "🟡"),
+    );
+    let Ok(p) = plan(
+        v.root(),
+        &[discard("GB-002", "obsolete: the object no longer exists")],
+        "2026-12-05",
+    ) else {
+        panic!("a standalone discard must still close");
+    };
+    assert!(p.checks.is_empty(), "{:?}", p.checks);
+    assert!(apply(&p).is_ok());
+    assert!(
+        v.read("governance/backlog-archive.md")
+            .contains("| **GB-002** |")
+    );
+}
+
+// ── GB-1 and GB-001 are the same row for every verb ────────────────────────────────────────────
+
+/// A close of `id` over the same queue, returning the two files it produced.
+fn closed_with(name: &str, id: &str) -> (String, String) {
+    let active = row("GB-001", "target", "🟡") + &row("GB-002", "keep", "🟡");
+    let v = Vault::new(
+        name,
+        &active,
+        &done("GB-000", "old", "🟡"),
+        "GB-001, GB-002",
+    );
+    let Ok(p) = plan(v.root(), &[close(id, "done")], "2026-12-06") else {
+        panic!("plan refused {id}");
+    };
+    assert!(apply(&p).is_ok(), "apply refused {id}");
+    (
+        v.read("governance/backlog.md"),
+        v.read("governance/backlog-archive.md"),
+    )
+}
+
+#[test]
+fn close_reads_the_short_and_padded_spellings_as_one_row() {
+    assert_eq!(
+        closed_with("idcanon-short", "GB-1"),
+        closed_with("idcanon-padded", "GB-001")
+    );
+}
+
+#[test]
+fn note_reads_the_short_and_padded_spellings_as_one_row() {
+    let active = row("GB-001", "target", "🟡");
+    let short = Vault::new("idcanon-note-short", &active, "", "GB-001");
+    let padded = Vault::new("idcanon-note-padded", &active, "", "GB-001");
+    let one = super::note::plan_note(short.root(), "gb-1", "checked", "2026-12-06");
+    let two = super::note::plan_note(padded.root(), "GB-001", "checked", "2026-12-06");
+    let Ok(short_change) = one else {
+        panic!("plan_note refused GB-1");
+    };
+    let Ok(padded_change) = two else {
+        panic!("plan_note refused GB-001");
+    };
+    assert_eq!(short_change.after(), padded_change.after());
+    assert_eq!(short_change.row, padded_change.row);
+    assert!(short_change.row.contains("GB-001"), "{}", short_change.row);
+    assert!(
+        short_change.row.contains("2026-12-06: checked"),
+        "{}",
+        short_change.row
+    );
+}
+
+#[test]
+fn set_state_reads_the_short_and_padded_spellings_as_one_row() {
+    let active = row("GB-001", "target", "🟡");
+    let short = Vault::new("idcanon-state-short", &active, "", "GB-001");
+    let padded = Vault::new("idcanon-state-padded", &active, "", "GB-001");
+    let one = super::set_state::plan_set_state(short.root(), "GB-1", "blocked", "why");
+    let two = super::set_state::plan_set_state(padded.root(), "GB-001", "blocked", "why");
+    let Ok(short_change) = one else {
+        panic!("plan_set_state refused GB-1");
+    };
+    let Ok(padded_change) = two else {
+        panic!("plan_set_state refused GB-001");
+    };
+    assert_eq!(short_change.new, padded_change.new);
+    assert!(short_change.row.contains("GB-001"), "{}", short_change.row);
+    assert!(
+        short_change.row.contains("| blocked |"),
+        "{}",
+        short_change.row
+    );
+}
+
+#[test]
+fn an_absent_id_names_the_nearest_rows_that_do_exist() {
+    let active = row("GB-001", "a", "🟡") + &row("GB-002", "b", "🟡");
+    let v = Vault::new("idcanon-absent", &active, "", "GB-001, GB-002");
+    let closed = plan(v.root(), &[close("GB-9", "done")], "2026-12-06")
+        .err()
+        .unwrap_or_default();
+    assert!(closed.contains("GB-009"), "{closed}");
+    assert!(closed.contains("Nearest existing ids"), "{closed}");
+    assert!(closed.contains("GB-002"), "{closed}");
+    let noted = super::note::plan_note(v.root(), "GB-9", "checked", "2026-12-06")
+        .err()
+        .unwrap_or_default();
+    assert!(noted.contains("Nearest existing ids"), "{noted}");
+    let stated = super::set_state::plan_set_state(v.root(), "GB-9", "blocked", "why")
+        .err()
+        .unwrap_or_default();
+    assert!(stated.contains("Nearest existing ids"), "{stated}");
 }

@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::resource;
-use super::store::{NewEvent, Store, append};
+use super::store::Store;
 use super::{HubError, HubResult};
 
 /// The event recorded when the spec is first written.
@@ -165,20 +165,14 @@ pub fn record(store: &mut Store, worker: &str, kind: &str, payload: &Value) -> H
         ));
     }
     let name = format!("row:{id}");
-    store.write(|tx| {
-        super::ledger::worker(tx, worker)?;
-        append(
-            tx,
-            NewEvent {
-                worker,
-                run: None,
-                kind,
-                resource: &name,
-                payload: payload.clone(),
-            },
-        )?;
-        Ok(())
-    })
+    super::store::write_event(
+        store,
+        |tx| super::ledger::worker(tx, worker).map(|_| ()),
+        worker,
+        kind,
+        &name,
+        payload,
+    )
 }
 
 /// The newest event of `kind` for `row`.
@@ -236,16 +230,21 @@ pub fn enforce_at(conn: &Connection, row: &str, root: Option<&Path>) -> HubResul
         .with("approved_sha256", approved_sha))
 }
 
+/// The newest draft, the newest approval and every review receipt of one row.
+fn events_of(store: &mut Store, id: &str) -> HubResult<(Option<Value>, Option<Value>, Value)> {
+    store.read(|conn| {
+        Ok((
+            latest(conn, DRAFTED, id)?,
+            latest(conn, APPROVED, id)?,
+            reviews(conn, id)?,
+        ))
+    })
+}
+
 /// The ledger half of a row's spec state, for a client that cannot see the files.
 pub fn history(store: &mut Store, row: &str) -> HubResult<Value> {
     let id = resource::row_id(row)?;
-    let (drafted, approved, reviews) = store.read(|conn| {
-        Ok((
-            latest(conn, DRAFTED, &id)?,
-            latest(conn, APPROVED, &id)?,
-            reviews(conn, &id)?,
-        ))
-    })?;
+    let (drafted, approved, reviews) = events_of(store, &id)?;
     Ok(json!({
         "ok": true,
         "row": id,
@@ -260,13 +259,7 @@ pub fn history(store: &mut Store, row: &str) -> HubResult<Value> {
 pub fn state(store: &mut Store, row: &str, root: Option<&Path>) -> HubResult<Value> {
     let id = resource::row_id(row)?;
     let found = discover(&id, root)?;
-    let (drafted, approved, reviews) = store.read(|conn| {
-        Ok((
-            latest(conn, DRAFTED, &id)?,
-            latest(conn, APPROVED, &id)?,
-            reviews(conn, &id)?,
-        ))
-    })?;
+    let (drafted, approved, reviews) = events_of(store, &id)?;
     let mut out = json!({
         "ok": true,
         "row": id,

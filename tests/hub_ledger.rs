@@ -221,6 +221,87 @@ fn a1_a2_a4_claims_are_exclusive_and_all_or_nothing() -> Fallible {
 }
 
 #[test]
+fn a_row_handed_back_without_a_lesson_is_refused_and_none_round_trips() -> Fallible {
+    let f = Fixture::new("lesson")?;
+    let run = f.ok(&[
+        "run", "start", "--path", ".", "--rows", "GB-001", "--slots", "1",
+    ])?;
+    let run = run["run"].as_str().ok_or("no run")?.to_string();
+    let w = f.join("claude")?;
+    let fence = f.claim(&w, "row:GB-001")?.to_string();
+    let base = [
+        "handback",
+        "--worker",
+        &w,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence,
+        "--verdict",
+        "done",
+        "--proof",
+        "p",
+    ];
+    // The engine refuses a row hand-back with no lesson, and writes nothing.
+    let (code, said) = f.hub(&base)?;
+    assert_eq!((code, said["code"].as_str()), (2, Some("usage")), "{said}");
+    assert!(!f.export()?.iter().any(|e| e["type"] == "handback"));
+
+    // `none` is a real answer: the work taught nothing the next agent needs.
+    let mut with_none = base.to_vec();
+    with_none.extend(["--lesson", "none"]);
+    f.ok(&with_none)?;
+    let shown = f.ok(&["run", "show", "--run", &run])?;
+    let item = shown["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["row"] == "GB-001"))
+        .ok_or("no row in the run")?;
+    assert_eq!(item["lesson"], json!("none"), "{item}");
+
+    // A lesson is stored with the row and rides its event.
+    let run = f.ok(&[
+        "run", "start", "--path", ".", "--rows", "GB-002", "--slots", "1",
+    ])?;
+    let run = run["run"].as_str().ok_or("no run")?.to_string();
+    let fence = f.claim(&w, "row:GB-002")?.to_string();
+    f.ok(&[
+        "handback",
+        "--worker",
+        &w,
+        "--row",
+        "GB-002",
+        "--fence",
+        &fence,
+        "--verdict",
+        "done",
+        "--proof",
+        "p",
+        "--lesson",
+        "fingerprint the subdirectory, not the vault root",
+    ])?;
+    let shown = f.ok(&["run", "show", "--run", &run])?;
+    let item = shown["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["row"] == "GB-002"))
+        .ok_or("no row in the run")?;
+    assert_eq!(
+        item["lesson"],
+        json!("fingerprint the subdirectory, not the vault root")
+    );
+    let event = f
+        .export()?
+        .into_iter()
+        .find(|e| e["type"] == "handback" && e["resource"] == "row:GB-002")
+        .ok_or("no handback event")?;
+    assert_eq!(
+        event["payload"]["lesson"],
+        json!("fingerprint the subdirectory, not the vault root")
+    );
+    f.ok(&["audit"])?;
+    Ok(())
+}
+
+#[test]
 fn a3_twenty_processes_claiming_one_row_give_exactly_one_winner() -> Fallible {
     let f = Fixture::new("race")?;
     // One account with a fresh low reading, so the quota gate cannot hide a race.
@@ -326,6 +407,8 @@ fn a5_a6_a7_expiry_takeover_and_stale_fences() -> Fallible {
     f.refused(
         &[
             "handback",
+            "--lesson",
+            "none",
             "--worker",
             &w1,
             "--row",
@@ -362,6 +445,8 @@ fn a_late_hand_back_is_accepted_only_when_nobody_took_the_row() -> Fallible {
     expire();
     let back = f.ok(&[
         "handback",
+        "--lesson",
+        "none",
         "--worker",
         &w1,
         "--row",
@@ -374,11 +459,14 @@ fn a_late_hand_back_is_accepted_only_when_nobody_took_the_row() -> Fallible {
         "test output",
     ])?;
     assert_eq!(back["late"], true, "{back}");
-    // A done row is final: it cannot be claimed or handed back again.
-    f.refused(&["claim", "--worker", &w1, "row:GB-001"], "row_final")?;
+    // A done row is final for every other worker, and for its own once a receipt exists.
+    let w2 = f.join("hermes")?;
+    f.refused(&["claim", "--worker", &w2, "row:GB-001"], "row_final")?;
     f.refused(
         &[
             "handback",
+            "--lesson",
+            "none",
             "--worker",
             &w1,
             "--row",
@@ -392,6 +480,52 @@ fn a_late_hand_back_is_accepted_only_when_nobody_took_the_row() -> Fallible {
         ],
         "handed_back",
     )?;
+    // Its own worker may claim it once more while the receipt is missing, so closure stays
+    // reachable; `hub_proof` records the receipt and closes the row with it.
+    let again = f.ok(&["claim", "--worker", &w1, "row:GB-001"])?;
+    assert!(
+        again["fence"].as_i64().ok_or("fence")? > fence.parse::<i64>()?,
+        "{again}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_claim_including_a_resource_the_worker_already_holds_succeeds() -> Fallible {
+    let f = Fixture::new("renew")?;
+    let (w1, w2) = (f.join("claude")?, f.join("hermes")?);
+    let first = f.claim(&w1, "backlog:GB:write")?;
+
+    // The same worker repeats one of its own resources: success under the new fence, not `held`.
+    let again = f.ok(&["claim", "--worker", &w1, "row:GB-001", "backlog:GB:write"])?;
+    let fence = again["fence"].as_i64().ok_or("fence")?;
+    assert!(fence > first, "{again}");
+    assert_eq!(
+        again["resources"],
+        json!(["row:GB-001", "backlog:GB:write"]),
+        "{again}"
+    );
+    assert_eq!(again["renewed"], json!(["backlog:GB:write"]), "{again}");
+
+    // The repeated resource moved into this fence: one hand-back ends the row and the queue,
+    // and the ledger replays to exactly the claims it stores.
+    f.ok(&[
+        "handback",
+        "--lesson",
+        "none",
+        "--worker",
+        &w1,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence.to_string(),
+        "--verdict",
+        "partial",
+        "--remaining",
+        "still open",
+    ])?;
+    f.claim(&w2, "backlog:GB:write")?;
+    f.ok(&["audit"])?;
     Ok(())
 }
 
@@ -976,7 +1110,8 @@ fn a17_north_star_two_harnesses_one_dies_the_other_finishes() -> Fallible {
         };
         hermes.ok(
             "hub_handback",
-            json!({"worker": w2, "row": r, "fence": fence, "verdict": verdict, "proof": "p"}),
+            json!({"worker": w2, "row": r, "fence": fence, "verdict": verdict, "proof": "p",
+                "lesson": "none"}),
         )?;
     }
     let audit = f.ok(&["audit", "--run", &run, "--require-final"])?;
@@ -1356,5 +1491,80 @@ fn gb414_the_shipped_policy_refuses_only_an_exhausted_window() -> Fallible {
             && text.contains("hub.quota.limit.0 = account claude window session"),
         "{text}"
     );
+    Ok(())
+}
+
+/// A19: a merge claim protects one pull request, not the repository. Two workers hold two
+/// different pull requests of the same repository at the same time; the second ask for one of
+/// them is refused `held`.
+#[test]
+fn a19_two_workers_hold_two_pull_request_claims_of_one_repository() -> Fallible {
+    let f = Fixture::new("merge-claims")?;
+    let (w1, w2, w3) = (f.join("claude")?, f.join("hermes")?, f.join("opencode")?);
+    let one = "merge:ceduardorodrig/stenio-sentinel#1";
+    let two = "merge:ceduardorodrig/stenio-sentinel#2";
+    let first = f.claim(&w1, one)?;
+    let second = f.claim(&w2, two)?;
+    assert!(first > 0 && second > 0);
+    let no = f.refused(&["claim", "--worker", &w3, one], "held")?;
+    assert_eq!(no["holder"], w1.as_str());
+    assert_eq!(no["resource"], one);
+    // Another spelling of the same pull request is the same claim.
+    f.refused(
+        &[
+            "claim",
+            "--worker",
+            &w3,
+            "merge:CeduardoRodrig/Stenio-Sentinel#001",
+        ],
+        "held",
+    )?;
+    // `hub status` says which unit each claim protects.
+    let status = f.ok(&["status"])?;
+    let items = status["items"].as_array().ok_or("no items")?;
+    let held = items
+        .iter()
+        .find(|i| i["resource"] == one)
+        .ok_or("the pull-request claim is not in status")?;
+    assert_eq!(held["claim_scope"], "pull_request");
+    assert_eq!(held["claim_target"], "ceduardorodrig/stenio-sentinel#1");
+    assert!(
+        held["claim_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("one pull request")),
+        "{held}"
+    );
+    Ok(())
+}
+
+/// A20: the repository-wide claim stays for what genuinely conflicts. It excludes every merge
+/// claim of that repository, a merge claim excludes it, and two repository claims still exclude
+/// each other (the tag cut path).
+#[test]
+fn a20_a_repository_claim_still_excludes_the_merges_of_that_repository() -> Fallible {
+    let f = Fixture::new("merge-repo-claim")?;
+    let (w1, w2) = (f.join("claude")?, f.join("hermes")?);
+    let repo = "repo:ceduardorodrig/stenio-sentinel";
+    let merge = "merge:ceduardorodrig/stenio-sentinel#7";
+    let fence = f.claim(&w1, repo)?;
+    let no = f.refused(&["claim", "--worker", &w2, merge], "held")?;
+    assert_eq!(no["resource"], repo);
+    // The repository claim is still shown as such, with what it waits on.
+    let status = f.ok(&["status"])?.to_string();
+    assert!(
+        status.contains("\"claim_scope\":\"repository\""),
+        "{status}"
+    );
+    assert!(status.contains("tag cut"), "{status}");
+    f.ok(&["release", "--worker", &w1, "--fence", &fence.to_string()])?;
+    // The merge claim now stands, and the repository-wide claim (a tag cut) waits for it.
+    let fence = f.claim(&w2, merge)?;
+    let no = f.refused(&["claim", "--worker", &w1, repo], "held")?;
+    assert_eq!(no["resource"], merge);
+    f.ok(&["release", "--worker", &w2, "--fence", &fence.to_string()])?;
+    // With both released, the old repository-wide claim is exclusive exactly as before.
+    let fence = f.claim(&w1, repo)?;
+    f.refused(&["claim", "--worker", &w2, repo], "held")?;
+    f.ok(&["release", "--worker", &w1, "--fence", &fence.to_string()])?;
     Ok(())
 }

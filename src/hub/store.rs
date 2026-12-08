@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::{HubError, HubResult, now_ms};
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// v2 added `results.lesson` (GB-558): the lesson a hand-back carries.
+pub const SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Hash that precedes the first event.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -186,6 +187,32 @@ pub fn append(conn: &Connection, new: NewEvent<'_>) -> HubResult<i64> {
     Ok(seq)
 }
 
+/// Appends one event of `kind` about `resource` in its own transaction, after `gate` accepted it
+/// in the same transaction: the check and the event that depends on it are one write.
+pub fn write_event(
+    store: &mut Store,
+    gate: impl FnOnce(&Connection) -> HubResult<()>,
+    worker: &str,
+    kind: &str,
+    resource: &str,
+    payload: &Value,
+) -> HubResult<()> {
+    store.write(|tx| {
+        gate(tx)?;
+        append(
+            tx,
+            NewEvent {
+                worker,
+                run: None,
+                kind,
+                resource,
+                payload: payload.clone(),
+            },
+        )?;
+        Ok(())
+    })
+}
+
 /// The process that performs an act, as far as it can tell.
 fn actor() -> Value {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -229,6 +256,48 @@ pub fn events(conn: &Connection) -> HubResult<Vec<Event>> {
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// What a ledger holds, table by table: the total that any count printed beside it was counted
+/// from. A verifier that finds zero of these looked at nothing, which is neither a pass nor a
+/// failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Size {
+    pub events: usize,
+    pub claims: usize,
+    pub results: usize,
+    pub questions: usize,
+    pub runs: usize,
+    pub meta: usize,
+}
+
+impl Size {
+    pub fn total(&self) -> usize {
+        self.events + self.claims + self.results + self.questions + self.runs + self.meta
+    }
+
+    pub fn to_json(self) -> Value {
+        serde_json::json!({"events": self.events, "claims": self.claims, "results": self.results,
+            "questions": self.questions, "runs": self.runs, "meta": self.meta,
+            "total": self.total()})
+    }
+}
+
+/// The row count of each table, read in one snapshot.
+pub fn size(conn: &Connection) -> HubResult<Size> {
+    let count = |sql: &str| -> HubResult<usize> {
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .map(|n| usize::try_from(n.max(0)).unwrap_or(0))
+            .map_err(HubError::from)
+    };
+    Ok(Size {
+        events: count("SELECT COUNT(*) FROM events")?,
+        claims: count("SELECT COUNT(*) FROM claims")?,
+        results: count("SELECT COUNT(*) FROM results")?,
+        questions: count("SELECT COUNT(*) FROM questions")?,
+        runs: count("SELECT COUNT(*) FROM runs")?,
+        meta: count("SELECT COUNT(*) FROM meta")?,
+    })
 }
 
 /// SQLite locking is unreliable on network filesystems, and a synchronised folder would give two
@@ -326,7 +395,45 @@ impl Store {
         Self::open_with(path, Faults::default())
     }
 
+    /// A ledger that verifies owner grants against a signer file the caller names. A fixture
+    /// opens its own, so the signer file of the machine running the test never decides it.
+    pub fn open_trusting(path: &Path, trust: super::signers::Trust) -> HubResult<Self> {
+        Self::open_with_trust(path, Faults::default(), trust)
+    }
+
+    /// Opens a ledger that must already exist, for a verb that only reports on it: `audit`,
+    /// `verify` and `metrics`. A missing file is an error that names the path (exit 3) — never a
+    /// fresh ledger, because an empty ledger reads as "nothing is wrong". `PRAGMA query_only`
+    /// makes the read-only promise the SQLite engine's, so no read path can write by accident.
+    ///
+    /// The connection keeps SQLite's read-write flag it needs to attach a WAL database; it is
+    /// never given `CREATE`, and every statement that would write is refused by `query_only`.
+    pub fn open_existing(path: &Path) -> HubResult<Self> {
+        if !path.is_file() {
+            return Err(HubError::MissingStore(path.to_path_buf()));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Store {
+            conn,
+            faults: Faults::default(),
+            trust: super::signers::Trust::system(),
+        })
+    }
+
     pub fn open_with(path: &Path, faults: Faults) -> HubResult<Self> {
+        Self::open_with_trust(path, faults, super::signers::Trust::system())
+    }
+
+    pub fn open_with_trust(
+        path: &Path,
+        faults: Faults,
+        trust: super::signers::Trust,
+    ) -> HubResult<Self> {
         private_file(path)?;
         let conn = Connection::open_with_flags(
             path,
@@ -338,7 +445,6 @@ impl Store {
             retry_busy(|| conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())))?;
         }
         conn.pragma_update(None, "synchronous", "FULL")?;
-        let trust = super::signers::Trust::system();
         let mut store = Store {
             conn,
             faults,
@@ -360,6 +466,9 @@ impl Store {
             let unique = !self.faults.drop_unique_claim;
             self.write(|tx| {
                 tx.execute_batch(SCHEMA)?;
+                // The column is added after the batch, never inside it: a fresh ledger takes the
+                // same path as a v1 one, and a ledger that already has it never re-runs this.
+                tx.execute_batch("ALTER TABLE results ADD COLUMN lesson TEXT;")?;
                 if unique {
                     tx.execute_batch(UNIQUE_CLAIM)?;
                 }

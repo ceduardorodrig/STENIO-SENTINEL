@@ -3,9 +3,9 @@
 
 use regex::Regex;
 
-use super::contract_parity::{cells, tables};
+use super::contract_parity::{cells, tables, without_notes};
 use super::sources::Sources;
-use super::{Ctx, DocRule, finding, frontmatter, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, frontmatter, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -29,21 +29,7 @@ pub static RULE: DocRule = DocRule {
 
 /// A cell without emphasis and notes: `**A (2 assin.)/R**` is `A/R`.
 fn value(cell: &str) -> String {
-    let mut depth = 0usize;
-    let kept: String = cell
-        .chars()
-        .filter(|&c| {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    return false;
-                }
-                _ => {}
-            }
-            depth == 0 && c != '*'
-        })
-        .collect();
+    let kept: String = without_notes(cell).chars().filter(|c| *c != '*').collect();
     kept.split('/').map(str::trim).collect::<Vec<_>>().join("/")
 }
 
@@ -73,12 +59,12 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
         return;
     };
     let mut sources = Sources::new(ctx);
+    let mut report = Report::new(out, &RULE.explain, ctx);
     for (path, content) in ctx.docs() {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if !marked(name, &content) {
             continue;
         }
-        let file = ctx.display(&path);
         let bases = Sources::declared_bases(&content);
         for (idx, line) in prose_lines(&content) {
             for c in citation.captures_iter(line) {
@@ -96,14 +82,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                     }
                     Some(_) => continue,
                 };
-                out.push(finding(
-                    &RULE.explain,
-                    Severity::Error,
-                    file.clone(),
-                    idx + 1,
-                    &c[0],
-                    message,
-                ));
+                report.at(&path, idx, &c[0], Severity::Error, message);
             }
         }
         for table in tables(&content) {
@@ -141,14 +120,9 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                     .filter(|&&col| c.get(col).is_some_and(|v| accountable(v)))
                     .count();
                 if n != 1 {
-                    out.push(finding(
-                        &RULE.explain,
-                        Severity::Error,
-                        file.clone(),
-                        idx + 1,
-                        row,
-                        format!("RACI row has {n} accountable (A) cells, it needs exactly one"),
-                    ));
+                    let why =
+                        format!("RACI row has {n} accountable (A) cells, it needs exactly one");
+                    report.at(&path, *idx, row, Severity::Error, why);
                 }
             }
         }

@@ -1,0 +1,187 @@
+--- a/src/hub/merge.rs
++++ b/src/hub/merge.rs
+@@ -731,10 +731,12 @@
+     })
+ }
+ 
+-/// The worker as the ledger knows it, and whether it holds the claims a merge needs.
+-pub fn context(store: &mut Store, worker: &str, repo: &str) -> HubResult<Value> {
++/// The worker as the ledger knows it, and whether it holds the claims a merge needs. A merge
++/// claim protects one pull request, so another pull request of the same repository can merge at
++/// the same time; the repository-wide claim is only for a tag cut, a release or a force-push.
++pub fn context(store: &mut Store, worker: &str, repo: &str, pr: u64) -> HubResult<Value> {
+     ledger::sweep_now(store)?;
+-    let claim = Resource::parse(&format!("repo:{repo}"))?.name;
++    let claim = Resource::parse(&format!("merge:{repo}#{pr}"))?.name;
+     let name = repo
+         .rsplit('/')
+         .next()
+@@ -769,7 +771,7 @@
+         let Some((_, fence)) = held.iter().find(|(r, _)| r.eq_ignore_ascii_case(&claim)) else {
+             return Err(HubError::refused(
+                 "no_claim",
+-                format!("{worker} does not hold {claim}"),
++                format!("{worker} does not hold {claim} (a merge claim covers one pull request)"),
+                 format!("stenio hub claim --worker {worker} {claim}"),
+             ));
+         };
+@@ -801,14 +803,15 @@
+     store: &mut Store,
+     worker: &str,
+     repo: &str,
++    pr: u64,
+     kind: &str,
+     body: &Value,
+ ) -> HubResult<Value> {
+     if !["merge_attempt", "merge"].contains(&kind) {
+         return Err(HubError::Usage("unknown merge event".to_string()));
+     }
+-    let who = context(store, worker, repo)?["who"].clone();
+-    let resource = Resource::parse(&format!("repo:{repo}"))?.name;
++    let who = context(store, worker, repo, pr)?["who"].clone();
++    let resource = Resource::parse(&format!("merge:{repo}#{pr}"))?.name;
+     let mut payload = body.clone();
+     payload["who"] = who;
+     store.write(|tx| {
+@@ -905,19 +908,29 @@
+         Ok(Ledger::Local(Box::new(Store::open(&path)?)))
+     }
+ 
+-    fn context(&mut self, worker: &str, repo: &str) -> HubResult<Value> {
++    fn context(&mut self, worker: &str, repo: &str, pr: u64) -> HubResult<Value> {
+         match self {
+-            Ledger::Local(store) => context(store, worker, repo),
+-            Ledger::Served(s) => s.call("merge_context", json!({"worker": worker, "repo": repo})),
+-        }
+-    }
+-
+-    fn record(&mut self, worker: &str, repo: &str, kind: &str, body: &Value) -> HubResult<Value> {
++            Ledger::Local(store) => context(store, worker, repo, pr),
++            Ledger::Served(s) => s.call(
++                "merge_context",
++                json!({"worker": worker, "repo": repo, "pr": pr}),
++            ),
++        }
++    }
++
++    fn record(
++        &mut self,
++        worker: &str,
++        repo: &str,
++        pr: u64,
++        kind: &str,
++        body: &Value,
++    ) -> HubResult<Value> {
+         match self {
+-            Ledger::Local(store) => record(store, worker, repo, kind, body),
++            Ledger::Local(store) => record(store, worker, repo, pr, kind, body),
+             Ledger::Served(s) => s.call(
+                 "merge_record",
+-                json!({"worker": worker, "repo": repo, "kind": kind, "body": body}),
++                json!({"worker": worker, "repo": repo, "pr": pr, "kind": kind, "body": body}),
+             ),
+         }
+     }
+@@ -1110,7 +1123,7 @@
+         ));
+     }
+     let require_review = options.require_review || Config::load()?.merge.require_diff_review;
+-    let held = ledger.context(worker, repo)?;
++    let held = ledger.context(worker, repo, pr)?;
+     let approval = held["approvals"]
+         .as_array()
+         .into_iter()
+@@ -1199,7 +1212,7 @@
+         ));
+     }
+     // The claim may have expired while the forge was read.
+-    let held = ledger.context(worker, repo)?;
++    let held = ledger.context(worker, repo, pr)?;
+     // The approval may have run out while the forge was read.
+     if let Some(used) = approval
+         && !held["approvals"]
+@@ -1221,7 +1234,7 @@
+         "files": seen.pull.files, "paths": seen.files.iter().take(50).collect::<Vec<_>>(),
+         "checks": seen.checks, "published_under_claim": seen.ships, "fence": held["fence"],
+         "owner_approval": approval, "review": evidence, "warnings": warnings});
+-    ledger.record(worker, repo, "merge_attempt", &body)?;
++    ledger.record(worker, repo, pr, "merge_attempt", &body)?;
+     let answer = forge
+         .merge(&format!("repos/{repo}/pulls/{pr}/merge"), &seen.pull.head)
+         .map_err(|e| refuse("forge_refused", format!("GitHub refused the merge: {e}")))?;
+@@ -1233,7 +1246,7 @@
+         "on a new branch from {}: git revert -m 1 {sha}; open a pull request and merge it with stenio hub merge",
+         seen.pull.base
+     ));
+-    if let Err(e) = ledger.record(worker, repo, "merge", &body) {
++    if let Err(e) = ledger.record(worker, repo, pr, "merge", &body) {
+         return Err(HubError::Store(format!(
+             "{repo}#{pr} WAS MERGED as {sha} but the record failed ({e}); report this to the owner now"
+         )));
+--- a/src/hub/merge_test.rs
++++ b/src/hub/merge_test.rs
+@@ -219,8 +219,8 @@
+ }
+ 
+ pub fn cases() -> Vec<(String, bool)> {
+-    const REPO: &[&str] = &["repo:o/r"];
+-    const BOTH: &[&str] = &["repo:o/r", "release:r"];
++    const REPO: &[&str] = &["merge:o/r#7"];
++    const BOTH: &[&str] = &["merge:o/r#7", "release:r"];
+     type Defect = fn(&mut Fake);
+     fn set(f: &mut Fake, key: &str, value: Value) {
+         f.get.insert(key.to_string(), value);
+@@ -249,6 +249,12 @@
+             "merged",
+         ),
+         ("no claim", &[], |_| {}, "no_claim"),
++        (
++            "a repository claim is not a merge claim",
++            &["repo:o/r"],
++            |_| {},
++            "no_claim",
++        ),
+         ("another claim only", &["repo:o/other"], |_| {}, "no_claim"),
+         (
+             "closed",
+--- a/src/hub/server.rs
++++ b/src/hub/server.rs
+@@ -183,6 +183,14 @@
+     text(args, key).ok_or_else(|| HubError::Usage(format!("missing argument '{key}'")))
+ }
+ 
++/// A positive number argument, such as a pull request number.
++fn positive(args: &Map<String, Value>, key: &str) -> HubResult<u64> {
++    args.get(key)
++        .and_then(Value::as_u64)
++        .filter(|n| *n > 0)
++        .ok_or_else(|| HubError::Usage(format!("missing or invalid argument '{key}'")))
++}
++
+ fn strings(args: &Map<String, Value>, key: &str) -> Vec<String> {
+     match args.get(key) {
+         Some(Value::String(s)) => vec![s.clone()],
+@@ -393,16 +401,21 @@
+         "merge_context" => {
+             let worker = required(&args, "worker")?;
+             own_worker(&mut store, client, &worker)?;
+-            return merge::context(&mut store, &worker, &required(&args, "repo")?);
++            let repo = required(&args, "repo")?;
++            let pr = positive(&args, "pr")?;
++            return merge::context(&mut store, &worker, &repo, pr);
+         }
+         "merge_record" => {
+             let worker = required(&args, "worker")?;
+             own_worker(&mut store, client, &worker)?;
++            let repo = required(&args, "repo")?;
++            let pr = positive(&args, "pr")?;
+             let body = args.get("body").cloned().unwrap_or(Value::Null);
+             return merge::record(
+                 &mut store,
+                 &worker,
+-                &required(&args, "repo")?,
++                &repo,
++                pr,
+                 &required(&args, "kind")?,
+                 &body,
+             );

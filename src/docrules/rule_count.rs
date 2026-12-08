@@ -5,7 +5,7 @@ use std::fs;
 
 use regex::Regex;
 
-use super::{Ctx, DocRule, finding, prose_lines, red_green};
+use super::{Ctx, DocRule, Report, prose_lines, red_green};
 use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
@@ -46,6 +46,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     ) else {
         return;
     };
+    let mut report = Report::new(out, &RULE.explain, ctx);
     let numbers: Vec<(usize, usize, &str)> = prose_lines(&rules)
         .into_iter()
         .filter_map(|(i, l)| {
@@ -60,16 +61,10 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
     if rules_path.starts_with(&ctx.target) {
         for (position, (idx, n, line)) in numbers.iter().enumerate() {
             if *n != position {
-                out.push(finding(
-                    &RULE.explain,
-                    Severity::Error,
-                    ctx.display(&rules_path),
-                    idx + 1,
-                    line,
-                    format!(
-                        "rule numbering has a hole: expected '## {position}.', found '## {n}.'"
-                    ),
-                ));
+                let why = format!(
+                    "rule numbering has a hole: expected '## {position}.', found '## {n}.'"
+                );
+                report.at(&rules_path, *idx, line, Severity::Error, why);
                 break;
             }
         }
@@ -96,14 +91,7 @@ fn check(ctx: &Ctx, out: &mut Vec<Violation>) {
                 }
             }
             if let Some(message) = wrong {
-                out.push(finding(
-                    &RULE.explain,
-                    Severity::Error,
-                    ctx.display(&path),
-                    idx + 1,
-                    line,
-                    message,
-                ));
+                report.at(&path, idx, line, Severity::Error, message);
             }
         }
     }

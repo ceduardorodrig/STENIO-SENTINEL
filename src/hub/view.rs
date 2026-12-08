@@ -9,7 +9,7 @@ use super::config::Config;
 use super::ledger::{self, Claim, EXPIRED};
 use super::store::{self, Store};
 use super::{HubError, HubResult, iso, now_ms, quota};
-use crate::backlog::queue_index::{present_queues, row_line};
+use crate::backlog::queue_index::{present_for, row_line};
 
 /// Serialized size one page of items aims to stay under.
 const PAGE_BYTES: usize = 5_000;
@@ -56,7 +56,7 @@ pub fn row_state(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<V
     )?
     .pop();
     let mut stmt = conn.prepare(
-        "SELECT verdict, worker, fence, proof, remaining FROM results \
+        "SELECT verdict, worker, fence, lesson FROM results \
          WHERE row = ?1 AND IFNULL(run, '') = ?2 AND current = 1",
     )?;
     let results = stmt
@@ -65,6 +65,7 @@ pub fn row_state(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<V
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -84,7 +85,7 @@ pub fn row_state(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<V
     } else if let Some(c) = claim.as_ref().filter(|c| {
         // An expired lease newer than the last result: someone started again and vanished.
         (c.released.is_none() || c.reason.as_deref() == Some(EXPIRED))
-            && result.is_none_or(|(_, _, fence)| c.fence > *fence)
+            && result.is_none_or(|(_, _, fence, _)| c.fence > *fence)
     }) {
         out["holder"] = json!(c.holder);
         out["fence"] = json!(c.fence);
@@ -94,9 +95,10 @@ pub fn row_state(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<V
             .and_then(|t| serde_json::from_str(t).ok())
             .unwrap_or(Value::Null);
         "stale"
-    } else if let Some((verdict, worker, fence)) = result {
+    } else if let Some((verdict, worker, fence, lesson)) = result {
         out["by"] = json!(worker);
         out["fence"] = json!(fence);
+        out["lesson"] = json!(lesson);
         // "done" is the worker's claim: nothing replayed it yet.
         match verdict.as_str() {
             "done" => "review",
@@ -178,12 +180,36 @@ pub fn status(
             let mut item = claim.to_json();
             item["kind"] = json!("claim");
             item["harness"] = json!(ledger::worker(conn, &claim.holder)?.harness);
+            // Say which unit the claim protects, and what it excludes: a merge claim covers one
+            // pull request, while a repository claim covers the repository-wide operations.
+            if let Some((repo, pr)) = super::resource::merge_parts(&claim.resource) {
+                item["claim_scope"] = json!("pull_request");
+                item["claim_target"] = json!(format!("{repo}#{pr}"));
+                item["claim_note"] = json!(
+                    "one pull request; other pull requests of this repository may be merged at the same time"
+                );
+            } else if let Some(repo) = claim.resource.strip_prefix("repo:") {
+                item["claim_scope"] = json!("repository");
+                item["claim_target"] = json!(repo);
+                item["claim_note"] = json!(
+                    "repository-wide: a tag cut, a release, a deploy or a force-push; every pull-request merge claim of this repository waits while it is held"
+                );
+            } else {
+                item["claim_scope"] = json!("resource");
+                item["claim_target"] = json!(claim.resource);
+            }
             items.push(item);
         }
         for run in &wanted {
             items.extend(run_items(conn, run)?);
         }
         items.extend(questions(conn, true)?);
+        // A hand-back nobody finished reviewing is work waiting, not work done: it is reported
+        // once it is older than the window, with the receipt that would close it named.
+        items.extend(ledger::unclosed_reviews(
+            conn,
+            cfg.review.max_unclosed_secs,
+        )?);
         for account in quota::overridden(conn)? {
             items.push(account);
         }
@@ -212,9 +238,11 @@ pub fn status(
             );
         }
         let (page, next) = paginate(items, cursor);
+        // A count of zero is only meaningful beside the total it was counted from.
+        let counted_from = store::size(conn)?.to_json();
         Ok(
-            json!({"ok": true, "open_runs": runs.len(), "counts": counts, "items": page,
-            "next_cursor": next}),
+            json!({"ok": true, "open_runs": runs.len(), "counts": counts,
+            "counted_from": counted_from, "items": page, "next_cursor": next}),
         )
     })
 }
@@ -253,10 +281,7 @@ pub fn backlog(
     cursor: usize,
 ) -> HubResult<Value> {
     let wanted = queue.map(|q| q.trim_end_matches('-').to_uppercase());
-    let queues: Vec<_> = present_queues(root)
-        .into_iter()
-        .filter(|q| wanted.as_ref().is_none_or(|w| *w == q.prefix))
-        .collect();
+    let queues = present_for(root, wanted.as_deref());
     if queues.is_empty() {
         return Err(HubError::refused(
             "no_queue",

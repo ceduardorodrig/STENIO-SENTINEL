@@ -512,11 +512,7 @@ pub fn evaluate_compile(
         ));
     }
     for e in mine.iter().filter(|e| e.reason.trim().is_empty()) {
-        out.push(violation(
-            COMPILE_ID,
-            "Dependabot Cargo PRs Are Never Compiled",
-            "steniocheck.toml",
-            1,
+        out.push(exclusion_violation(
             format!(
                 "[[dependabot.exclude]] rule=cargo-compile for '{}' has no reason, so it silences nothing",
                 e.directory
@@ -526,11 +522,7 @@ pub fn evaluate_compile(
     }
     if covered {
         for e in mine.iter().filter(|e| !e.reason.trim().is_empty()) {
-            out.push(violation(
-                COMPILE_ID,
-                "Dependabot Cargo PRs Are Never Compiled",
-                "steniocheck.toml",
-                1,
+            out.push(exclusion_violation(
                 format!(
                     "[[dependabot.exclude]] rule=cargo-compile for '{}' is stale: a workflow already compiles on pull_request",
                     e.directory
@@ -540,6 +532,18 @@ pub fn evaluate_compile(
         }
     }
     out
+}
+
+/// The `steniocheck.toml` half of GB-272: one Cargo compile exclusion, judged by its reason.
+fn exclusion_violation(message: String, fix: &str) -> Violation {
+    violation(
+        COMPILE_ID,
+        "Dependabot Cargo PRs Are Never Compiled",
+        "steniocheck.toml",
+        1,
+        message,
+        fix,
+    )
 }
 
 fn scope_flag_re() -> Option<&'static Regex> {
@@ -588,13 +592,23 @@ pub fn step_scopes(step: &Step, root: &Path, default_scope: Option<&str>) -> Vec
     if step.uses.to_lowercase().contains("stenio-check") && !step.with_scope.is_empty() {
         out.push(step.with_scope.to_lowercase());
     }
-    for tok in step.run.split_whitespace() {
+    out.extend(scan_called_scripts(&step.run, root, |body| {
+        scopes_in_text(body, default_scope)
+    }));
+    out
+}
+
+/// What the repository scripts a step calls say, one level deep: every token naming an existing
+/// `.sh` file under `root` is read and handed to `scan`.
+fn scan_called_scripts<T>(run: &str, root: &Path, mut scan: impl FnMut(&str) -> Vec<T>) -> Vec<T> {
+    let mut out = Vec::new();
+    for tok in run.split_whitespace() {
         let f = tok
             .trim_matches(|c| c == '"' || c == '\'')
             .trim_start_matches("./");
         if f.ends_with(".sh") && !f.contains("..") && !f.starts_with('/') {
             if let Ok(body) = fs::read_to_string(root.join(f)) {
-                out.extend(scopes_in_text(&body, default_scope));
+                out.extend(scan(&body));
             }
         }
     }
@@ -660,38 +674,10 @@ pub fn step_calls(step: &Step, root: &Path, default_scope: Option<&str>) -> Vec<
             strict: false,
         });
     }
-    for tok in step.run.split_whitespace() {
-        let f = tok
-            .trim_matches(|c| c == '"' || c == '\'')
-            .trim_start_matches("./");
-        if f.ends_with(".sh") && !f.contains("..") && !f.starts_with('/') {
-            if let Ok(body) = fs::read_to_string(root.join(f)) {
-                out.extend(calls_in_text(&body, default_scope));
-            }
-        }
-    }
+    out.extend(scan_called_scripts(&step.run, root, |body| {
+        calls_in_text(body, default_scope)
+    }));
     out
-}
-
-/// Rule id prefixes that survive a scope which drops the rest (`main.rs` retains by prefix);
-/// `None` means the scope keeps every generic rule, `Some(&[])` means it keeps no custom rule.
-fn scope_keeps(scope: &str) -> Option<&'static [&'static str]> {
-    match scope {
-        "fork" | "derived" => Some(&[
-            "SEC-",
-            "VAULT-",
-            "DOC-",
-            "GOV-LEFTOVER-TEST-ARTIFACTS",
-            "HOMELAB-",
-            "INFRA-",
-        ]),
-        "mirror" | "snapshot" | "generated" => {
-            Some(&["SEC-", "INFRA-", "GOV-LEFTOVER-TEST-ARTIFACTS"])
-        }
-        // `--scope frappe` returns before the generic scan: no custom rule runs there.
-        "frappe" => Some(&[]),
-        _ => None,
-    }
 }
 
 /// True when `call` executes the custom rule `(id, tag)`: the tag filter matches and the scope
@@ -700,7 +686,7 @@ fn call_reaches(call: &Call, id: &str, tag: &str) -> bool {
     if !call.tag.is_empty() && !call.tag.eq_ignore_ascii_case(tag) {
         return false;
     }
-    match scope_keeps(&call.scope) {
+    match crate::selectors::scope_keeps(&call.scope) {
         None => true,
         Some(prefixes) => prefixes.iter().any(|p| id.starts_with(p)),
     }

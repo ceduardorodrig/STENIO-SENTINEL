@@ -27,8 +27,10 @@ use super::resource::{self, Resource};
 use super::signers::Trust;
 use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
 use super::{
-    HubError, HubResult, audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt, spec, view,
+    HubError, HubResult, audit, gate_audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt,
+    spec, view,
 };
+use crate::backlog::drift;
 
 /// How long the queue write claim of one engine write lasts if its end never arrives.
 const WRITE_LEASE_MS: i64 = 120_000;
@@ -194,6 +196,43 @@ fn strings(args: &Map<String, Value>, key: &str) -> Vec<String> {
     }
 }
 
+/// Sweeps the expired leases, then the tree names this request may speak for: `mine` plus the
+/// workers bound to `session`, filtered to the ones this client owns.
+fn tree_names(
+    store: &mut Store,
+    args: &Map<String, Value>,
+    client: &Client,
+) -> HubResult<Vec<String>> {
+    ledger::sweep_now(store)?;
+    let session = text(args, "session");
+    let agent = text(args, "agent").unwrap_or_default();
+    let mut mine = strings(args, "mine");
+    if let Some(session) = &session {
+        mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
+    }
+    Ok(owned(store, client, mine))
+}
+
+/// The attested payload of a receipt: the worker must be this client's, the lease sweep ran, and
+/// the server stamps who attested it.
+fn receipt_payload(
+    store: &mut Store,
+    client: &Client,
+    args: &Map<String, Value>,
+) -> HubResult<(String, Value)> {
+    let worker = required(args, "worker")?;
+    own_worker(store, client, &worker)?;
+    ledger::sweep_now(store)?;
+    let payload = args
+        .get("payload")
+        .filter(|p| p.is_object())
+        .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
+    let mut payload = payload.clone();
+    receipt::check_shape(&payload)?;
+    payload["attested_by"] = json!(client.name);
+    Ok((worker, payload))
+}
+
 /// A foreign live claim on one of the queues, as a refusal.
 fn queue_free(conn: &rusqlite::Connection, prefixes: &[String], mine: &[String]) -> HubResult<()> {
     for prefix in prefixes {
@@ -297,17 +336,31 @@ fn sample_window(args: &Map<String, Value>) -> Option<quota::Window> {
     })
 }
 
-/// One operation of an authenticated client on the ledger at `db`.
+/// One operation of an authenticated client on the ledger at `db`, judging owner grants
+/// against the host's signer file. Unit tests call this one; the server calls
+/// `dispatch_with_trust` with the trust it serves.
+#[cfg(test)]
 pub fn dispatch(
     db: &Path,
     client: &Client,
     op: &str,
+    args: Map<String, Value>,
+) -> HubResult<Value> {
+    dispatch_with_trust(db, client, op, args, &Trust::system())
+}
+
+/// The same operation, judging owner grants against a signer file the caller names.
+pub fn dispatch_with_trust(
+    db: &Path,
+    client: &Client,
+    op: &str,
     mut args: Map<String, Value>,
+    trust: &Trust,
 ) -> HubResult<Value> {
     let mut cfg = Config::load()?;
     // Quota sources are read by the clients, with their own credentials.
     cfg.quota.source.clear();
-    let mut store = Store::open(db)?;
+    let mut store = Store::open_trusting(db, trust.clone())?;
     // A write claim made by an unjoined writer is named after the client.
     let writer_of = |store: &mut Store, args: &Map<String, Value>| -> HubResult<String> {
         match text(args, "worker") {
@@ -339,6 +392,17 @@ pub fn dispatch(
         }
         "queue_history" => {
             return store.read(|c| Ok(json!({"ok": true, "events": guard::recorded_writes(c)?})));
+        }
+        "queue_adopts" => {
+            return store.read(|c| {
+                Ok(json!({"ok": true,
+                    "events": crate::backlog::outside::records(c)?}))
+            });
+        }
+        // The facts `stenio backlog drift` compares with the queue files of the client. Read-only
+        // and computed on the ledger that holds them, so a client never needs the database file.
+        "queue_drift" => {
+            return store.read(|c| Ok(json!({"ok": true, "facts": drift::facts(c)?.to_json()})));
         }
         "queue_check" => {
             ledger::sweep_now(&mut store)?;
@@ -399,14 +463,7 @@ pub fn dispatch(
             return Ok(json!({"ok": true, "workers": found}));
         }
         "tree_check" => {
-            ledger::sweep_now(&mut store)?;
-            let session = text(&args, "session");
-            let agent = text(&args, "agent").unwrap_or_default();
-            let mut mine = strings(&args, "mine");
-            if let Some(session) = &session {
-                mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
-            }
-            let mine = owned(&mut store, client, mine);
+            let mine = tree_names(&mut store, &args, client)?;
             return store.read(|c| {
                 for path in strings(&args, "paths") {
                     let own = format!("/@{}{path}", client.name);
@@ -418,14 +475,7 @@ pub fn dispatch(
             });
         }
         "publish_lease" => {
-            ledger::sweep_now(&mut store)?;
-            let session = text(&args, "session");
-            let agent = text(&args, "agent").unwrap_or_default();
-            let mut mine = strings(&args, "mine");
-            if let Some(session) = &session {
-                mine.extend(store.read(|c| hooks::tree_speakers(c, session, &agent))?);
-            }
-            let mine = owned(&mut store, client, mine);
+            let mine = tree_names(&mut store, &args, client)?;
             return store.read(|c| {
                 let names = hooks::publish_claims(c, &mine)?;
                 Ok(json!({"ok": true, "held": !names.is_empty(), "names": names}))
@@ -484,31 +534,13 @@ pub fn dispatch(
             return owner::end_question(&mut store, id, Some(&worker), &required(&args, "reason")?);
         }
         "receipt_put" => {
-            let worker = required(&args, "worker")?;
-            own_worker(&mut store, client, &worker)?;
-            ledger::sweep_now(&mut store)?;
-            let payload = args
-                .get("payload")
-                .filter(|p| p.is_object())
-                .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
-            let mut payload = payload.clone();
-            receipt::check_shape(&payload)?;
-            payload["attested_by"] = json!(client.name);
+            let (worker, payload) = receipt_payload(&mut store, client, &args)?;
             receipt::record(&mut store, &worker, &required(&args, "row")?, &payload)?;
             return Ok(json!({"ok": true}));
         }
         "receipt_latest" => return receipt::latest_of(&mut store, &required(&args, "row")?),
         "pr_receipt_put" => {
-            let worker = required(&args, "worker")?;
-            own_worker(&mut store, client, &worker)?;
-            ledger::sweep_now(&mut store)?;
-            let payload = args
-                .get("payload")
-                .filter(|p| p.is_object())
-                .ok_or_else(|| HubError::Usage("missing argument 'payload'".to_string()))?;
-            let mut payload = payload.clone();
-            receipt::check_shape(&payload)?;
-            payload["attested_by"] = json!(client.name);
+            let (worker, payload) = receipt_payload(&mut store, client, &args)?;
             let pr = args
                 .get("pr")
                 .and_then(Value::as_u64)
@@ -542,7 +574,13 @@ pub fn dispatch(
                 .read(|c| ledger::claims(c, "WHERE released IS NULL AND resource = ?1", [&name]))?;
             let now = now_ms();
             let holder = live.iter().find(|c| c.live(now)).map(|c| c.holder.clone());
-            return Ok(json!({"ok": true, "holder": holder}));
+            // A row handed back as `done` answers with the hand-back it waits under: a worker
+            // that does not hold it may still record the receipt that reviews it.
+            let review = match name.strip_prefix("row:") {
+                Some(row) => store.read(|c| ledger::review_basis(c, row))?,
+                None => None,
+            };
+            return Ok(json!({"ok": true, "holder": holder, "review": review}));
         }
         "quota_need" => {
             let worker = required(&args, "worker")?;
@@ -659,6 +697,11 @@ pub fn dispatch(
             }
             return grant::operate(&mut store, op, &args);
         }
+        "gate_audit_forward" => return gate_audit::forward_op(&mut store, client, &args),
+        "gate_audit_stream" => {
+            let since = args.get("since_ms").and_then(Value::as_i64).unwrap_or(0);
+            return gate_audit::stream_op(&mut store, since);
+        }
         "audit" => {
             let final_only = args.get("require_final") == Some(&json!(true));
             return audit::audit(&mut store, text(&args, "run").as_deref(), final_only);
@@ -718,15 +761,13 @@ struct Server {
     db: PathBuf,
     clients: PathBuf,
     hosts: Vec<String>,
+    /// The signer file this server verifies owner grants against.
+    trust: Trust,
 }
 
-/// The `Host` header without its port, keeping the brackets of an IPv6 literal.
-pub(super) fn host_name(value: &str) -> &str {
-    if value.starts_with('[') {
-        return value.find(']').map_or(value, |end| &value[..=end]);
-    }
-    value.rsplit_once(':').map_or(value, |(name, _)| name)
-}
+/// The `Host` header without its port, keeping the brackets of an IPv6 literal: one reading of the
+/// header for the whole engine, so the ledger server and the MCP HTTP policy cannot disagree.
+pub(super) use crate::mcp_http_policy::host_name;
 
 fn reject(status: StatusCode, why: &str) -> Response {
     (status, why.to_string()).into_response()
@@ -788,8 +829,9 @@ async fn operate(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
         return reject(StatusCode::BAD_REQUEST, "expected {op, args}");
     };
     let db = server.db.clone();
+    let trust = server.trust.clone();
     let done = tokio::task::spawn_blocking(move || {
-        let outcome = dispatch(&db, &client, &request.op, request.args);
+        let outcome = dispatch_with_trust(&db, &client, &request.op, request.args, &trust);
         match outcome {
             Ok(body) => json!({"exit": 0, "body": body}),
             Err(e) => json!({"exit": e.exit_code(), "body": e.to_json()}),
@@ -802,17 +844,19 @@ async fn operate(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     }
 }
 
-/// Serves the ledger at `db` until the process is stopped.
-pub fn serve(
+/// Serves the ledger at `db` until the process is stopped, verifying owner grants against a
+/// signer file the caller names.
+pub fn serve_with_trust(
     db: PathBuf,
     clients: PathBuf,
     bind: IpAddr,
     port: u16,
     hosts: &[String],
+    trust: Trust,
 ) -> HubResult<()> {
     // Both must be usable before the port opens.
     let known = read_clients(&clients)?;
-    Store::open(&db)?;
+    Store::open_trusting(&db, trust.clone())?;
     let mut allowed: Vec<String> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
     allowed.extend(["localhost", "127.0.0.1", "[::1]"].map(String::from));
     if !bind.is_unspecified() {
@@ -822,11 +866,12 @@ pub fn serve(
         });
     }
     // The approval page answers only when the signer file declares it.
-    let page = approve::Page::new(db.clone(), allowed.clone(), Trust::system());
+    let page = approve::Page::new(db.clone(), allowed.clone(), trust.clone());
     let server = Arc::new(Server {
         db,
         clients,
         hosts: allowed,
+        trust,
     });
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))

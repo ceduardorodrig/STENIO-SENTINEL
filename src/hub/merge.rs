@@ -15,6 +15,8 @@
 //! verified head, and records who merged what. Merging is not deploying. Raw merges stay denied by
 //! GATE-MERGE.
 
+use std::collections::BTreeMap;
+
 use super::config::Config;
 use super::ledger::{self, claims};
 use super::resource::Resource;
@@ -142,6 +144,125 @@ fn counted(forge: &dyn Forge, path: &str, key: &str) -> HubResult<Vec<Value>> {
         "unreadable",
         format!("{path}: listing is incomplete"),
     ))
+}
+
+/// One run of a check name, as the forge reports it.
+struct Attempt<'a> {
+    name: &'a str,
+    /// What makes two same-named runs one check: the workflow path when the forge names one.
+    scope: Option<&'a str>,
+    status: &'a str,
+    conclusion: &'a str,
+    /// When it finished; `None` while it runs, or when the forge did not record it.
+    finished: Option<&'a str>,
+}
+
+/// Reads the runs into attempts; `stamp` is the field that carries the finish time, and `scope`
+/// the field that separates two different workflows sharing a name.
+fn attempts<'a>(runs: &'a [Value], stamp: &str, scope: Option<&str>) -> Vec<Attempt<'a>> {
+    runs.iter()
+        .map(|run| Attempt {
+            name: run["name"].as_str().unwrap_or("?"),
+            scope: scope.and_then(|field| run[field].as_str()),
+            status: run["status"].as_str().unwrap_or("?"),
+            conclusion: run["conclusion"].as_str().unwrap_or("none"),
+            finished: run[stamp].as_str(),
+        })
+        .collect()
+}
+
+/// The order two runs of one name are compared by: a recorded finish time always outranks a null
+/// one, so a run that never completed can never supersede a completed run.
+fn finished_at<'a>(run: &Attempt<'a>) -> (bool, &'a str) {
+    (run.finished.is_some(), run.finished.unwrap_or_default())
+}
+
+/// `23:46` of an RFC 3339 instant, as the merge report reads it.
+fn hhmm(stamp: &str) -> String {
+    stamp
+        .split_once('T')
+        .and_then(|(_, rest)| rest.get(..5))
+        .unwrap_or(stamp)
+        .to_string()
+}
+
+/// Folds the runs that share a check name into one check: a run still going blocks and is never
+/// superseded; otherwise the run with the newest finish time speaks for the name. Returns the
+/// names that passed and, for each one that superseded a failure, the line that records it.
+fn judge(runs: &[Attempt<'_>], kind: &str, head: &str) -> HubResult<(Vec<String>, Vec<String>)> {
+    let mut order: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut groups: BTreeMap<(&str, Option<&str>), Vec<usize>> = BTreeMap::new();
+    for (i, run) in runs.iter().enumerate() {
+        let key = (run.name, run.scope);
+        if !groups.contains_key(&key) {
+            order.push(key);
+        }
+        groups.entry(key).or_default().push(i);
+    }
+    let mut passed = Vec::new();
+    let mut notes = Vec::new();
+    for key in order {
+        let name = key.0;
+        let group = &groups[&key];
+        if let Some(live) = group
+            .iter()
+            .map(|i| &runs[*i])
+            .find(|run| run.status != "completed")
+        {
+            return Err(refuse(
+                "check_failed",
+                format!(
+                    "{kind} '{name}' is {} / {} on {head}",
+                    live.status, live.conclusion
+                ),
+            ));
+        }
+        let newest = group
+            .iter()
+            .copied()
+            .max_by_key(|i| finished_at(&runs[*i]))
+            .unwrap_or(group[0]);
+        let run = &runs[newest];
+        if run.conclusion != "success" {
+            let when = run
+                .finished
+                .map(|stamp| format!(" at {}", hhmm(stamp)))
+                .unwrap_or_default();
+            return Err(refuse(
+                "check_failed",
+                format!(
+                    "{kind} '{name}' finished {} on {head}{when}",
+                    run.conclusion
+                ),
+            ));
+        }
+        passed.push(name.to_string());
+        let beaten = group
+            .iter()
+            .copied()
+            .filter(|i| *i != newest)
+            .map(|i| &runs[i])
+            .filter(|run| run.conclusion != "success")
+            .max_by_key(|run| finished_at(run));
+        if let Some(beaten) = beaten
+            && let Some(passed_at) = run.finished
+        {
+            let failed_at = beaten
+                .finished
+                .map(hhmm)
+                .unwrap_or_else(|| "an unrecorded time".to_string());
+            notes.push(format!(
+                "superseded: {name} {} at {failed_at}, passed at {}",
+                if beaten.conclusion == "failure" {
+                    "failed"
+                } else {
+                    beaten.conclusion
+                },
+                hhmm(passed_at)
+            ));
+        }
+    }
+    Ok((passed, notes))
 }
 
 struct Pull {
@@ -416,12 +537,22 @@ fn workflow_runs_at(
     )
 }
 
+/// One policy file judged at the head, and the whole-document hash it locked.
+struct AclEvidence {
+    path: String,
+    lock_sha256: String,
+}
+
 /// What the engine verified about a pull request.
 struct Verified {
     pull: Pull,
     checks: Vec<String>,
     files: Vec<String>,
     ships: Vec<String>,
+    /// Every `policy.hujson` the pull request changes, with the lock hash computed on the exact
+    /// head. The policy repository cannot require a status check, so the merge path is where the
+    /// ACL gate becomes mandatory.
+    acl: Vec<AclEvidence>,
 }
 
 /// `approved` is the head the owner approved: for exactly that head, files that guard the checks
@@ -504,29 +635,84 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
         ));
     }
 
-    let mut checks = Vec::new();
-    let mut names = Vec::new();
-    for run in counted(
-        forge,
-        &format!("repos/{repo}/commits/{head}/check-runs?filter=latest"),
-        "check_runs",
-    )? {
-        let name = run["name"].as_str().unwrap_or("?").to_string();
-        if run["status"] != "completed"
-            || run["conclusion"] != "success"
-            || run["head_sha"] != head.as_str()
-        {
+    // A path ending in `policy.hujson` is an ACL policy: the engine runs `stenio acl check`
+    // itself, on the file at the exact head, with the lock beside it. The check is in the engine
+    // because a `pull_request` workflow runs the pull request's own copy and the policy
+    // repository cannot require a status check (branch protection answers 403 on the free plan).
+    let mut acl = Vec::new();
+    for path in files.iter().filter(|path| path.ends_with("policy.hujson")) {
+        if !plain(path) {
+            return Err(refuse("unreadable", format!("policy path {path}")));
+        }
+        let content = forge
+            .raw(&format!("repos/{repo}/contents/{path}?ref={head}"))
+            .map_err(|e| {
+                refuse(
+                    "acl_failed",
+                    format!("{path} at {head} cannot be read: {e}"),
+                )
+            })?;
+        let lock_path = match path.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/policy.lock"),
+            None => "policy.lock".to_string(),
+        };
+        let lock_text = forge
+            .raw(&format!("repos/{repo}/contents/{lock_path}?ref={head}"))
+            .map_err(|e| {
+                refuse(
+                    "acl_failed",
+                    format!("{lock_path} at {head} cannot be read: {e}"),
+                )
+            })?;
+        let report = crate::acl::check_texts(&content, Some(&lock_text))
+            .map_err(|e| refuse("acl_failed", format!("{path} at {head}: {e}")))?;
+        if !report.ok() {
+            let said: Vec<String> = report
+                .findings
+                .iter()
+                .take(8)
+                .map(|f| format!("{}: {}", f.rule, f.message))
+                .collect();
             return Err(refuse(
-                "check_failed",
+                "acl_failed",
                 format!(
-                    "check '{name}' is {} / {} on {head}",
-                    run["status"], run["conclusion"]
+                    "{path} does not pass `stenio acl check` on {head}: {}",
+                    said.join("; ")
                 ),
             ));
         }
+        acl.push(AclEvidence {
+            path: path.clone(),
+            lock_sha256: report.sha256,
+        });
+    }
+
+    let mut checks = Vec::new();
+    let mut names = Vec::new();
+    let listed = counted(
+        forge,
+        &format!("repos/{repo}/commits/{head}/check-runs?filter=latest"),
+        "check_runs",
+    )?;
+    for run in &listed {
+        if run["head_sha"] != head.as_str() {
+            return Err(refuse(
+                "check_failed",
+                format!(
+                    "check '{}' is {} / {} on {head}",
+                    run["name"].as_str().unwrap_or("?"),
+                    run["status"],
+                    run["conclusion"]
+                ),
+            ));
+        }
+    }
+    let (checked, notes) = judge(&attempts(&listed, "completed_at", None), "check", &head)?;
+    for name in checked {
         checks.push(format!("{name}: success"));
         names.push(name);
     }
+    checks.extend(notes);
     for status in counted(
         forge,
         &format!("repos/{repo}/commits/{head}/status"),
@@ -553,19 +739,12 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
         &format!("repos/{repo}/actions/runs?head_sha={head}"),
         "workflow_runs",
     )?;
-    for run in &runs {
-        if run["status"] != "completed" || run["conclusion"] != "success" {
-            return Err(refuse(
-                "check_failed",
-                format!(
-                    "workflow '{}' is {} / {}",
-                    run["name"].as_str().unwrap_or("?"),
-                    run["status"],
-                    run["conclusion"]
-                ),
-            ));
-        }
-    }
+    let (_, notes) = judge(
+        &attempts(&runs, "updated_at", Some("path")),
+        "workflow",
+        &head,
+    )?;
+    checks.extend(notes);
     for (path, text) in &workflows {
         if !must_run(text, &base)
             || runs
@@ -667,6 +846,7 @@ fn verify(forge: &dyn Forge, repo: &str, pr: u64, approved: Option<&str>) -> Hub
         checks,
         files,
         ships,
+        acl,
     })
 }
 
@@ -1159,7 +1339,9 @@ pub fn run(
         "url": seen.pull.url, "base": seen.pull.base, "head": seen.pull.head,
         "files": seen.pull.files, "paths": seen.files.iter().take(50).collect::<Vec<_>>(),
         "checks": seen.checks, "published_under_claim": seen.ships, "fence": held["fence"],
-        "owner_approval": approval, "review": evidence, "warnings": warnings});
+        "owner_approval": approval, "review": evidence, "warnings": warnings,
+        "acl": seen.acl.iter().map(|a| json!({"path": a.path, "lock_sha256": a.lock_sha256}))
+            .collect::<Vec<_>>()});
     ledger.record(worker, repo, "merge_attempt", &body)?;
     let answer = forge
         .merge(&format!("repos/{repo}/pulls/{pr}/merge"), &seen.pull.head)

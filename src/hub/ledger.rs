@@ -18,6 +18,8 @@ pub const EVENT_KINDS: [&str; 3] = ["checkpoint", "progress", "note"];
 pub const EXPIRED: &str = "expired";
 const RELEASED: &str = "released";
 const HANDBACK: &str = "handback";
+/// A claim ended only to be taken again under a newer fence of its own holder.
+const RENEWED: &str = "renewed";
 
 #[derive(Debug, Clone)]
 pub struct Claim {
@@ -834,6 +836,7 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         let now = now_ms();
         let expires = now + ttl_ms;
         let mut taken = Vec::new();
+        let mut renewed = Vec::new();
         let mut takeovers = Vec::new();
         for wanted in &wanted {
             let name = match wanted.kind {
@@ -844,7 +847,7 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                 // GB-513: only a row that explicitly opted in has a spec to approve. Routine
                 // rows reach the same code and are returned untouched by `spec::enforce`.
                 super::spec::enforce_at(tx, wanted.value(), spec_root.as_deref())?;
-                refuse_final_row(tx, wanted.value(), run.as_deref())?;
+                refuse_final_row_for_claim(tx, wanted.value(), run.as_deref(), &who.id)?;
                 if !skip_budget {
                     refuse_spent_row(tx, wanted.value(), &cfg.attempts)?;
                 }
@@ -859,6 +862,15 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                     return Err(held(tx, &other.resource).with("requested", name.clone()));
                 }
             }
+            // A repository-wide claim excludes every pull-request merge claim of that repository,
+            // and a merge claim excludes the repository-wide one. Two different pull requests do
+            // not exclude each other.
+            let clash = claims(tx, "WHERE released IS NULL", [])?
+                .into_iter()
+                .find(|c| c.live(now) && resource::exclusive(&name, &c.resource));
+            if let Some(other) = clash {
+                return Err(held(tx, &other.resource).with("requested", name.clone()));
+            }
             let previous = latest_claim(tx, &name)?;
             let inserted = tx.execute(
                 "INSERT INTO claims(resource, holder, fence, run, acquired, ttl_ms, expires) \
@@ -870,7 +882,24 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
                 Err(rusqlite::Error::SqliteFailure(e, _))
                     if e.code == rusqlite::ErrorCode::ConstraintViolation =>
                 {
-                    return Err(held(tx, &name));
+                    // The unique index reports the resource taken. When the caller is its own
+                    // holder, the claim is renewed into this fence instead of reading as
+                    // contention (a retry, or a request that repeats one of its resources). The
+                    // index stays load-bearing: without it this path never runs, and the
+                    // self-test's mutant claims the same row twice.
+                    let live = previous
+                        .as_ref()
+                        .filter(|c| c.released.is_none() && c.holder == who.id);
+                    let Some(live) = live else {
+                        return Err(held(tx, &name));
+                    };
+                    end_claim(tx, live, RENEWED, None)?;
+                    tx.execute(
+                        "INSERT INTO claims(resource, holder, fence, run, acquired, ttl_ms, expires) \
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![name, who.id, fence, run, now, ttl_ms, expires],
+                    )?;
+                    renewed.push(name.clone());
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -912,6 +941,9 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         touch(tx, &who.id)?;
         let mut answer = json!({"ok": true, "fence": fence, "resources": taken, "run": run,
             "expires": iso(expires), "takeover": takeovers});
+        if !renewed.is_empty() {
+            answer["renewed"] = json!(renewed);
+        }
         let told = quota::advisories(tx, &cfg.quota, &who.account)?;
         if !told.is_empty() {
             answer["warning"] = json!(told.join("; "));
@@ -1042,25 +1074,135 @@ pub fn auto_checkpoint(store: &mut Store, worker_id: &str, seen: &Value) -> HubR
 }
 
 fn refuse_final_row(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<()> {
-    // Only a run that lists the row again opens a new attempt: outside every run any current
-    // `done` stands.
-    let done: Option<String> = conn
+    match final_done_by(conn, row, run)? {
+        Some(by) => Err(row_final(row, &by)),
+        None => Ok(()),
+    }
+}
+
+/// Closure stays reachable: the worker that handed a row back as `done` without a receipt may
+/// claim it once more to record the receipt it lacked. Once the receipt exists the row is final
+/// again, and for every other worker it is final at once.
+fn refuse_final_row_for_claim(
+    conn: &Connection,
+    row: &str,
+    run: Option<&str>,
+    worker: &str,
+) -> HubResult<()> {
+    match final_done_by(conn, row, run)? {
+        None => Ok(()),
+        Some(by) if by == worker && !super::receipt::recorded(conn, &format!("row:{row}"))? => {
+            Ok(())
+        }
+        Some(by) => Err(row_final(row, &by)),
+    }
+}
+
+/// Who handed `row` back as `done`. Only a run that lists the row again opens a new attempt:
+/// outside every run any current `done` stands.
+fn final_done_by(conn: &Connection, row: &str, run: Option<&str>) -> HubResult<Option<String>> {
+    Ok(conn
         .query_row(
             "SELECT worker FROM results WHERE row = ?1 AND (?2 = '' OR IFNULL(run, '') = ?2) \
              AND current = 1 AND verdict = 'done'",
             params![row, run.unwrap_or_default()],
             |r| r.get(0),
         )
-        .optional()?;
-    match done {
-        Some(by) => Err(HubError::refused(
-            "row_final",
-            format!("{row} was already handed back as done by {by}"),
-            "review that result (stenio hub audit); a new attempt needs a new run",
+        .optional()?)
+}
+
+fn row_final(row: &str, by: &str) -> HubError {
+    HubError::refused(
+        "row_final",
+        format!("{row} was already handed back as done by {by}"),
+        format!(
+            "review that result (stenio hub audit); any worker may record the receipt it lacks \
+             (`stenio hub receipt --worker <id> --row {row} --tree <dir> -- <command>`), which \
+             closes it without a claim; a new attempt needs a new run"
+        ),
+    )
+    .with("resource", format!("row:{row}"))
+    .with(
+        "remedy",
+        json!({"path": "hub receipt", "row": row, "of": by}),
+    )
+}
+
+/// The hand-back a row is still waiting under, if any: its newest current result is `done` and
+/// the claim that produced it ended as a hand-back. In that window the row is final for a claim
+/// and open for a receipt from a worker that does not hold it — the reviewer's path out of a row
+/// handed back as done whose proof is missing, stale or failed (GB-496, GB-510, GB-522, GB-523).
+pub fn review_basis(conn: &Connection, row: &str) -> HubResult<Option<Value>> {
+    let found: Option<(String, i64, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT r.worker, r.fence, r.at, c.reason FROM results r \
+             LEFT JOIN claims c ON c.fence = r.fence AND c.resource = 'row:' || r.row \
+             WHERE r.row = ?1 AND r.current = 1 AND r.verdict = 'done' \
+             ORDER BY r.fence DESC LIMIT 1",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .with("resource", format!("row:{row}"))),
-        None => Ok(()),
+        .optional()?;
+    Ok(found
+        .filter(|(_, _, _, reason)| reason.as_deref() == Some(HANDBACK))
+        .map(|(by, fence, at, _)| json!({"by": by, "fence": fence, "handed_back": iso(at), "at": at})))
+}
+
+/// Rows handed back as `done` more than `window_secs` ago that the engine has not written as
+/// closed since: the review nobody finished. `hub status` reports them as `review_overdue`, and
+/// the same field is what a drift report reads, so both name one queue of work.
+pub fn unclosed_reviews(conn: &Connection, window_secs: u64) -> HubResult<Vec<Value>> {
+    let now = now_ms();
+    let window = (window_secs as i64).saturating_mul(1000);
+    let mut stmt = conn.prepare(
+        "SELECT r.row, r.worker, r.fence, r.at FROM results r \
+         LEFT JOIN claims c ON c.fence = r.fence AND c.resource = 'row:' || r.row \
+         WHERE r.current = 1 AND r.verdict = 'done' AND c.reason = ?1 AND r.at <= ?2 \
+         ORDER BY r.at",
+    )?;
+    let found = stmt.query_map(params![HANDBACK, now.saturating_sub(window)], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for line in found {
+        let (row, by, fence, at) = line?;
+        // A write the engine recorded after the hand-back already closed or moved the row: it is
+        // not a review anyone is still owing.
+        if written_since(conn, &row, at)? {
+            continue;
+        }
+        out.push(
+            json!({"kind": "review_overdue", "state": "review", "row": row, "by": by,
+            "fence": fence, "handed_back": iso(at), "age_secs": (now - at) / 1000,
+            "window_secs": window_secs,
+            "next": format!("any worker may record the receipt: stenio hub receipt --row {row} \
+                             --tree <dir> -- <command>")}),
+        );
     }
+    Ok(out)
+}
+
+/// Whether a `backlog_write` the engine recorded after `at` listed `row` among the rows it wrote.
+fn written_since(conn: &Connection, row: &str, at: i64) -> HubResult<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT payload FROM events WHERE type = 'backlog_write' AND at > ?1 ORDER BY seq DESC",
+    )?;
+    let found = stmt.query_map([at], |r| r.get::<_, String>(0))?;
+    for payload in found {
+        let body: Value = serde_json::from_str(&payload?).unwrap_or(Value::Null);
+        let listed = body["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r.as_str() == Some(row)));
+        if listed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Attempts of a row since the owner last reset it: distinct fences whose lease expired or that
@@ -1351,6 +1493,8 @@ pub struct Handback {
     pub pr: Option<String>,
     pub proof: Option<String>,
     pub remaining: Option<String>,
+    /// What the next agent should know; `none` when the work taught nothing (GB-558).
+    pub lesson: Option<String>,
     pub defects: Vec<String>,
 }
 
@@ -1359,6 +1503,15 @@ fn filled(value: Option<&String>) -> bool {
 }
 
 fn check_handback(h: &Handback) -> HubResult<()> {
+    // A row is handed back with what it taught: the lesson rides the hand-back, so a later brief
+    // can cite it by id and the learn loop needs no new file (GB-558). `none` is a real answer.
+    if !h.row.trim().is_empty() && !filled(h.lesson.as_ref()) {
+        return Err(HubError::Usage(
+            "a hand-back of a row needs --lesson (a sentence the next agent should know) or \
+             --lesson none"
+                .to_string(),
+        ));
+    }
     if !VERDICTS.contains(&h.verdict.as_str()) {
         return Err(HubError::Usage(format!(
             "--verdict must be one of {}",
@@ -1473,8 +1626,8 @@ fn handback_once(store: &mut Store, request: &Handback) -> HubResult<Value> {
         let defects = json!(request.defects).to_string();
         tx.execute(
             "INSERT INTO results(run, row, worker, fence, verdict, branch, pr, proof, \
-             remaining, defects, current, at) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11)",
+             remaining, defects, lesson, current, at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12)",
             params![
                 run,
                 row,
@@ -1486,6 +1639,7 @@ fn handback_once(store: &mut Store, request: &Handback) -> HubResult<Value> {
                 request.proof,
                 request.remaining,
                 defects,
+                request.lesson,
                 now_ms()
             ],
         )?;
@@ -1499,7 +1653,8 @@ fn handback_once(store: &mut Store, request: &Handback) -> HubResult<Value> {
                 resource: &name,
                 payload: json!({"fence": request.fence, "verdict": request.verdict,
                     "branch": request.branch, "pr": request.pr, "proof": request.proof,
-                    "remaining": request.remaining, "defects": request.defects,
+                    "remaining": request.remaining, "lesson": request.lesson,
+                    "defects": request.defects,
                     "late": late, "replayed": false}),
             },
         )?;
@@ -1598,7 +1753,8 @@ fn handback_claim(store: &mut Store, request: &Handback) -> HubResult<Value> {
                     resource: &claim.resource,
                     payload: json!({"fence": request.fence, "verdict": request.verdict,
                         "branch": request.branch, "pr": request.pr, "proof": request.proof,
-                        "remaining": request.remaining, "defects": request.defects,
+                        "remaining": request.remaining, "lesson": request.lesson,
+                        "defects": request.defects,
                         "late": claim.released.is_some()}),
                 },
             )?;

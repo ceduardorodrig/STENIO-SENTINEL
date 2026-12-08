@@ -176,22 +176,12 @@ fn check_dmemcg_stack(_session: &str) {
     check_focused_booster_health();
 
     // c) functional test: focused window with high dmem.low (8G), backgrounds 0
-    let functional = Command::new("sh")
-        .args([
-            "-c",
-            "for d in /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-*/; do v=$(cat \"$d\"/dmem.low 2>/dev/null | grep -oP 'vidmem \\K[0-9]+' || echo 0); echo \"$v\"; done | sort -rn | head -1",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output();
-
-    let max_low = functional
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
+    // Walk app.slice recursively so nested UWSM scopes (app-graphical.slice/app-Hyprland-*.scope,
+    // run-*.scope) are included, not only depth-1 app-* entries.
+    let app_slice_dir = std::path::Path::new(
+        "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice",
+    );
+    let max_low = max_scope_dmem_low(app_slice_dir);
     let boosted = max_low > 1_000_000_000; // >1GB dmem.low on highest window
     let ok_msg = format!(
         "active (max ~{:.1} GB protected VRAM)",
@@ -224,21 +214,92 @@ pub(crate) fn check_focused_booster_health() {
         "INACTIVE",
     );
 
-    let err_line = focused_booster_journal_error();
-    let ipc_ok = hlf_boost && err_line.is_none();
-    let fail_msg = match err_line {
-        Some(line) => format!("FAIL (IPC error in journal: {})", line),
+    let err = focused_booster_journal_error();
+    let ipc_ok = hlf_boost && err.is_none();
+    let fail_msg = match err {
+        Some(BoosterJournalError::Ipc(line)) => format!("FAIL (IPC error in journal: {})", line),
+        Some(BoosterJournalError::VramWrite(line)) => {
+            format!("FAIL (VRAM write error in journal: {})", line)
+        }
         None => "INACTIVE (service not running)".to_string(),
     };
     check_status(
         "hyprland-focused-booster (IPC health)",
         ipc_ok,
-        "0 IPC/deserialization errors since activation",
+        "0 IPC/deserialization or VRAM write errors since activation",
         &fail_msg,
     );
 }
 
-fn focused_booster_journal_error() -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum BoosterJournalError {
+    Ipc(String),
+    VramWrite(String),
+}
+
+fn parse_vidmem_low(content: &str) -> u64 {
+    let mut max_low = 0u64;
+    for line in content.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "vidmem" || tok.ends_with("/vidmem") {
+                if let Some(val_str) = tokens.next() {
+                    if let Ok(val) = val_str.parse::<u64>() {
+                        max_low = max_low.max(val);
+                    }
+                }
+            }
+        }
+    }
+    max_low
+}
+
+fn max_scope_dmem_low(dir: &std::path::Path) -> u64 {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut max_low = 0u64;
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.ends_with(".scope") || n.ends_with(".service"))
+            .unwrap_or(false)
+        {
+            if let Ok(content) = std::fs::read_to_string(path.join("dmem.low")) {
+                max_low = max_low.max(parse_vidmem_low(&content));
+            }
+        }
+        max_low = max_low.max(max_scope_dmem_low(&path));
+    }
+    max_low
+}
+
+fn classify_focused_booster_journal(text: &str) -> Option<BoosterJournalError> {
+    text.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.contains("Error boosting VRAM:") || trimmed.contains("Error reverting VRAM:") {
+            Some(BoosterJournalError::VramWrite(trimmed.to_string()))
+        } else if trimmed.contains("WorkspaceAddedV2")
+            || trimmed.contains("missing field")
+            || trimmed.contains("Failed to get active window")
+            || trimmed.contains("panicked at")
+            || trimmed.contains("Failed to start event listener")
+        {
+            Some(BoosterJournalError::Ipc(trimmed.to_string()))
+        } else {
+            None
+        }
+    })
+}
+
+fn focused_booster_journal_error() -> Option<BoosterJournalError> {
     let since_out = Command::new("systemctl")
         .args([
             "--user",
@@ -276,16 +337,7 @@ fn focused_booster_journal_error() -> Option<String> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .rev()
-        .find(|line| {
-            line.contains("WorkspaceAddedV2")
-                || line.contains("missing field")
-                || line.contains("Failed to get active window")
-                || line.contains("panicked at")
-                || line.contains("Failed to start event listener")
-        })
-        .map(|line| line.trim().to_string())
+    classify_focused_booster_journal(&text)
 }
 
 fn check_hyprland_scanout() {
@@ -768,7 +820,10 @@ pub(crate) fn check_uwsm_session_isolation() {
 
 #[cfg(test)]
 mod tests {
-    use super::find_unscoped_session_comms;
+    use super::{
+        BoosterJournalError, classify_focused_booster_journal, find_unscoped_session_comms,
+        max_scope_dmem_low, parse_vidmem_low,
+    };
 
     #[test]
     fn allows_core_compositor_and_flags_escaped_apps() {
@@ -790,5 +845,107 @@ mod tests {
     fn empty_when_only_session_daemons_present() {
         let sample = ["start-hyprland", "Hyprland", "Xwayland", "hyprpolkitagent"];
         assert!(find_unscoped_session_comms(sample).is_empty());
+    }
+
+    #[test]
+    fn parses_vidmem_low_value() {
+        assert_eq!(parse_vidmem_low("nvidia/00000000:01:00.0/vidmem 0\n"), 0);
+        assert_eq!(
+            parse_vidmem_low("nvidia/00000000:01:00.0/vidmem 8589934592\n"),
+            8_589_934_592
+        );
+        assert_eq!(parse_vidmem_low(""), 0);
+    }
+
+    #[test]
+    fn max_scope_dmem_low_walks_nested_uwsm_scopes() {
+        let base = temp_base("test");
+        let nested_hypr = base.join("app-graphical.slice/app-Hyprland-steam-1234.scope");
+        let nested_run = base.join("run-999.scope");
+        std::fs::create_dir_all(&nested_hypr).expect("create nested hypr scope");
+        std::fs::create_dir_all(&nested_run).expect("create run scope");
+        std::fs::write(
+            nested_hypr.join("dmem.low"),
+            "nvidia/00000000:01:00.0/vidmem 8589934592\n",
+        )
+        .expect("write hypr dmem.low");
+        std::fs::write(
+            nested_run.join("dmem.low"),
+            "nvidia/00000000:01:00.0/vidmem 1048576\n",
+        )
+        .expect("write run dmem.low");
+
+        let max_val = max_scope_dmem_low(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(max_val, 8_589_934_592);
+    }
+
+    #[test]
+    fn max_scope_dmem_low_reads_transient_services() {
+        // `systemd-run --user` without `--scope` materialises app-<name>@<id>.service
+        // directly under app.slice; those units carry the same per-app dmem.low as a
+        // scope, so ignoring them reported INACTIVE while an app was boosted.
+        let base = temp_base("service_test");
+        let kitty = base.join("app-kitty@cbe5e1b16cf3492e9794dd284c3f576f.service");
+        let stremio = base.join("app-com.stremio.Stremio@5c5f3a67873f4b29acde8f4dc23acfee.service");
+        let booster = base.join("dmemcg-booster-user.service");
+        for dir in [&kitty, &stremio, &booster] {
+            std::fs::create_dir_all(dir).expect("create unit dir");
+        }
+        std::fs::write(
+            kitty.join("dmem.low"),
+            "nvidia/00000000:01:00.0/vidmem 4290772992\n",
+        )
+        .expect("write kitty dmem.low");
+        std::fs::write(
+            stremio.join("dmem.low"),
+            "nvidia/00000000:01:00.0/vidmem 2147483648\n",
+        )
+        .expect("write stremio dmem.low");
+        std::fs::write(booster.join("dmem.low"), "").expect("write booster dmem.low");
+
+        let max_val = max_scope_dmem_low(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(max_val, 4_290_772_992);
+    }
+
+    #[test]
+    fn classifies_vram_write_and_ipc_journal_errors_distinctly() {
+        let vram_log = "INFO boosted\nWARN Error boosting VRAM: Permission denied\n";
+        assert_eq!(
+            classify_focused_booster_journal(vram_log),
+            Some(BoosterJournalError::VramWrite(
+                "WARN Error boosting VRAM: Permission denied".to_string()
+            ))
+        );
+
+        let revert_log = "Error reverting VRAM: No such file or directory\n";
+        assert_eq!(
+            classify_focused_booster_journal(revert_log),
+            Some(BoosterJournalError::VramWrite(
+                "Error reverting VRAM: No such file or directory".to_string()
+            ))
+        );
+
+        let ipc_log = "ERROR Failed to get active window: missing field\n";
+        assert_eq!(
+            classify_focused_booster_journal(ipc_log),
+            Some(BoosterJournalError::Ipc(
+                "ERROR Failed to get active window: missing field".to_string()
+            ))
+        );
+
+        assert_eq!(classify_focused_booster_journal("INFO steady\n"), None);
+    }
+    /// A throwaway directory name no other run of this test can take.
+    fn temp_base(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "stenio_gaming_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
     }
 }

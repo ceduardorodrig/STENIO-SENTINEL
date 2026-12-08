@@ -29,6 +29,9 @@ pub const HOOK_TIMEOUT_SECS: u64 = 4;
 struct Declaration {
     url: String,
     token_file: String,
+    /// The worker this machine speaks as; `--worker` and `STENIO_HUB_WORKER` still win.
+    #[serde(default)]
+    worker: Option<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -37,6 +40,7 @@ struct Declaration {
 pub struct Remote {
     url: String,
     token_file: PathBuf,
+    worker: Option<String>,
     timeout: Duration,
 }
 
@@ -81,10 +85,16 @@ fn checked_url(url: &str) -> HubResult<String> {
     )))
 }
 
-fn build(url: &str, token_file: &str, timeout: Option<u64>) -> HubResult<Remote> {
+fn build(
+    url: &str,
+    token_file: &str,
+    worker: Option<String>,
+    timeout: Option<u64>,
+) -> HubResult<Remote> {
     Ok(Remote {
         url: checked_url(url)?,
         token_file: expand(token_file)?,
+        worker: worker.filter(|w| !w.trim().is_empty()),
         timeout: Duration::from_secs(timeout.unwrap_or(TIMEOUT_SECS).clamp(1, 120)),
     })
 }
@@ -92,9 +102,28 @@ fn build(url: &str, token_file: &str, timeout: Option<u64>) -> HubResult<Remote>
 fn from_file(path: &Path) -> HubResult<Remote> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| HubError::Store(format!("cannot read {}: {e}", path.display())))?;
-    let d: Declaration = toml::from_str(&text)
-        .map_err(|e| HubError::Store(format!("invalid {}: {e}", path.display())))?;
-    build(&d.url, &d.token_file, d.timeout_secs)
+    parse_at(&text, path, &documented())
+}
+
+/// Where the client declaration lives on this host: the user file, else the system one.
+fn documented() -> PathBuf {
+    config_home()
+        .map(|dir| dir.join(FILE))
+        .unwrap_or_else(|| PathBuf::from(SYSTEM_FILE))
+}
+
+/// Parse a client declaration. `read` is the file the text came from and `wanted` is where the
+/// declaration belongs; a settings file fed here says what it looks like and where its own file is.
+fn parse_at(text: &str, read: &Path, wanted: &Path) -> HubResult<Remote> {
+    if let Some(said) = super::schema::mismatch(text, super::schema::Kind::Client, wanted) {
+        return Err(HubError::Store(format!(
+            "invalid {}: {said}",
+            read.display()
+        )));
+    }
+    let d: Declaration = toml::from_str(text)
+        .map_err(|e| HubError::Store(format!("invalid {}: {e}", read.display())))?;
+    build(&d.url, &d.token_file, d.worker, d.timeout_secs)
 }
 
 /// The declared server, if any: `STENIO_HUB_URL`, else nothing when `STENIO_HUB_DB` names a
@@ -103,7 +132,7 @@ pub fn declared() -> HubResult<Option<Remote>> {
     if let Some(url) = var(URL_ENV) {
         let token = var(TOKEN_FILE_ENV)
             .ok_or_else(|| HubError::Store(format!("{URL_ENV} is set without {TOKEN_FILE_ENV}")))?;
-        return build(&url, &token, None).map(Some);
+        return build(&url, &token, None, None).map(Some);
     }
     if var(DB_ENV).is_some() {
         return Ok(None);
@@ -285,6 +314,7 @@ pub fn operate(server: &Remote, op: &str, mut args: Map<String, Value>) -> HubRe
     ];
     if needs_worker.contains(&op) && !args.contains_key("worker") {
         let worker = config::worker_or_env(None)
+            .or_else(|| server.worker.clone())
             .ok_or_else(|| HubError::Usage("missing argument 'worker'".to_string()))?;
         args.insert("worker".to_string(), json!(worker));
     }
@@ -353,6 +383,19 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_worker_is_accepted() {
+        let parsed = toml::from_str::<Declaration>(
+            "url = \"http://127.0.0.1:8797\"\nworker = \"w-1\"\ntoken_file = \"t\"\n",
+        );
+        assert!(
+            parsed
+                .as_ref()
+                .is_ok_and(|d| d.worker.as_deref() == Some("w-1")),
+            "{parsed:?}"
+        );
+    }
+
+    #[test]
     fn replies_keep_refusals_and_exit_codes() {
         let held = json!({"exit": 1, "body": {"ok": false, "code": "held", "message": "m",
             "next": "n", "holder": "w"}});
@@ -364,5 +407,32 @@ mod tests {
         );
         let garbled = outcome(&json!({})).err();
         assert_eq!(garbled.map(|e| e.exit_code()), Some(3));
+    }
+
+    #[test]
+    fn a_settings_file_fed_to_the_client_loader_names_both_files() {
+        let read = Path::new("/tmp/probe/hub.toml");
+        let wanted = Path::new("/home/e/.config/stenio/hub-remote.toml");
+        let error = parse_at("[lease]\ndefault_ttl_secs = 1\n", read, wanted)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("this looks like the settings file (lease/fleet/quota)"),
+            "{error}"
+        );
+        assert!(error.contains(&read.display().to_string()), "{error}");
+        assert!(error.contains(&wanted.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_client_parse_error_names_the_file_it_read() {
+        let read = Path::new("/home/e/.config/stenio/hub-remote.toml");
+        let error = parse_at("url = 1\n", read, read)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains(&read.display().to_string()), "{error}");
+        assert!(!error.contains("settings file"), "{error}");
     }
 }

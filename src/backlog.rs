@@ -35,10 +35,23 @@
 //! from the table header, so the layout can grow (e.g. `Recurrence`) without touching the
 //! engine.
 
+pub mod artefact;
 pub mod close;
+pub mod close_from_pr;
+pub mod drift;
+pub mod ghost;
+pub mod ids;
 pub mod integrity;
+pub mod merge;
+pub mod mother;
+pub mod note;
 pub mod outside;
 pub mod queue_index;
+pub mod reopen;
+pub mod repair_text;
+pub mod set_state;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod wave_tests;
 
@@ -49,6 +62,7 @@ use std::path::{Path, PathBuf};
 use colored::Colorize;
 
 use crate::engine::Violation;
+use crate::hub::guard;
 use crate::rule::Severity;
 
 #[allow(dead_code)]
@@ -59,9 +73,9 @@ pub struct BacklogReport {
 }
 
 /// Active queue, relative to the mnemocine tree root.
-const BACKLOG_REL: &str = "backlog.md";
+pub(crate) const BACKLOG_REL: &str = "backlog.md";
 /// History of closed items, relative to the mnemocine tree root.
-const ARCHIVE_REL: &str = "backlog-archive.md";
+pub(crate) const ARCHIVE_REL: &str = "backlog-archive.md";
 
 /// States accepted by the governance table in the backlog header.
 const VALID_STATES: [&str; 5] = ["open", "in progress", "resolved", "discarded", "blocked"];
@@ -151,7 +165,7 @@ impl NetworkProfile {
 /// queues (Hub, Miracena) keep their detail in the repository's own docs and are checked for
 /// structure, lifecycle, state, recurrence and `Ref` resolution only.
 #[derive(Clone, Debug, serde::Deserialize)]
-struct Queue {
+pub(super) struct Queue {
     name: String,
     prefix: String,
     dir: String,
@@ -235,6 +249,18 @@ pub fn active_row_state(root: &Path, id: &str) -> Option<String> {
 /// True when a row in `state` is still being worked (in the active queue).
 pub fn is_active_state(state: &str) -> bool {
     ACTIVE_STATES.contains(&state)
+}
+
+/// The flags of a backlog verb and the root they name, from one place: `--help` and `--version`
+/// exit 0, a bad flag exits 2, and the root defaults to the vault found from the cwd. A usage
+/// error is already printed, so the caller only returns the code.
+pub fn start<T: clap::Parser>(
+    argv: &[String],
+    path: impl FnOnce(&T) -> &Option<PathBuf>,
+) -> Result<(T, PathBuf), i32> {
+    let args = crate::util::parse_cli::<T>(argv)?;
+    let root = crate::opportunity::vault_root(path(&args).as_deref());
+    Ok((args, root))
 }
 
 /// Directory of a queue under `repo_root`, if the audited path contains it.
@@ -337,7 +363,8 @@ fn audit_queue(repo_root: &Path, base_dir: &Path, q: &Queue) -> BacklogReport {
             item.line,
         ));
         if CLOSED_STATES.contains(&item.state.as_str()) {
-            violations.push(state_violation(
+            push_state_mismatch(
+                &mut violations,
                 &active_display,
                 item,
                 format!(
@@ -348,7 +375,7 @@ fn audit_queue(repo_root: &Path, base_dir: &Path, q: &Queue) -> BacklogReport {
                     "Move the row to {} and drop its id from the document's `pending:` list.",
                     ARCHIVE_REL
                 ),
-            ));
+            );
         }
         violations.extend(check_forward(
             &q.prefix,
@@ -401,7 +428,8 @@ fn audit_queue(repo_root: &Path, base_dir: &Path, q: &Queue) -> BacklogReport {
             ARCHIVE_LAYOUT,
         ));
         if ACTIVE_STATES.contains(&item.state.as_str()) {
-            violations.push(state_violation(
+            push_state_mismatch(
+                &mut violations,
                 &archive_display,
                 item,
                 format!(
@@ -412,7 +440,7 @@ fn audit_queue(repo_root: &Path, base_dir: &Path, q: &Queue) -> BacklogReport {
                     "Move the row back to {} while the item is still open.",
                     BACKLOG_REL
                 ),
-            ));
+            );
         }
         // The Ref stays informational here — but it must still resolve.
         violations.extend(check_forward(
@@ -719,6 +747,17 @@ fn check_forward(
     found
 }
 
+/// Records one state mismatch of `item` against the document that holds it.
+fn push_state_mismatch(
+    out: &mut Vec<Violation>,
+    display: &str,
+    item: &Item,
+    message: String,
+    suggestion: String,
+) {
+    out.push(state_violation(display, item, message, suggestion));
+}
+
 fn state_violation(display: &str, item: &Item, message: String, suggestion: String) -> Violation {
     Violation {
         rule_id: "HOMELAB-BACKLOG-STATE".to_string(),
@@ -760,6 +799,18 @@ fn split_row(line: &str) -> Vec<String> {
 }
 
 /// Normalizes a header cell for comparison (`**Ref**` → `ref`).
+/// The normalised header of the table that governs `lines[at]`: the nearest one above the row.
+/// A row with no header above it is refused, because nothing can be written without one.
+fn governing_header(lines: &[String], at: usize, id: &str) -> Result<Vec<String>, String> {
+    lines[..at]
+        .iter()
+        .rev()
+        .map(|l| integrity::cells(l))
+        .find(|c| c.first().is_some_and(|f| normalize_header(f) == "id"))
+        .map(|c| c.iter().map(|h| normalize_header(h)).collect())
+        .ok_or_else(|| format!("{id}: no table header above the row; nothing written"))
+}
+
 fn normalize_header(cell: &str) -> String {
     cell.trim()
         .trim_matches(|c: char| c == '*' || c == '`' || c.is_whitespace())
@@ -820,6 +871,24 @@ fn extract_ids(cell: &str, prefix: &str) -> Vec<String> {
             }
         }
         i += 1;
+    }
+    ids
+}
+
+/// Every row id that `text` presents, in file order and without repeats: the first cell of each
+/// table line that names one. What a queue file holds is its rows, so two versions of the same
+/// file are compared by these ids and not by their bytes.
+pub(crate) fn ids_in(text: &str, prefix: &str) -> Vec<String> {
+    let prefix = format!("{prefix}-");
+    let mut ids: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let cells = split_row(line);
+        let Some(id) = cells.first().and_then(|cell| extract_id(cell, &prefix)) else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
     }
     ids
 }
@@ -1503,6 +1572,469 @@ fn display_path(path: &Path, repo_root: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .to_string()
+}
+
+// ── Shared pipeline of the queue-writing verbs (`close`, `reopen`) ──────────
+
+/// The two files of one queue, as a plan read them.
+pub(super) struct QueueRead {
+    pub queue: Queue,
+    pub dir: PathBuf,
+    pub active: merge::Snapshot,
+    pub active_lines: Vec<String>,
+    pub archive: merge::Snapshot,
+    pub archive_lines: Vec<String>,
+}
+
+/// One queue's files and the row operations a plan holds for them, loaded once per batch.
+/// A reopen rewrites a row (its tombstone) and appends another; only a close drops rows, and it
+/// keeps its own loader, so this struct carries no `remove`.
+pub(super) struct QueueFiles {
+    pub read: QueueRead,
+    /// Rows the write rewrites in place (a reopen's tombstone).
+    pub replace: Vec<merge::RowOp>,
+    /// Rows the write appends (a close's archive row, a reopen's live row).
+    pub append: Vec<merge::RowOp>,
+}
+
+impl QueueFiles {
+    fn new(read: QueueRead) -> Self {
+        Self {
+            read,
+            replace: Vec::new(),
+            append: Vec::new(),
+        }
+    }
+}
+
+/// The files of the queue that owns `id`, read once and kept in `files` for the rest of the plan.
+pub(super) fn files_for<'a>(
+    root: &Path,
+    files: &'a mut BTreeMap<String, QueueFiles>,
+    id: &str,
+) -> Result<&'a mut QueueFiles, String> {
+    let q = queue_of(id)?;
+    if !files.contains_key(&q.prefix) {
+        files.insert(q.prefix.clone(), QueueFiles::new(read_queue(root, id)?));
+    }
+    files
+        .get_mut(&q.prefix)
+        .ok_or_else(|| format!("{id}: queue not loaded"))
+}
+
+/// The queue that owns `id`, by its registry prefix.
+pub(super) fn queue_of(id: &str) -> Result<Queue, String> {
+    registry()
+        .into_iter()
+        .find(|q| extract_id(id, &q.prefix).is_some())
+        .ok_or_else(|| format!("{id}: no queue has this prefix (backlog-queues.toml)"))
+}
+
+/// Reads both files of the queue that owns `id`; a queue dir the tree does not hold is refused.
+pub(super) fn read_queue(root: &Path, id: &str) -> Result<QueueRead, String> {
+    let q = queue_of(id)?;
+    let dir = resolve_queue_dir(root, &q)
+        .ok_or_else(|| format!("{id}: queue {} not found under {}", q.name, root.display()))?;
+    let active = merge::Snapshot::read(&dir.join(BACKLOG_REL))?;
+    let archive = merge::Snapshot::read(&dir.join(ARCHIVE_REL))?;
+    Ok(QueueRead {
+        active_lines: active.text.split('\n').map(str::to_string).collect(),
+        archive_lines: archive.text.split('\n').map(str::to_string).collect(),
+        active,
+        archive,
+        queue: q,
+        dir,
+    })
+}
+
+/// The cells of the row at `at`, refused when they do not match the header that governs it.
+pub(super) fn row_cells(
+    lines: &[String],
+    at: usize,
+    header: &[String],
+    id: &str,
+) -> Result<Vec<String>, String> {
+    let row = integrity::cells(&lines[at]);
+    if row.len() != header.len() {
+        return Err(format!(
+            "{id}: line {} has {} cells, the header has {} (an unescaped '|'?); fix the row first; nothing written",
+            at + 1,
+            row.len(),
+            header.len()
+        ));
+    }
+    Ok(row)
+}
+
+/// The single row of `id` in `lines`: a missing row says `absent`, several rows name their lines
+/// under `file` (the document, when the caller's message names one).
+pub(super) fn one_row(
+    lines: &[String],
+    id: &str,
+    prefix: &str,
+    file: Option<&str>,
+    absent: String,
+) -> Result<usize, String> {
+    match close::rows_of(lines, id, prefix).as_slice() {
+        [one] => Ok(*one),
+        [] => Err(absent),
+        many => {
+            let locs: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
+            let scope = file.map(|f| format!(" of {f}")).unwrap_or_default();
+            Err(format!(
+                "{id} identifies {} rows{scope} (lines {}): renumber first; nothing written",
+                many.len(),
+                locs.join(", ")
+            ))
+        }
+    }
+}
+
+/// The queue prefix of `id` as the verbs spell it (`GB`), or the refusal text.
+pub(super) fn prefix_of(id: &str) -> Result<String, String> {
+    queue_of(id).map(|q| q.prefix.trim_end_matches('-').to_uppercase())
+}
+
+/// Reads `path` as text and as lines, refusing with the path that could not be read.
+pub(super) fn read_lines(path: &Path) -> Result<(String, Vec<String>), String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let lines = text.split('\n').map(str::to_string).collect();
+    Ok((text, lines))
+}
+
+/// The active queue file of `q`: its path, text and lines, and the single row `id` names in it.
+pub(super) fn active_row(
+    root: &Path,
+    q: &Queue,
+    id: &str,
+) -> Result<(PathBuf, String, Vec<String>, usize), String> {
+    let dir = resolve_queue_dir(root, q)
+        .ok_or_else(|| format!("{id}: queue {} not found under {}", q.name, root.display()))?;
+    let path = dir.join(BACKLOG_REL);
+    let (before, lines) = read_lines(&path)?;
+    let at = one_row(
+        &lines,
+        id,
+        &q.prefix,
+        Some(BACKLOG_REL),
+        ids::absent(id, BACKLOG_REL, &[&before]),
+    )?;
+    Ok((path, before, lines, at))
+}
+
+/// Runs `write` under the guard of `prefix`, the shape every single-row verb shares.
+pub(super) fn guarded_row<T>(
+    root: &Path,
+    prefix: &str,
+    worker: Option<&str>,
+    dry_run: bool,
+    write: impl FnOnce() -> Result<(T, guard::Written), String>,
+) -> crate::hub::HubResult<T> {
+    guard::guarded(root, &[prefix.to_string()], worker, dry_run, write)
+}
+
+/// Commits one planned row change unless this is a dry run, printing the merge note it raises.
+pub(super) fn commit_planned(
+    snapshot: &merge::Snapshot,
+    id: &str,
+    expect: &str,
+    row: &str,
+    dry_run: bool,
+) -> Result<guard::Written, String> {
+    if !dry_run && let Some(note) = replace_row(snapshot, id, expect, row)? {
+        println!("{note}");
+    }
+    Ok(written_row(id, snapshot, dry_run))
+}
+
+/// The canonical id, or the exit code of a command line that cannot name one.
+pub(super) fn canonical_id(raw: &str) -> Result<String, i32> {
+    ids::canonical(raw).map_err(|e| {
+        eprintln!("{e}");
+        1
+    })
+}
+
+/// The canonical id and its queue prefix, or the exit code of a refused command line.
+pub(super) fn id_and_prefix(raw: &str) -> Result<(String, String), i32> {
+    let id = canonical_id(raw)?;
+    let prefix = prefix_of(&id).map_err(|e| {
+        eprintln!("{e}");
+        1
+    })?;
+    Ok((id, prefix))
+}
+
+/// Applies one row replacement and returns the merge's note when the file moved meanwhile.
+pub(super) fn replace_row(
+    snapshot: &merge::Snapshot,
+    id: &str,
+    expect: &str,
+    row: &str,
+) -> Result<Option<String>, String> {
+    let op = merge::RowOp::Replace {
+        id: id.to_string(),
+        expect: expect.to_string(),
+        new: row.to_string(),
+    };
+    merge::commit(snapshot, &merge::Rewrite::rows(vec![op])).map(|m| m.note())
+}
+
+/// What one row write reports to the ledger: the row, and its file only when it wrote.
+pub(super) fn written_row(id: &str, snapshot: &merge::Snapshot, dry_run: bool) -> guard::Written {
+    guard::Written {
+        rows: vec![id.to_string()],
+        files: if dry_run {
+            Vec::new()
+        } else {
+            vec![snapshot.path.clone()]
+        },
+    }
+}
+
+/// Plans and commits one row change inside the guard: the body every single-row verb shares.
+pub(super) fn guarded_change<T>(
+    root: &Path,
+    prefix: &str,
+    worker: Option<&str>,
+    dry_run: bool,
+    plan: impl FnOnce() -> Result<T, String>,
+    id: &str,
+    fields: fn(&T) -> (&merge::Snapshot, &str, &str),
+) -> crate::hub::HubResult<T> {
+    guarded_row(root, prefix, worker, dry_run, || {
+        let change = plan()?;
+        let (snapshot, expect, row) = fields(&change);
+        let written = commit_planned(snapshot, id, expect, row, dry_run)?;
+        Ok((change, written))
+    })
+}
+
+/// Runs a guarded verb and turns its result into the exit code, printing a refusal as it is.
+pub(super) fn finish<T>(res: crate::hub::HubResult<T>, done: impl FnOnce(T) -> i32) -> i32 {
+    match res {
+        Ok(value) => done(value),
+        Err(e) => {
+            eprintln!("{}", guard::failure_text(&e));
+            e.exit_code()
+        }
+    }
+}
+
+/// The vault root and the working date of a queue verb: today when the flag is absent.
+pub(super) fn root_and_date(path: Option<&Path>, date: Option<String>) -> (PathBuf, String) {
+    (
+        crate::opportunity::vault_root(path),
+        date.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string()),
+    )
+}
+
+/// The queue prefixes of a batch of ids, sorted and deduplicated.
+pub(super) fn prefixes_of<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut prefixes: Vec<String> = ids
+        .filter_map(|id| id.split_once('-'))
+        .map(|(prefix, _)| prefix.trim().to_uppercase())
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+/// Refuses when another worker holds a `backlog:<prefix>:write` claim; prints it and returns the
+/// exit code the caller must return.
+pub(super) fn refuse_held(root: &Path, prefixes: &[String], worker: Option<&str>) -> Option<i32> {
+    guard::guarded(root, prefixes, worker, true, || {
+        Ok(((), guard::Written::default()))
+    })
+    .err()
+    .map(|e| {
+        eprintln!("{}", guard::failure_text(&e));
+        e.exit_code()
+    })
+}
+
+/// Refuses when a queue file was changed outside the engine; prints it and returns the exit code.
+pub(super) fn refuse_outside(root: &Path, prefixes: &[String]) -> Option<i32> {
+    outside::refuse_changed(root, prefixes).err().map(|e| {
+        eprintln!("{e}");
+        e.exit_code()
+    })
+}
+
+/// What a queue-writing plan exposes to the shared write and report.
+pub(super) trait QueuePlan {
+    fn rows(&self) -> &[(String, String)];
+    fn changes(&self) -> &[close::Change];
+    fn warnings(&self) -> &[String];
+    fn queues(&self) -> &[(Queue, PathBuf)];
+    /// The check lines a verb prints before its rows; a reopen has none.
+    fn checks(&self) -> &[String] {
+        &[]
+    }
+}
+
+/// Implements [`QueuePlan`] for a plan whose fields carry the shared report shape.
+macro_rules! queue_plan {
+    ($plan:ty) => {
+        impl super::QueuePlan for $plan {
+            fn rows(&self) -> &[(String, String)] {
+                &self.rows
+            }
+            fn changes(&self) -> &[Change] {
+                &self.changes
+            }
+            fn warnings(&self) -> &[String] {
+                &self.warnings
+            }
+            fn queues(&self) -> &[(Queue, PathBuf)] {
+                &self.queues
+            }
+            fn checks(&self) -> &[String] {
+                &self.checks
+            }
+        }
+    };
+}
+pub(super) use queue_plan;
+
+/// The arguments of a queue verb that name the tree and the working date.
+pub(super) trait QueueArgs: clap::Parser {
+    fn path(&self) -> Option<&Path>;
+    fn date(&self) -> Option<String>;
+    fn worker(&self) -> Option<&str>;
+}
+
+/// Implements [`QueueArgs`] for an argument struct with `path` and `date` fields.
+macro_rules! queue_args {
+    ($args:ty) => {
+        impl super::QueueArgs for $args {
+            fn path(&self) -> Option<&Path> {
+                self.path.as_deref()
+            }
+            fn date(&self) -> Option<String> {
+                self.date.clone()
+            }
+            fn worker(&self) -> Option<&str> {
+                self.worker.as_deref()
+            }
+        }
+    };
+}
+pub(super) use queue_args;
+
+/// Everything a queue verb does before it writes: the parsed arguments, the vault root, the
+/// working date, the batch and the prefixes of the queues it touches. The error is printed here.
+type QueueStart<A, T> = (A, PathBuf, String, Vec<T>, Vec<String>);
+
+/// Reads and validates what a queue verb needs; see [`QueueStart`].
+pub(super) fn head<A: QueueArgs, T>(
+    argv: &[String],
+    collect: impl FnOnce(&A) -> Result<Vec<T>, String>,
+    id_of: impl Fn(&T) -> String,
+) -> Result<QueueStart<A, T>, i32> {
+    let a = A::try_parse_from(argv).map_err(|e| crate::util::usage_exit(&e))?;
+    let (root, date) = root_and_date(a.path(), a.date());
+    let items = collect(&a).map_err(|e| {
+        eprintln!("{e}");
+        1
+    })?;
+    let ids: Vec<String> = items.iter().map(id_of).collect();
+    let prefixes = prefixes_of(ids.iter().map(String::as_str));
+    // A queue another worker holds is said before anything else.
+    if let Some(code) = refuse_held(&root, &prefixes, a.worker()) {
+        return Err(code);
+    }
+    Ok((a, root, date, items, prefixes))
+}
+
+/// The queue files a plan writes, as `guard::Written` records them: only those that changed.
+pub(super) fn written_files(changes: &[close::Change]) -> Vec<PathBuf> {
+    changes
+        .iter()
+        .filter(|c| c.before != c.after)
+        .map(|c| c.path.clone())
+        .collect()
+}
+
+/// Plans and applies one write under the queue lock. On a refusal it prints the reason and
+/// returns the exit code the caller must return; the plan and its report notes come back on
+/// success, and a dry run writes nothing.
+pub(super) fn commit<P: QueuePlan>(
+    root: &Path,
+    prefixes: &[String],
+    worker: Option<&str>,
+    dry_run: bool,
+    plan: impl FnOnce() -> Result<P, String>,
+    apply: impl FnOnce(&P) -> Result<Vec<String>, String>,
+) -> Result<(P, Vec<String>), i32> {
+    let written = guard::guarded(root, prefixes, worker, dry_run, || {
+        let p = plan()?;
+        let notes = if dry_run { Vec::new() } else { apply(&p)? };
+        let changed = guard::Written {
+            rows: p.rows().iter().map(|(id, _)| id.clone()).collect(),
+            files: written_files(p.changes()),
+        };
+        Ok(((p, notes), changed))
+    });
+    written.map_err(|e| {
+        eprintln!("{}", guard::failure_text(&e));
+        e.exit_code()
+    })
+}
+
+/// Prints what a queue-writing verb did: every note, the check lines, the rows it moved (with
+/// `extra` as per-row lines), the files it wrote, the warnings, and the audit findings on those
+/// rows. Returns the number of findings so the caller can print its own footer.
+pub(super) fn print_report<P: QueuePlan>(
+    root: &Path,
+    verb: &str,
+    dry_run: bool,
+    notes: &[String],
+    plan: &P,
+    extra: impl Fn(&str) -> Vec<String>,
+) -> usize {
+    for note in notes {
+        println!("{note}");
+    }
+    for line in plan.checks() {
+        println!("check {line}");
+    }
+    for (id, row) in plan.rows() {
+        println!("{verb} {id}");
+        for line in extra(id) {
+            println!("{line}");
+        }
+        if dry_run {
+            println!("  {row}");
+        }
+    }
+    for c in plan.changes().iter().filter(|c| c.before != c.after) {
+        let how = if dry_run { "would write" } else { "wrote" };
+        println!("{how} {}", c.path.display());
+    }
+    for w in plan.warnings() {
+        println!("warning: {w}");
+    }
+    if dry_run {
+        return 0;
+    }
+    let mut open = 0usize;
+    for (q, dir) in plan.queues() {
+        let audit = audit_queue(root, dir, q);
+        for v in audit
+            .violations
+            .iter()
+            .filter(|v| plan.rows().iter().any(|(id, _)| v.snippet == *id))
+        {
+            open += 1;
+            println!(
+                "audit: [{}] {}:{} {}",
+                v.rule_id, v.file_path, v.line_number, v.message
+            );
+        }
+    }
+    open
 }
 
 // ── CLI mode: `stenio --backlog [--search <term>]` ──────────────────────────
