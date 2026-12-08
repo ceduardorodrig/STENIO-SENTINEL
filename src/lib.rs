@@ -47,6 +47,7 @@ mod frappe_whitelist;
 mod frontend;
 mod gaming;
 mod gate;
+mod gateparity;
 mod gitfiles;
 mod gov;
 mod gpu;
@@ -81,6 +82,7 @@ mod release_file_gate;
 mod release_order;
 pub mod remote;
 mod rollout;
+mod rowreceipt;
 mod rule;
 #[cfg(test)]
 mod rule_fixtures;
@@ -794,6 +796,8 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(hostops::self_test_cases())
         .chain(shell::self_test_cases())
         .chain(lockparity::self_test_cases())
+        .chain(gateparity::self_test_cases())
+        .chain(rowreceipt::self_test_cases())
         .chain(parity::self_test_cases())
         .chain(ci::self_test_cases())
         .chain(opportunity::self_test_cases())
