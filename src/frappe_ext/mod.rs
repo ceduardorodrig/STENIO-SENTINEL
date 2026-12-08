@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 mod access_log; // FRAPPE-ACCESS-LOG-SYNC-ASSERT
 mod dead_except; // FRAPPE-DEAD-EXCEPT
 mod declared; // FRAPPE-DOCTYPE-DECLARED-EVERYWHERE
-mod mandatory_server_filled; // MIRACENA-MANDATORY-SERVER-FILLED
 mod llm_gateway; // FRAPPE-LLM-SINGLE-GATEWAY
+mod mandatory_server_filled; // MIRACENA-MANDATORY-SERVER-FILLED
 mod masked_literal; // TEST-NO-MASKED-LITERAL
 mod patch_mention; // FRAPPE-PATCH-MENTIONED
 mod patch_order; // FRAPPE-PATCH-ORDER-DEPENDENCY
