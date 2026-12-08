@@ -296,6 +296,8 @@ fn queue_writes_honor_the_served_claim_and_stop_without_the_server() -> Fallible
             "refused",
             "--acceptance",
             "exit code",
+            "--class",
+            "S",
             "--path",
         ])
         .arg(f.root.join("vault"));
