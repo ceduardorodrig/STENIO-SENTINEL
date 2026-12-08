@@ -49,12 +49,33 @@ pub fn scratch_dir(prefix: &str) -> io::Result<PathBuf> {
 /// nanosecond. Used for the directory name and for the temporary files that are written beside a
 /// target and renamed: two processes in one sandbox used to write the same `.tmp` and one read
 /// the bytes of the other.
+///
+/// The clock is written in base 36, not in decimal: a fixture may derive a UNIX socket path from
+/// this directory, and `sun_path` holds 108 bytes. Nineteen decimal digits cost six characters
+/// that a deep temporary directory cannot spare — `stenio run` builds its broker socket under
+/// `<home>/.local/state/stenio/runs/<id>/ipc/`, so every character here is paid there.
 pub fn nonce() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    format!("{nanos}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
+    format!("{}-{}", base36(nanos), SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A number in base 36: digits and lower-case letters, so it stays one path segment on every
+/// filesystem and no separator is introduced.
+fn base36(mut n: u128) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if n == 0 {
+        return "0".to_string();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// The prefix as a single path segment: a tag with a `/` in it must not make `create_dir` fail on

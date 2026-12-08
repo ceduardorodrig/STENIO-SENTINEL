@@ -50,8 +50,9 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let root =
-            scratch::scratch_dir(&format!("stenio-run-cleanup-{name}")).expect("scratch directory");
+        // Short on purpose: `stenio run` derives its broker socket from this path, and a UNIX
+        // socket path holds 108 bytes (SUN_LEN). A long label here is paid twice.
+        let root = scratch::scratch_dir(&format!("run-cleanup-{name}")).expect("scratch directory");
         assert!(fs::create_dir_all(&root).is_ok());
         Scratch(root)
     }
