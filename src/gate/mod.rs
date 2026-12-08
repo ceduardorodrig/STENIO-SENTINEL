@@ -1110,13 +1110,23 @@ fn owner_override(
     Ok(0)
 }
 
-fn show_report(since: &str, dir: Option<PathBuf>, show: usize) -> Result<i32, String> {
+/// The audit window both printers read: the directory resolved from the host and HOME, the
+/// instant `since` names, and the report, with a parse error naming the file it failed on.
+fn audit_window(
+    since: &str,
+    dir: Option<PathBuf>,
+) -> Result<(PathBuf, chrono::DateTime<chrono::Utc>, audit::Report), String> {
     let host = policy::host();
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = dir.unwrap_or_else(|| audit_dir(&host, &home));
     let from = chrono::Utc::now() - chrono::Duration::seconds(seconds(since)?);
     let report =
         audit::report(&dir, &from.to_rfc3339()).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok((dir, from, report))
+}
+
+fn show_report(since: &str, dir: Option<PathBuf>, show: usize) -> Result<i32, String> {
+    let (dir, from, report) = audit_window(since, dir)?;
     println!(
         "audit {} since {since}: files={} entries={}",
         dir.display(),
@@ -1165,12 +1175,7 @@ fn show_report(since: &str, dir: Option<PathBuf>, show: usize) -> Result<i32, St
 /// The stream `gate audit` prints: one line per authorization and per denial, with the
 /// verbatim command below it.
 fn show_audit(since: &str, dir: Option<PathBuf>, json: bool) -> Result<i32, String> {
-    let host = policy::host();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let dir = dir.unwrap_or_else(|| audit_dir(&host, &home));
-    let from = chrono::Utc::now() - chrono::Duration::seconds(seconds(since)?);
-    let report =
-        audit::report(&dir, &from.to_rfc3339()).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (dir, from, report) = audit_window(since, dir)?;
     let chain_ok = report.broken.is_empty();
     if json {
         println!(
