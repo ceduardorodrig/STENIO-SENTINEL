@@ -588,6 +588,7 @@ pub fn dispatch_with_trust(
             return Ok(json!({"ok": true}));
         }
         "receipt_latest" => return receipt::latest_of(&mut store, &required(&args, "row")?),
+        "receipt_find" => return receipt::find_reuse(&mut store, &required(&args, "cited")?),
         "pr_receipt_put" => {
             let (worker, payload) = receipt_payload(&mut store, client, &args)?;
             let pr = args

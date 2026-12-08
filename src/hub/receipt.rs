@@ -1187,6 +1187,23 @@ impl Ledger<'_> {
             }
         }
     }
+
+    /// The receipt `--reuse` cites, with the resource that holds it: a row id names that row's
+    /// newest receipt, anything else is an `output_sha256` already in the ledger.
+    fn find(&mut self, cited: &str) -> HubResult<Option<(String, Value)>> {
+        match self {
+            Ledger::Local(store) => store.read(|conn| find_of(conn, cited)),
+            Ledger::Served(server) => {
+                let found = server.call("receipt_find", json!({"cited": cited}))?;
+                let receipt = found["receipt"].clone();
+                if receipt.is_null() {
+                    return Ok(None);
+                }
+                let resource = found["resource"].as_str().unwrap_or_default().to_string();
+                Ok(Some((resource, receipt)))
+            }
+        }
+    }
 }
 
 /// The answer of a served ledger to a receipt this engine judged well formed. A refusal about its
@@ -1538,6 +1555,136 @@ fn finish(book: &mut Ledger<'_>, worker: &str, name: &str, payload: Value) -> Hu
     answer["ok"] = json!(ok);
     answer["row"] = json!(name);
     Ok(answer)
+}
+
+/// The receipt `--reuse` cites: a row id names that row's newest receipt; any other word is an
+/// `output_sha256` of a receipt already in the ledger. `None` when neither matches.
+fn find_of(conn: &Connection, cited: &str) -> HubResult<Option<(String, Value)>> {
+    let cited = cited.trim();
+    if let Ok(id) = resource::row_id(cited) {
+        let name = format!("row:{id}");
+        return Ok(latest(conn, &name)?.map(|receipt| (name, receipt)));
+    }
+    let mut stmt =
+        conn.prepare("SELECT resource, payload FROM events WHERE type = ?1 ORDER BY seq DESC")?;
+    let mut rows = stmt.query([KIND])?;
+    while let Some(row) = rows.next()? {
+        let resource: String = row.get(0)?;
+        let payload: String = row.get(1)?;
+        let receipt: Value =
+            serde_json::from_str(&payload).map_err(|e| HubError::Store(e.to_string()))?;
+        if receipt["output_sha256"].as_str() == Some(cited) {
+            return Ok(Some((resource, receipt)));
+        }
+    }
+    Ok(None)
+}
+
+/// The answer of a served ledger to `receipt_find`: the receipt `--reuse` cites, or null.
+pub fn find_reuse(store: &mut Store, cited: &str) -> HubResult<Value> {
+    let found = store.read(|conn| find_of(conn, cited))?;
+    Ok(match found {
+        Some((resource, receipt)) => {
+            json!({"ok": true, "resource": resource, "receipt": receipt})
+        }
+        None => json!({"ok": true, "resource": null, "receipt": null}),
+    })
+}
+
+/// `hub receipt --row B --tree DIR --reuse SHA`: file a receipt for a row that cites a run already
+/// recorded for another row. The cited receipt is judged against `dir` first, so the new receipt
+/// can never be born stale; the tree fingerprint, command, exit and output hash are carried over
+/// unchanged, and `shared_with` names the row the run is shared with.
+pub fn reuse(
+    book: &mut Ledger<'_>,
+    worker: &str,
+    row: &str,
+    dir: &Path,
+    cited: &str,
+) -> HubResult<Value> {
+    let name = row_name(row)?;
+    book.check_holder(worker, &name)?;
+    let Some((resource, receipt)) = book.find(cited)? else {
+        return Err(HubError::refused(
+            "cited_missing",
+            format!(
+                "no receipt matches `{cited}`: it is neither a row with a receipt nor an \
+                 output_sha256 in the ledger"
+            ),
+            "record the receipt that proves this tree, then cite its row or output_sha256",
+        ));
+    };
+    let cited_row = resource
+        .strip_prefix("row:")
+        .unwrap_or(&resource)
+        .to_string();
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| HubError::Usage(format!("--tree {}: {e}", dir.display())))?;
+    let payload = reuse_payload(&receipt, &cited_row, &dir)?;
+    let ok = passed(&payload);
+    book.put(worker, &name, &payload)?;
+    let mut answer = payload;
+    answer["ok"] = json!(ok);
+    answer["row"] = json!(name);
+    answer["note"] = json!(format!(
+        "execution shared with row {cited_row}: cited `{cited}`, not re-run"
+    ));
+    Ok(answer)
+}
+
+/// The payload a reused receipt carries: the cited proof, re-judged against `dir` before it is
+/// filed. A failed or unauthoritative citation is refused; a citation that does not describe the
+/// tree standing at `dir` is refused as stale. The class travels with the proof unchanged.
+fn reuse_payload(cited: &Value, cited_row: &str, dir: &Path) -> HubResult<Value> {
+    if cited["stage"] == json!(PR_DIFF) {
+        return Err(HubError::refused(
+            "cited_missing",
+            "the cited receipt is a pull-request review, not a tree proof to share",
+            "cite the tree receipt that proves this directory",
+        ));
+    }
+    check_shape(cited)?;
+    if cited["exit"] != json!(0) {
+        return Err(HubError::refused(
+            "cited_failed",
+            format!(
+                "the cited receipt's command exited {}: a failed run proves nothing to share",
+                cited["exit"]
+            ),
+            "record a receipt whose command passed, or run it on this tree",
+        ));
+    }
+    if cited["authoritative"] != json!(true) {
+        return Err(HubError::refused(
+            "cited_unauthoritative",
+            "the cited command changed the tree it ran on, so its receipt cannot be shared",
+            "run the command on this tree and record a fresh receipt",
+        ));
+    }
+    let mut probe = cited.clone();
+    probe["clone"] = json!(dir.display().to_string());
+    match judge_in(&Batch::new(), &probe) {
+        Ok(()) => {}
+        Err(e) if e.code() == "stale_receipt" => {
+            return Err(HubError::refused(
+                "stale_reuse",
+                format!(
+                    "the cited receipt proves another tree: its tree_hash is not the tree \
+                     standing at {}",
+                    dir.display()
+                ),
+                "run the command on this tree and record its own receipt",
+            )
+            .with("tree", json!(dir.display().to_string())));
+        }
+        Err(e) => return Err(e),
+    }
+    let mut payload = cited.clone();
+    payload["clone"] = json!(dir.display().to_string());
+    payload["shared_with"] = json!(cited_row);
+    payload["class"] = json!(class_of(cited).as_str());
+    Ok(payload)
 }
 
 /// A receipt whose command ran in a sandbox: the same holder rule, the measurement done by
@@ -2907,5 +3054,155 @@ mod tests {
         // A word no engine wrote names no class, so the command decides.
         let unknown = json!({"command": ["cargo", "test"], "class": "maybe"});
         assert_eq!(class_of(&unknown), Class::Replay);
+    }
+
+    /// A ledger with a joined worker holding the named rows, at a fresh scratch directory.
+    fn ledger_with(label: &str, rows: &[&str]) -> (Store, String, PathBuf) {
+        let dir = scratch(label);
+        let mut store = Store::open(&dir.join("hub.db")).expect("ledger");
+        let cfg = crate::hub::config::Config::load().expect("config");
+        let join = crate::hub::ledger::Join {
+            harness: "t".to_string(),
+            session: Some(label.to_string()),
+            ..crate::hub::ledger::Join::default()
+        };
+        let worker = crate::hub::ledger::join(&mut store, &cfg, &join).expect("join")["worker"]
+            .as_str()
+            .expect("worker")
+            .to_string();
+        let claim = crate::hub::ledger::ClaimRequest {
+            worker: worker.clone(),
+            resources: rows.iter().map(|row| format!("row:{row}")).collect(),
+            ..crate::hub::ledger::ClaimRequest::default()
+        };
+        crate::hub::ledger::claim(&mut store, &cfg, &claim).expect("claim");
+        (store, worker, dir)
+    }
+
+    #[test]
+    fn a_reused_receipt_carries_the_same_proof_and_names_the_row_it_shared() {
+        let (mut store, worker, dir) = ledger_with("reuse-share", &["GB-1", "GB-2"]);
+        // The ledger lives in `dir`, so it cannot also be the tree under proof: writing the cited
+        // receipt would change the very hash the reuse is checked against.
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).expect("work");
+        std::fs::write(work.join("note.md"), "one\n").expect("note");
+        let measured = measure(&work, &["true".to_string()]).expect("measure");
+        record(&mut store, &worker, "GB-1", &measured).expect("record cited");
+        let out = reuse(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            "GB-2",
+            &work,
+            "GB-1",
+        )
+        .expect("reuse");
+
+        // The proof is the cited run, not a new one.
+        assert_eq!(out["tree_hash"], measured["tree_hash"]);
+        assert_eq!(out["command"], measured["command"]);
+        assert_eq!(out["exit"], measured["exit"]);
+        assert_eq!(out["output_sha256"], measured["output_sha256"]);
+        // The marker names the row and the class travels unchanged.
+        let cited_row = row_name("GB-1").expect("row");
+        let cited_row = cited_row.trim_start_matches("row:");
+        assert_eq!(out["shared_with"], json!(cited_row));
+        assert_eq!(out["class"], json!(class_of(&measured).as_str()));
+        assert!(
+            out["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("GB-1")),
+            "{out}"
+        );
+        let stored = store
+            .read(|c| latest(c, &row_name("GB-2").expect("row")))
+            .expect("read")
+            .expect("stored");
+        assert_eq!(stored["shared_with"], json!(cited_row));
+        assert_eq!(stored["tree_hash"], measured["tree_hash"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reused_receipt_is_refused_on_another_tree() {
+        let (mut store, worker, dir) = ledger_with("reuse-other", &["GB-1", "GB-2"]);
+        std::fs::write(dir.join("note.md"), "one\n").expect("note");
+        let measured = measure(&dir, &["true".to_string()]).expect("measure");
+        record(&mut store, &worker, "GB-1", &measured).expect("record");
+        let other = scratch("reuse-other-tree");
+        std::fs::write(other.join("note.md"), "different\n").expect("note");
+
+        let refused = reuse(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            "GB-2",
+            &other,
+            "GB-1",
+        )
+        .expect_err("another tree");
+        assert_eq!(refused.code(), "stale_reuse");
+        let filed = store
+            .read(|c| latest(c, &row_name("GB-2").expect("row")))
+            .expect("read");
+        assert!(filed.is_none(), "a stale reuse filed a receipt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_reused_receipt_is_refused_when_the_cited_run_failed() {
+        let (mut store, worker, dir) = ledger_with("reuse-failed", &["GB-1", "GB-2"]);
+        std::fs::write(dir.join("note.md"), "one\n").expect("note");
+        let failed = measure(
+            &dir,
+            &["sh".to_string(), "-c".to_string(), "exit 3".to_string()],
+        )
+        .expect("measure");
+        assert_eq!(failed["exit"], json!(3));
+        record(&mut store, &worker, "GB-1", &failed).expect("record");
+
+        let refused = reuse(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            "GB-2",
+            &dir,
+            "GB-1",
+        )
+        .expect_err("a failed citation");
+        assert_eq!(refused.code(), "cited_failed");
+        let filed = store
+            .read(|c| latest(c, &row_name("GB-2").expect("row")))
+            .expect("read");
+        assert!(filed.is_none(), "a failed reuse filed a receipt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_normal_receipt_keeps_its_shape_and_has_no_shared_marker() {
+        let (mut store, worker, dir) = ledger_with("receipt-normal", &["GB-3"]);
+        std::fs::write(dir.join("note.md"), "one\n").expect("note");
+        let out = run(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            "GB-3",
+            &Proof {
+                dir: &dir,
+                command: &["true".to_string()],
+                stage: None,
+                verdict: None,
+                spec: None,
+                anchor: &Anchor::default(),
+            },
+        )
+        .expect("record a normal receipt");
+        assert!(check_shape(&out).is_ok());
+        assert!(out.get("shared_with").is_none(), "{out}");
+        let stored = store
+            .read(|c| latest(c, &row_name("GB-3").expect("row")))
+            .expect("read")
+            .expect("stored");
+        assert!(check_shape(&stored).is_ok());
+        assert!(stored.get("shared_with").is_none(), "{stored}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
