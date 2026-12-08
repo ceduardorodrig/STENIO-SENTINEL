@@ -23,9 +23,11 @@ pub struct DocRule {
 }
 
 mod adr_roadmap;
+mod agent_role_scope;
 mod bind_claim;
 mod contract_parity;
 mod count_drift;
+mod dep_provider_model;
 mod english_codebase;
 pub mod english_debt;
 mod english_required;
@@ -43,7 +45,9 @@ mod raci;
 mod research_cite;
 mod route_drift;
 mod rule_count;
+mod severity_parity;
 mod sources;
+mod transcript_echo;
 
 #[rustfmt::skip]
 pub static RULES: &[&DocRule] = &[
@@ -66,6 +70,10 @@ pub static RULES: &[&DocRule] = &[
     &route_drift::RULE,
     &adr_roadmap::RULE,
     &english_required::RULE,
+    &agent_role_scope::RULE,
+    &dep_provider_model::RULE,
+    &severity_parity::RULE,
+    &transcript_echo::RULE,
 ];
 
 /// What the rules may look at.
