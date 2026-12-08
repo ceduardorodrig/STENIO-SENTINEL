@@ -26,6 +26,7 @@ mod adr_roadmap;
 mod bind_claim;
 mod contract_parity;
 mod count_drift;
+mod docker_include;
 mod english_codebase;
 pub mod english_debt;
 mod english_required;
@@ -57,6 +58,7 @@ pub static RULES: &[&DocRule] = &[
     &raci::RULE,
     &quote_source::RULE,
     &count_drift::RULE,
+    &docker_include::RULE,
     &offset_sanity::RULE,
     &research_cite::RULE,
     &publish_cover::RULE,
