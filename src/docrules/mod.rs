@@ -29,6 +29,7 @@ mod count_drift;
 mod english_codebase;
 pub mod english_debt;
 mod english_required;
+mod hitl_canonical;
 mod incident;
 mod inline_style;
 mod live_claim;
@@ -66,6 +67,7 @@ pub static RULES: &[&DocRule] = &[
     &route_drift::RULE,
     &adr_roadmap::RULE,
     &english_required::RULE,
+    &hitl_canonical::RULE,
 ];
 
 /// What the rules may look at.
