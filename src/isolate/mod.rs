@@ -283,7 +283,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
     let declared = net::declared(&home)?;
     let state = env_dir("XDG_STATE_HOME", &home, ".local/state")
         .join("stenio/runs")
-        .join(id);
+        .join(crate::scratch::dir_key(id));
     let mut credential_env = Vec::new();
     let mut copied = Vec::new();
     if args.with_credential {
