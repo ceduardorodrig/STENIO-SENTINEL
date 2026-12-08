@@ -2186,6 +2186,7 @@ fn all_explanations() -> impl Iterator<Item = &'static RuleExplanation> {
         .chain(crate::frappe::ext::explanations())
         .chain(crate::release_file_gate::EXPLANATIONS)
         .chain(crate::gateparity::EXPLANATIONS)
+        .chain(crate::compose_refs::EXPLANATIONS)
         .chain(crate::rowreceipt::EXPLANATIONS)
         .chain(crate::frappe_perm::explanations())
         .chain(crate::frappe::desk::explanations())

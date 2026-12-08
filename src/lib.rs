@@ -25,6 +25,7 @@ mod clean;
 mod cli_help;
 mod comments;
 mod compare_engines;
+mod compose_refs;
 mod config;
 mod config_schema;
 mod context;
@@ -94,6 +95,7 @@ mod selftest_scratch;
 mod semantic;
 mod sentinel;
 mod shell;
+mod skip_note;
 mod staged;
 mod sweep;
 #[cfg(test)]
@@ -797,6 +799,7 @@ fn run_self_tests(rules: &[Rule]) -> Result<()> {
         .chain(shell::self_test_cases())
         .chain(lockparity::self_test_cases())
         .chain(gateparity::self_test_cases())
+        .chain(compose_refs::self_test_cases())
         .chain(rowreceipt::self_test_cases())
         .chain(parity::self_test_cases())
         .chain(ci::self_test_cases())
