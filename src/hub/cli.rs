@@ -166,6 +166,13 @@ pub struct ReceiptArgs {
     rows: Vec<String>,
     #[arg(
         long,
+        value_name = "SHA",
+        help = "Tree: cite an already-recorded receipt (its output_sha256 or the row it proves) \
+                instead of re-running the command"
+    )]
+    reuse: Option<String>,
+    #[arg(
+        long,
         help = "Tree the command runs in: a Git checkout or a plain directory"
     )]
     tree: Option<PathBuf>,
@@ -208,7 +215,7 @@ pub struct ReceiptArgs {
         help = "Directory the command runs in (default: --tree), e.g. the repo root"
     )]
     cwd: Option<PathBuf>,
-    #[arg(last = true, required = true)]
+    #[arg(last = true)]
     command: Vec<String>,
 }
 
@@ -679,6 +686,9 @@ fn record_receipt(
     worker: &str,
     a: &ReceiptArgs,
 ) -> HubResult<Value> {
+    if let Some(cited) = a.reuse.as_deref() {
+        return record_reuse(book, worker, a, cited);
+    }
     match a.stage.as_str() {
         "pr-diff" => {
             if !a.rows.is_empty() {
@@ -761,6 +771,51 @@ fn record_receipt(
             )
         }
     }
+}
+
+/// `hub receipt --reuse`: file a receipt for a row that cites an already-recorded run instead of
+/// running its command again. Every argument that would describe a run here is a usage error, so
+/// the citation cannot quietly mean two different things.
+fn record_reuse(
+    book: &mut receipt::Ledger<'_>,
+    worker: &str,
+    a: &ReceiptArgs,
+    cited: &str,
+) -> HubResult<Value> {
+    if a.stage.as_str() != "tree" {
+        return Err(HubError::Usage(format!(
+            "--reuse records a tree receipt; --stage {} cannot reuse one",
+            a.stage
+        )));
+    }
+    if !a.command.is_empty() {
+        return Err(HubError::Usage(
+            "--reuse records no run of its own: give it without a command after `--`".into(),
+        ));
+    }
+    let describing_a_run = [
+        (a.commit.is_some(), "--commit"),
+        (!a.paths.is_empty(), "--paths"),
+        (a.cwd.is_some(), "--cwd"),
+        (a.spec.is_some(), "--spec"),
+        (a.ci_run.is_some(), "--ci-run"),
+        (a.verdict.is_some(), "--verdict"),
+        (!a.rows.is_empty(), "--rows"),
+    ];
+    if let Some((_, flag)) = describing_a_run.iter().find(|(present, _)| *present) {
+        return Err(HubError::Usage(format!(
+            "--reuse cannot be combined with {flag}: it records no run of its own"
+        )));
+    }
+    let row = a
+        .row
+        .as_deref()
+        .ok_or_else(|| HubError::Usage("--row is required with --reuse".into()))?;
+    let tree = a
+        .tree
+        .as_deref()
+        .ok_or_else(|| HubError::Usage("--tree is required with --reuse".into()))?;
+    receipt::reuse(book, worker, row, tree, cited)
 }
 
 /// Commands the dispatcher decides before it opens a ledger; neither executor may answer them.
