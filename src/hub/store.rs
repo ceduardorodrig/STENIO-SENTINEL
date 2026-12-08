@@ -187,6 +187,32 @@ pub fn append(conn: &Connection, new: NewEvent<'_>) -> HubResult<i64> {
     Ok(seq)
 }
 
+/// Appends one event of `kind` about `resource` in its own transaction, after `gate` accepted it
+/// in the same transaction: the check and the event that depends on it are one write.
+pub fn write_event(
+    store: &mut Store,
+    gate: impl FnOnce(&Connection) -> HubResult<()>,
+    worker: &str,
+    kind: &str,
+    resource: &str,
+    payload: &Value,
+) -> HubResult<()> {
+    store.write(|tx| {
+        gate(tx)?;
+        append(
+            tx,
+            NewEvent {
+                worker,
+                run: None,
+                kind,
+                resource,
+                payload: payload.clone(),
+            },
+        )?;
+        Ok(())
+    })
+}
+
 /// The process that performs an act, as far as it can tell.
 fn actor() -> Value {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());

@@ -9,7 +9,7 @@ use super::config::Config;
 use super::ledger::{self, Claim, EXPIRED};
 use super::store::{self, Store};
 use super::{HubError, HubResult, iso, now_ms, quota};
-use crate::backlog::queue_index::{present_queues, row_line};
+use crate::backlog::queue_index::{present_for, row_line};
 
 /// Serialized size one page of items aims to stay under.
 const PAGE_BYTES: usize = 5_000;
@@ -204,6 +204,12 @@ pub fn status(
             items.extend(run_items(conn, run)?);
         }
         items.extend(questions(conn, true)?);
+        // A hand-back nobody finished reviewing is work waiting, not work done: it is reported
+        // once it is older than the window, with the receipt that would close it named.
+        items.extend(ledger::unclosed_reviews(
+            conn,
+            cfg.review.max_unclosed_secs,
+        )?);
         for account in quota::overridden(conn)? {
             items.push(account);
         }
@@ -275,10 +281,7 @@ pub fn backlog(
     cursor: usize,
 ) -> HubResult<Value> {
     let wanted = queue.map(|q| q.trim_end_matches('-').to_uppercase());
-    let queues: Vec<_> = present_queues(root)
-        .into_iter()
-        .filter(|q| wanted.as_ref().is_none_or(|w| *w == q.prefix))
-        .collect();
+    let queues = present_for(root, wanted.as_deref());
     if queues.is_empty() {
         return Err(HubError::refused(
             "no_queue",

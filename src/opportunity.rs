@@ -162,11 +162,18 @@ fn clean(s: &str) -> String {
         .to_string()
 }
 
-/// The vault root: `--path` when given, else the queue root discovered from the cwd by the same
-/// [`discover_root`](crate::hub::config::discover_root) rule the shared ledger and `hub` use, so
-/// one rule finds the vault everywhere. Nothing found is a refusal naming `--path`: the engine
-/// never assumes a host path of its own (GB-339).
+/// The vault root: `--path` when given, else `STENIO_VAULT` when set, else the queue root
+/// discovered from the cwd by the same [`discover_root`](crate::hub::config::discover_root) rule
+/// the shared ledger and `hub` use, so one rule finds the vault everywhere. Nothing found is a
+/// refusal naming `--path`: the engine never assumes a host path of its own (GB-339).
 pub(crate) fn vault_root(given: Option<&Path>) -> Result<PathBuf, HubError> {
+    // Main's explicit override: an owner who names the root in the environment is not the engine
+    // guessing a host path, so it stays, ahead of discovery and behind `--path`.
+    if given.is_none()
+        && let Some(root) = std::env::var_os("STENIO_VAULT").map(PathBuf::from)
+    {
+        return Ok(root);
+    }
     crate::hub::config::discover_root(given).ok_or_else(|| {
         let from = match given {
             Some(p) => format!("under {}", p.display()),

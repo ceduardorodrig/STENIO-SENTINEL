@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use super::close::{self, CloseItem};
 use super::{BACKLOG_REL, extract_id, registry, resolve_queue_dir};
@@ -194,9 +195,10 @@ pub fn cited(body: &str) -> Vec<String> {
 }
 
 /// Whether the ledger proves `id`: an authoritative replay receipt that still matches its tree.
-fn receipt_state(batch: &receipt::Batch, id: &str) -> Result<(), String> {
+/// A proven row answers with the proof its archive row carries: who reviewed, and what.
+fn receipt_state(batch: &receipt::Batch, id: &str) -> Result<Option<String>, String> {
     match receipt::refuse_invalid_in(batch, &[id.to_string()]) {
-        Ok(Some(found)) if found.is_empty() => Ok(()),
+        Ok(Some(gate)) if gate.unverified.is_empty() => Ok(gate.proofs.get(id).cloned()),
         Ok(Some(_)) => Err(format!(
             "no authoritative replay receipt in the ledger for {id}: the pull request asks for \
              the close, the receipt is what proves it (run `stenio hub receipt --row {id} --tree \
@@ -227,9 +229,17 @@ fn where_open(root: &Path, id: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("{id}: cannot read {}: {e}", path.display()))?;
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     match close::rows_of(&lines, id, &queue.prefix).as_slice() {
-        [] => Err(format!(
-            "{id} is not in {BACKLOG_REL}: already closed, or never opened"
-        )),
+        [] => {
+            let near = super::ids::nearest(id, &[&text]);
+            let hint = if near.is_empty() {
+                String::new()
+            } else {
+                format!("; nearest existing ids: {}", near.join(", "))
+            };
+            Err(format!(
+                "{id} is not in {BACKLOG_REL}: already closed, or never opened{hint}"
+            ))
+        }
         [_] => Ok(dir),
         many => Err(format!(
             "{id} identifies {} rows of {BACKLOG_REL}: renumber before closing",
@@ -238,19 +248,26 @@ fn where_open(root: &Path, id: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// The ids to close, and the reason each one that stays open is staying open.
-fn split(cited: &[String], root: &Path) -> (Vec<String>, Vec<Value>) {
+/// The ids to close, the proof each one carries, and the reason each row that stays open stays.
+fn split(cited: &[String], root: &Path) -> (Vec<String>, BTreeMap<String, String>, Vec<Value>) {
     let mut close_now = Vec::new();
+    let mut proofs = BTreeMap::new();
     let mut left = Vec::new();
     // One batch for the run: every cited row is judged against the same tree, read once.
     let batch = receipt::Batch::new();
     for id in cited {
-        match receipt_state(&batch, id).and_then(|()| where_open(root, id).map(|_| ())) {
-            Ok(()) => close_now.push(id.clone()),
+        let state = receipt_state(&batch, id).and_then(|proof| where_open(root, id).map(|_| proof));
+        match state {
+            Ok(proof) => {
+                if let Some(proof) = proof {
+                    proofs.insert(id.clone(), proof);
+                }
+                close_now.push(id.clone());
+            }
             Err(why) => left.push(json!({"id": id, "why": why})),
         }
     }
-    (close_now, left)
+    (close_now, proofs, left)
 }
 
 /// What one run did.
@@ -269,6 +286,7 @@ fn note(repo: &str, pr: u64, sha: &str) -> String {
 fn commit(
     root: &Path,
     ids: &[String],
+    proofs: &BTreeMap<String, String>,
     merged: &Merged,
     date: &str,
     worker: Option<&str>,
@@ -280,15 +298,11 @@ fn commit(
             id: id.clone(),
             state: "resolved".to_string(),
             note: note(&merged.repo, merged.pr, &merged.sha),
+            proof: proofs.get(id).cloned(),
+            provisional: false,
         })
         .collect();
-    let mut prefixes: Vec<String> = ids
-        .iter()
-        .filter_map(|id| id.split_once('-'))
-        .map(|(prefix, _)| prefix.trim().to_ascii_uppercase())
-        .collect();
-    prefixes.sort();
-    prefixes.dedup();
+    let prefixes = super::prefixes_of(ids.iter().map(String::as_str));
     // An archive changed outside the engine is refused before anything is written: the owner
     // repairs it with `stenio backlog adopt`, and the refusal says so. A dry run reports the same
     // refusal, as `guard::guarded` promises.
@@ -304,24 +318,14 @@ fn commit(
         }
         let written = guard::Written {
             rows: plan.rows.iter().map(|(id, _)| id.clone()).collect(),
-            files: plan
-                .changes
-                .iter()
-                .filter(|c| c.before != c.after)
-                .map(|c| c.path.clone())
-                .collect(),
+            files: super::written_files(&plan.changes),
         };
         Ok((plan, written))
     })
     .map_err(|e| guard::failure_text(&e))?;
     Ok(Report {
         rows: plan.rows,
-        files: plan
-            .changes
-            .iter()
-            .filter(|c| c.before != c.after)
-            .map(|c| c.path.clone())
-            .collect(),
+        files: super::written_files(&plan.changes),
         warnings: plan.warnings,
     })
 }
@@ -342,13 +346,13 @@ fn run(
             "title": merged.title, "closed": [], "left_open": [],
             "note": format!("{repo}#{pr} cites no backlog row: nothing to close")}));
     }
-    let (close_now, left_open) = split(&asked, root);
+    let (close_now, proofs, left_open) = split(&asked, root);
     if close_now.is_empty() {
         return Ok(json!({"ok": false, "merged": true, "merge_sha": merged.sha,
             "title": merged.title, "closed": [], "left_open": left_open,
             "note": "no cited row was closed: nothing here is proven"}));
     }
-    let report = commit(root, &close_now, &merged, date, worker, dry_run)
+    let report = commit(root, &close_now, &proofs, &merged, date, worker, dry_run)
         .map_err(|why| refuse("close_failed", why))?;
     let said = format!(
         "{} {} row(s)",
@@ -403,14 +407,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(a) => a,
         Err(e) => return crate::util::usage_exit(&e),
     };
-    let root = match crate::opportunity::vault_root_cli(a.path.as_deref()) {
-        Ok(root) => root,
+    let (root, date) = match super::root_and_date(a.path.as_deref(), a.date.clone()) {
+        Ok(start) => start,
         Err(code) => return code,
     };
-    let date = a
-        .date
-        .clone()
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
     match run(&root, &a.repo, a.pr, &date, a.worker.as_deref(), a.dry_run) {
         Ok(answer) => {
             let closed = answer["closed"].as_array().cloned().unwrap_or_default();

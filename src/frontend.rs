@@ -338,19 +338,16 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 11. PERF-GPU-ZERO-REPAINT: Prohibition of Paint Transitions on 3D Elements ──
+    // One implementation. A paint-property transition repaints wherever it sits; on a
+    // 3D/tilt grid it repaints every frame, which is why the rule is named for it.
     if path_str.ends_with(".css") || path_str.ends_with(".tsx") {
         for (line_idx, line) in content.lines().enumerate() {
-            let has_paint_transition = (line.contains("transition:")
-                || line.contains("transition "))
-                && (line.contains("box-shadow") || line.contains("backdrop-filter"))
-                && (line.contains("magic-card")
-                    || line.contains("card-cell")
-                    || line.contains("tilt"));
-
-            let has_tsx_paint_anim = line.contains("magic-card-tilt-container")
+            let transitions_paint = (line.contains("transition:") || line.contains("transition "))
+                && (line.contains("box-shadow") || line.contains("backdrop-filter"));
+            let tilt_transition = line.contains("magic-card-tilt-container")
                 && (line.contains("transition-colors") || line.contains("transition-all"));
 
-            if (has_paint_transition || has_tsx_paint_anim)
+            if (transitions_paint || tilt_transition)
                 && !whitelist.is_ignored(&path_str, "PERF-GPU-ZERO-REPAINT", line)
             {
                 violations.push(Violation {
@@ -368,22 +365,21 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 12. PERF-NO-LAYOUT-THRASH: Prohibition of Synchronous DOM Geometry Reads ──
-    if (path_str.ends_with(".tsx") || path_str.ends_with(".ts"))
-        && (content.contains("handleMouseMove")
-            || content.contains("onMouseMove")
-            || content.contains("pointermove"))
-    {
+    // One implementation: the read is the violation wherever it runs (it is worst inside a
+    // pointer stream at 1000Hz); the sanctioned pattern is a rect cached in a ref.
+    if path_str.ends_with(".tsx") || path_str.ends_with(".ts") {
+        let is_cached = content.contains("boundsRef.current")
+            || content.contains("isHoveredRef.current")
+            || content.contains("rectCache");
         for (line_idx, line) in content.lines().enumerate() {
+            // GB-467: the same read in bracket notation (`el["getBoundingClientRect"]()`).
+            let squashed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            let bracket_read = squashed.contains("[\"getBoundingClientRect\"]")
+                || squashed.contains("['getBoundingClientRect']");
             let calls_geometry = line.contains(".getBoundingClientRect()")
                 || line.contains(".offsetWidth")
-                || line.contains(".offsetHeight");
-
-            // Permitted if explicit hover/cache check exists on same line or in file
-            let is_cached = line.contains("boundsRef")
-                || line.contains("isHoveredRef")
-                || line.contains("rectCache")
-                || content.contains("boundsRef.current")
-                || content.contains("rectCacheRef");
+                || line.contains(".offsetHeight")
+                || bracket_read;
 
             if calls_geometry
                 && !is_cached
@@ -404,25 +400,25 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 13. PERF-GPU-CONTAINMENT: CSS Containment in Dense Card Grids ───
-    if path_str.contains("features/arandu/components/") && path_str.ends_with(".tsx") {
-        if content.contains("<MagicCard")
-            && (content.contains(".map(") || content.contains("cards.map"))
-            && !content.contains("card-cell")
-            && !content.contains("contain-content")
-        {
-            if !whitelist.is_ignored(&path_str, "PERF-GPU-CONTAINMENT", "<MagicCard") {
-                violations.push(Violation {
-                    rule_id: "PERF-GPU-CONTAINMENT".to_string(),
-                    rule_name: "Card Grid Missing CSS Containment (.card-cell)".to_string(),
-                    severity: Severity::Warning,
-                    file_path: path_str.clone(),
-                    line_number: 1,
-                    snippet: "<MagicCard rendered in loop without card-cell wrapper".to_string(),
-                    message: "Component iterates over card collections without a '.card-cell' wrapper. Missing CSS containment triggers cascading repaints across neighbor cards during 3D tilt/hover.".to_string(),
-                    suggestion: Some("Wrap each card inside <div className=\"card-cell\"><MagicCard ... /></div>.".to_string()),
-                });
-            }
-        }
+    // One implementation: a 3D card rendered without a containment wrapper invalidates its
+    // siblings on tilt; the wrapper is the sanctioned form, whatever the file path.
+    if path_str.ends_with(".tsx")
+        && content.contains("<MagicCard")
+        && !content.contains("card-cell")
+        && !content.contains("contain-content")
+        && !content.contains("contain: content")
+        && !whitelist.is_ignored(&path_str, "PERF-GPU-CONTAINMENT", "<MagicCard")
+    {
+        violations.push(Violation {
+            rule_id: "PERF-GPU-CONTAINMENT".to_string(),
+            rule_name: "Card Grid Missing CSS Containment (.card-cell)".to_string(),
+            severity: Severity::Warning,
+            file_path: path_str.clone(),
+            line_number: 1,
+            snippet: "<MagicCard rendered without a card-cell wrapper".to_string(),
+            message: "MagicCard is rendered without a '.card-cell' (or 'contain: content') wrapper. Missing CSS containment triggers cascading repaints across neighbor cards during 3D tilt/hover.".to_string(),
+            suggestion: Some("Wrap each card inside <div className=\"card-cell\"><MagicCard ... /></div>.".to_string()),
+        });
     }
 
     // ── 14. PERF-GPU-WILL-CHANGE: Dynamic will-change vs Static Allocation ───
@@ -479,13 +475,11 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 16. FRONT-FEEDBACK-ON-ERROR: Visual Error Feedback in UI ──────────
+    // One implementation: the error that is only logged is the violation; a file that
+    // already notifies the user (toast, banner, error state) is not.
     if (path_str.ends_with(".tsx") || path_str.ends_with(".ts"))
         && !path_str.ends_with(".test.ts")
         && !path_str.ends_with(".test.tsx")
-        && (path_str.contains("components/")
-            || path_str.contains("features/")
-            || path_str.contains("pages/")
-            || path_str.contains("hooks/"))
     {
         for (line_idx, line) in content.lines().enumerate() {
             let is_bare_console_error =
@@ -1136,4 +1130,82 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reported(path: &str, content: &str, id: &str) -> bool {
+        audit_frontend_file(Path::new(path), content, &Whitelist::default())
+            .iter()
+            .any(|v| v.rule_id == id)
+    }
+
+    /// The six rules that used to be evaluated twice now have one detector each. These pin the
+    /// surviving predicate: the construct fires, the sanctioned form stays silent.
+    #[test]
+    fn every_merged_rule_fires_on_the_construct_and_spares_the_sanctioned_form() {
+        let cases: [(&str, &str, &str, &str); 6] = [
+            (
+                "PERF-GPU-ZERO-REPAINT",
+                "a.css",
+                ".a { transition: box-shadow 1s; }",
+                ".a { transition: opacity 1s; }",
+            ),
+            (
+                "PERF-NO-LAYOUT-THRASH",
+                "a.tsx",
+                "const r = el.getBoundingClientRect();",
+                "const r = cachedRect.current;",
+            ),
+            (
+                "PERF-GPU-CONTAINMENT",
+                "a.tsx",
+                "<MagicCard />",
+                "<div className=\"card-cell\"><MagicCard /></div>",
+            ),
+            (
+                "PERF-GPU-WILL-CHANGE",
+                "a.css",
+                ".a { will-change: transform; }",
+                ".a:hover { will-change: transform; }",
+            ),
+            (
+                "FRONT-MODULAR-HOOKS",
+                "pages/a.tsx",
+                "const r = await fetch(url);",
+                "const r = useData();",
+            ),
+            (
+                "FRONT-FEEDBACK-ON-ERROR",
+                "a.tsx",
+                "console.error(e)",
+                "toast.error(e)",
+            ),
+        ];
+        for (id, path, bad, good) in cases {
+            assert!(reported(path, bad, id), "{id}: silent on {bad:?}");
+            assert!(!reported(path, good, id), "{id}: fires on {good:?}");
+        }
+    }
+
+    /// GB-467: bracket notation is the same forced reflow as the dot form, and a rect cached in
+    /// a ref is the sanctioned read.
+    #[test]
+    fn layout_thrash_matches_both_notations_and_spares_a_cached_rect() {
+        for read in [
+            "const r = el.getBoundingClientRect();",
+            "const r = el[\"getBoundingClientRect\"]();",
+            "const r = el[ 'getBoundingClientRect' ]()",
+            "const w = el.offsetWidth;",
+        ] {
+            assert!(reported("a.tsx", read, "PERF-NO-LAYOUT-THRASH"), "{read}");
+        }
+        assert!(!reported(
+            "a.tsx",
+            "const r = el.getBoundingClientRect();\nboundsRef.current = r;",
+            "PERF-NO-LAYOUT-THRASH"
+        ));
+    }
 }

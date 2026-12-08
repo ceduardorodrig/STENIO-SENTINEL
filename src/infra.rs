@@ -1440,6 +1440,43 @@ fn leading_reference(text: &str) -> Option<(&str, &str)> {
         .then_some((&body[..end], rest))
 }
 
+/// GB-482: `OPENAI_API_KEY -> PROVIDER_API_KEY` is a name-to-name mapping in prose: both sides
+/// are upper-snake variable names with the same credential suffix, so the right-hand side carries
+/// no value at all. A random token on the right is still a finding.
+fn maps_one_variable_to_another(line: &str) -> bool {
+    let Some((left, right)) = ["->", "=>", "→", "=", ":"]
+        .iter()
+        .find_map(|sep| line.split_once(sep))
+    else {
+        return false;
+    };
+    let clean = |s: &str| -> String {
+        s.trim()
+            .trim_matches(['"', '\'', '`', '*', '|', '(', ')'])
+            .trim()
+            .to_string()
+    };
+    let name = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && s.chars().any(|c| c.is_ascii_uppercase())
+    };
+    let tail = |s: &str| s.rsplit('_').next().unwrap_or("").to_string();
+    // The right-hand side is a name, so the first token is the whole name; prose may follow it.
+    let name_side = |s: &str| {
+        clean(s)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(['.', ',', ':', ';', '-', '>', '='])
+            .to_string()
+    };
+    let (l, r) = (name_side(left), name_side(right));
+    let suffix = tail(&l);
+    name(&l) && name(&r) && key_looks_secret(&l) && suffix.len() >= 2 && tail(&r) == suffix
+}
+
 /// Key-name heuristic for one trimmed line (see [`plaintext_secret_violations`]).
 fn keyword_secret_hit(trimmed: &str) -> bool {
     // Matches pattern even with YAML/Compose prefixes
@@ -1467,6 +1504,11 @@ fn keyword_secret_hit(trimmed: &str) -> bool {
         .trim_matches(['"', '\'']);
     // A shell/YAML expansion or bracket fragment is code, never a credential name.
     let key_is_code = key.contains(['$', '{', '}', '[', ']', '(', ')']);
+    // GB-482: a line that equates one credential variable to another names two variables and
+    // carries no value; the mirror push of 2026-11-29 was blocked by exactly that shape.
+    if !key_is_code && maps_one_variable_to_another(trimmed_no_prefix) {
+        return false;
+    }
     // GB-407: `NAME="$VAR" cmd` assigns a reference and then runs a command: the reference is
     // no literal, and the rest of the line is judged on its own (it may assign one).
     if !key_is_code
@@ -1835,6 +1877,35 @@ pub fn self_test_cases() -> Vec<(&'static str, bool)> {
     cases
 }
 
+/// SEC-WORDPRESS-HARDENING: an absent `DISALLOW_FILE_EDIT`, or one declared `false`, leaves
+/// WordPress's in-dashboard file editor open, which is code execution for a compromised admin.
+///
+/// The declaration is matched with whitespace and quote style normalised, so
+/// `define( 'DISALLOW_FILE_EDIT', FALSE );` is not mistaken for the hardened form.
+fn wordpress_hardening_violation(path_str: &str, content: &str) -> Option<Violation> {
+    let squashed: String = content
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let declared = squashed.contains("disallow_file_edit");
+    let disabled = squashed.contains("'disallow_file_edit',false")
+        || squashed.contains("\"disallow_file_edit\",false");
+    if declared && !disabled {
+        return None;
+    }
+    Some(Violation {
+        rule_id: "SEC-WORDPRESS-HARDENING".to_string(),
+        rule_name: "WordPress In-Dashboard File Editing Enabled".to_string(),
+        severity: Severity::Error,
+        file_path: path_str.to_string(),
+        line_number: 1,
+        snippet: "wp-config.php".to_string(),
+        message: "WordPress configuration is missing DISALLOW_FILE_EDIT=true. In-dashboard file editing allows code execution on compromised admin accounts (Incident 2026-10).".to_string(),
+        suggestion: Some("Add \"define( 'DISALLOW_FILE_EDIT', true );\" to wp-config.php.".to_string()),
+    })
+}
+
 /// `code_debt` gates the rules that only make sense for code WE own.
 ///
 /// `homelab` passes `true`: a loose `.py` in our own tree is debt to migrate.
@@ -2027,25 +2098,19 @@ pub fn audit_infrastructure(root: &Path, code_debt: bool) -> InfraReport {
                 {
                     violations.push(violation);
                 }
+            }
+        }
 
-                // ── 4. WordPress Hardening Guard (SEC-WORDPRESS-HARDENING) ────
-                if file_name == "wp-config.php" {
-                    if !content.contains("DISALLOW_FILE_EDIT")
-                        || content.contains("define('DISALLOW_FILE_EDIT', false)")
-                        || content.contains("define( 'DISALLOW_FILE_EDIT', false )")
-                    {
-                        violations.push(Violation {
-                            rule_id: "SEC-WORDPRESS-HARDENING".to_string(),
-                            rule_name: "WordPress In-Dashboard File Editing Enabled".to_string(),
-                            severity: Severity::Error,
-                            file_path: path_str.clone(),
-                            line_number: 1,
-                            snippet: "wp-config.php".to_string(),
-                            message: "WordPress configuration is missing DISALLOW_FILE_EDIT. In-dashboard file editing allows code execution on compromised admin accounts (Incident 2026-10).".to_string(),
-                            suggestion: Some("Add \"define( 'DISALLOW_FILE_EDIT', true );\" to wp-config.php.".to_string()),
-                        });
-                    }
-                }
+        // ── 4. WordPress Hardening Guard (SEC-WORDPRESS-HARDENING) ───────────
+        // `wp-config.php` is a PHP file, not a systemd unit. Judged here, beside the
+        // unit branch, because inside it the `.service`/`.timer` extension gate above
+        // meant the check could never run (the rule was dead).
+        if file_name == "wp-config.php" {
+            scanned_count += 1;
+            if let Ok(content) = fs::read_to_string(&path)
+                && let Some(violation) = wordpress_hardening_violation(&path_str, &content)
+            {
+                violations.push(violation);
             }
         }
 
@@ -2923,5 +2988,52 @@ services:
       - "0.0.0.0:3003:3000"
 "#;
         assert!(run(other).is_empty(), "{:?}", rule_ids(&run(other)));
+    }
+
+    /// GB-482: a line that maps one credential variable to another names two variables; the same
+    /// line with a random token on the right is still a plaintext secret.
+    #[test]
+    fn a_credential_variable_mapped_to_another_is_not_a_secret() {
+        let hits = |line: &str| plaintext_secret_violations("runs/report.md", line, false).len();
+        assert_eq!(
+            hits("OPENAI_API_KEY -> PROVIDER_API_KEY: both names are read by the router"),
+            0
+        );
+        assert_eq!(hits("OPENAI_API_KEY=PROVIDER_API_KEY"), 0);
+        assert_eq!(hits("BWS_ACCESS_TOKEN: TAILSCALE_ACCESS_TOKEN"), 0);
+        assert_eq!(
+            hits("OPENAI_API_KEY=Zx81Qp4Lm2Rt9Vb6Wn3Y"),
+            1,
+            "a literal value on the right stays a finding"
+        );
+        assert_eq!(
+            hits("OPENAI_API_KEY: Zx81Qp4Lm2Rt9Vb6Wn3Y"),
+            1,
+            "a token as the value stays a finding"
+        );
+    }
+
+    /// SEC-WORDPRESS-HARDENING: a `wp-config.php` is a PHP file, never a `.service`/`.timer`.
+    /// The check used to live inside the systemd extension branch and could not fire at all;
+    /// this plants the real tree and proves both directions.
+    #[test]
+    fn wordpress_config_without_the_constant_is_reported_and_a_hardened_one_is_not() {
+        let root = std::env::temp_dir().join(format!("stenio-wp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        assert!(fs::create_dir_all(&root).is_ok());
+        let file = root.join("wp-config.php");
+        let hits = |content: &str| {
+            assert!(fs::write(&file, content).is_ok());
+            audit_infrastructure(&root, false)
+                .violations
+                .iter()
+                .filter(|v| v.rule_id == "SEC-WORDPRESS-HARDENING")
+                .count()
+        };
+        assert_eq!(hits("<?php\ndefine( 'DISALLOW_FILE_EDIT', false );\n"), 1);
+        assert_eq!(hits("<?php\n// no editor constant at all\n"), 1);
+        assert_eq!(hits("<?php\ndefine( 'DISALLOW_FILE_EDIT', true );\n"), 0);
+        assert_eq!(hits("<?php\ndefine(\"DISALLOW_FILE_EDIT\", TRUE);\n"), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }

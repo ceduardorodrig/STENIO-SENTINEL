@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 use super::queue_index::present_queues;
-use super::{ARCHIVE_REL, BACKLOG_REL};
+use super::{ARCHIVE_REL, BACKLOG_REL, drift};
 use crate::engine::Violation;
 use crate::hub::{HubError, config, guard, remote, store};
 use crate::rule::Severity;
@@ -626,9 +626,18 @@ fn verify(root: &Path, args: &Args) -> Result<i32, HubError> {
         }
     }
     let adopts = adoptions_json(&history)?;
+    // The rows: a hash of the bytes says nothing about them. Both forms of the report carry the
+    // counts and the verb that prints the ids, so `verify` cannot go quiet about a drift.
+    let rows = drift::counts(root, args.queue.as_deref());
     if args.json {
+        let (disagreements, unjudged) = match &rows {
+            Ok((found, unjudged)) => (json!(found), json!(unjudged)),
+            Err(why) => (Value::Null, json!(why)),
+        };
         let doc = json!({"ok": failed == 0, "judged": true, "queues": queues,
-            "adopts": adopts.unwrap_or_default()});
+            "adopts": adopts.unwrap_or_default(),
+            "drift": {"verb": "stenio backlog drift", "disagreements": disagreements,
+                "unjudged": unjudged}});
         println!(
             "{}",
             serde_json::to_string_pretty(&doc)
@@ -657,6 +666,26 @@ fn verify(root: &Path, args: &Args) -> Result<i32, HubError> {
     }
     if failed > 0 {
         println!("{ID}: {failed} archive file(s) changed. {FIX}");
+    }
+    // The bytes and the rows answer two different questions. When the rows disagree, this verb
+    // must not go quiet: it names the counts and the verb that prints the ids.
+    match &rows {
+        Ok((0, _)) => {}
+        Ok((found, unjudged)) => {
+            let not_judged = if *unjudged > 0 {
+                format!(" ({unjudged} queue(s) not judged: nothing recorded for it yet)")
+            } else {
+                String::new()
+            };
+            println!(
+                "stenio backlog drift: {found} row-level disagreement(s){not_judged}; run \
+                 `stenio backlog drift --path {}`",
+                root.display()
+            );
+        }
+        Err(e) => println!(
+            "stenio backlog drift: not compared ({e}); the hashes above say nothing about the rows"
+        ),
     }
     Ok(i32::from(failed > 0))
 }
@@ -698,23 +727,22 @@ fn adoptions_json(history: &[Value]) -> Result<Option<Vec<Value>>, HubError> {
 
 /// `stenio backlog verify|adopt`. Exit 0 clean, 1 changed or refused, 3 ledger unavailable.
 pub fn run_cli(command: &str, argv: &[String]) -> i32 {
-    let args = match Args::try_parse_from(argv) {
-        Ok(args) => args,
-        Err(e) => return crate::util::usage_exit(&e),
-    };
-    let root = match crate::opportunity::vault_root_cli(args.path.as_deref()) {
-        Ok(root) => root,
-        Err(code) => return code,
-    };
+    match run_verb(command, argv) {
+        Ok(code) | Err(code) => code,
+    }
+}
+
+fn run_verb(command: &str, argv: &[String]) -> Result<i32, i32> {
+    let (args, root) = super::start(argv, |a: &Args| &a.path)?;
     let done = if command == "adopt" {
         adopt(&root, &args)
     } else {
         verify(&root, &args)
     };
-    done.unwrap_or_else(|e| {
+    Ok(done.unwrap_or_else(|e| {
         eprintln!("{e}");
         e.exit_code()
-    })
+    }))
 }
 
 pub fn self_test_cases() -> Vec<(String, bool)> {

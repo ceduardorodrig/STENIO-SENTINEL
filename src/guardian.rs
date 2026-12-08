@@ -417,6 +417,10 @@ pub fn self_test_cases() -> Vec<(&'static str, bool)> {
             guardian_dir_cases(),
         ),
         (
+            "guardian resolves its checkout from the executable at run time",
+            guardian_exe_cases(),
+        ),
+        (
             "guardian exits 1 on an anchor absent from its module (GB-035)",
             guardian_exit_cases(),
         ),
@@ -427,9 +431,9 @@ pub fn self_test_cases() -> Vec<(&'static str, bool)> {
 pub const CANONICAL_STENIO_SRC: &str = "/mnt/NVME_PCI/agentic-ai/governance/stenio";
 
 /// Which source tree `--guardian` audits. An explicit `--path` wins; otherwise the checkout the
-/// binary was compiled from (so a worktree build audits itself, not another checkout) when it
-/// still holds `src/guardian.rs`; otherwise the canonical vault checkout (an installed binary
-/// whose build directory is gone keeps the historical behaviour).
+/// binary runs from (so a worktree build audits itself, not another checkout) when it still holds
+/// `src/guardian.rs`; otherwise the canonical vault checkout (an installed binary whose build
+/// directory is gone keeps the historical behaviour).
 pub fn resolve_guardian_src(
     explicit: Option<&Path>,
     built_from: &Path,
@@ -444,12 +448,44 @@ pub fn resolve_guardian_src(
     canonical.to_path_buf()
 }
 
+/// The checkout a binary sits in, found by walking up from a directory inside it.
+///
+/// `cargo build` puts the binary at `<checkout>/target/<profile>/stenio`, so an ancestor of the
+/// executable is the checkout that built it. `None` when no ancestor holds the engine sources
+/// (an installed binary): the caller then answers with the canonical checkout.
+fn checkout_above(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(directory) = current {
+        if directory.join("src").join("guardian.rs").is_file() {
+            return Some(directory.to_path_buf());
+        }
+        current = directory.parent();
+    }
+    None
+}
+
+/// Where this binary was built, resolved at run time.
+///
+/// A compiled-in `env!("CARGO_MANIFEST_DIR")` writes an absolute build path into the artefact:
+/// two worktrees of the same commit then produce different bytes, the build stops being
+/// reproducible, and the path — which differs per worktree — is one more key that turns every
+/// cache lookup into a miss. The run time answer is the same one for a real binary, because the
+/// executable lives under the checkout that built it; the walk costs one `stat` per ancestor.
+fn built_from_checkout() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let start = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    checkout_above(start).unwrap_or_else(|| start.to_path_buf())
+}
+
 /// `--path` has the default `.`; only a different value counts as an explicit choice.
 pub fn guardian_src_for_cli(path_arg: &Path) -> PathBuf {
     let explicit = (path_arg != Path::new(".")).then_some(path_arg);
     resolve_guardian_src(
         explicit,
-        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &built_from_checkout(),
         Path::new(CANONICAL_STENIO_SRC),
     )
 }
@@ -467,6 +503,22 @@ fn guardian_dir_cases() -> bool {
     let falls_back = resolve_guardian_src(None, &gone, canon) == canon;
     let _ = std::fs::remove_dir_all(&built);
     from_build && explicit_wins && falls_back
+}
+
+/// The checkout is found from the executable at run time: `<checkout>/target/debug/stenio` names
+/// `<checkout>`, and a path with no engine above it names nothing.
+fn guardian_exe_cases() -> bool {
+    let files = vec![
+        ("src/guardian.rs".to_string(), "// x\n".to_string()),
+        ("target/debug/stenio".to_string(), String::new()),
+    ];
+    let Some(root) = crate::frappe::write_fixture("guardexe", &files) else {
+        return false;
+    };
+    let found = checkout_above(&root.join("target").join("debug")) == Some(root.clone());
+    let orphan = checkout_above(Path::new("/nonexistent-build/target/debug")).is_none();
+    let _ = std::fs::remove_dir_all(&root);
+    found && orphan
 }
 
 /// An anchor absent from its module raises an alert and a non-zero exit; a present one neither.
@@ -783,10 +835,6 @@ pub fn audit_stenio_integrity(stenio_src_dir: &Path) -> GuardianReport {
                 "BACKEND-NO-HARDCODED-TEXT",
                 "ARCH-DRY-DUPLICATION",
                 "ARCH-SCOPE-ISOLATION",
-                "PERF-GPU-ZERO-REPAINT",
-                "PERF-NO-LAYOUT-THRASH",
-                "PERF-GPU-CONTAINMENT",
-                "FRONT-FEEDBACK-ON-ERROR",
                 "FRONT-NO-HARDCODED-HOST",
                 "DB-IDEMPOTENT-MIGRATION",
                 "INFRA-TOPOLOGY-COMPLIANCE",
@@ -827,6 +875,8 @@ pub fn audit_stenio_integrity(stenio_src_dir: &Path) -> GuardianReport {
                 "PERF-GPU-ZERO-REPAINT",
                 "PERF-NO-LAYOUT-THRASH",
                 "PERF-GPU-CONTAINMENT",
+                "PERF-GPU-WILL-CHANGE",
+                "FRONT-MODULAR-HOOKS",
                 "FRONT-FEEDBACK-ON-ERROR",
                 "FRONT-NO-HARDCODED-HOST",
                 "SEO-INDEX-METADATA",
@@ -1069,7 +1119,7 @@ pub fn audit_stenio_integrity(stenio_src_dir: &Path) -> GuardianReport {
             ],
         ),
         (
-            "main.rs",
+            "lib.rs",
             &[
                 "run_self_tests",
                 "run_quality_gate",
@@ -1384,6 +1434,20 @@ mod tests {
             alerts[0].contains("core module 'frappe.rs' was deleted"),
             "{alerts:?}"
         );
+    }
+
+    /// The run time resolution answers exactly what the compiled-in `CARGO_MANIFEST_DIR` used to
+    /// answer — the test binary lives under `<checkout>/target/debug/deps`, so the walk from it
+    /// must land on the checkout that holds this file.
+    #[test]
+    fn runtime_checkout_is_the_manifest_dir() {
+        let exe = std::env::current_exe().ok();
+        let Some(start) = exe.as_deref().and_then(Path::parent) else {
+            panic!("the test binary has no directory");
+        };
+        let found = checkout_above(start).and_then(|path| fs::canonicalize(path).ok());
+        let expected = fs::canonicalize(env!("CARGO_MANIFEST_DIR")).ok();
+        assert_eq!(found, expected);
     }
 
     /// The real tree, audited by the same path `--guardian` uses, must stay clean. This is

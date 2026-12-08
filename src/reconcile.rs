@@ -53,7 +53,6 @@ pub const POLICY_UNDERIVABLE: &str = "POLICY-UNDERIVABLE";
 
 const DEFAULT_CATALOG: &str = "mnemocine/services-catalog.md";
 const DEFAULT_POLICY: &str = "/mnt/NVME_PCI/homelab/mnemocine-acl/policy.hujson";
-const VAULT_ROOT: &str = "/mnt/NVME_PCI/agentic-ai";
 
 // ── Sources manifest (sources.toml) ─────────────────────────────────────────
 
@@ -1200,7 +1199,9 @@ fn resolve_doc(repo_root: &Path, rel: &str) -> PathBuf {
     if primary.is_file() {
         return primary;
     }
-    PathBuf::from(VAULT_ROOT).join(rel)
+    crate::opportunity::vault_root(None)
+        .map(|root| root.join(rel))
+        .unwrap_or_else(|_| primary)
 }
 
 fn resolve_manifest(repo_root: &Path, override_path: Option<&Path>) -> Option<PathBuf> {
