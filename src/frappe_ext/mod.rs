@@ -12,13 +12,17 @@ use crate::rule::Severity;
 use std::path::{Path, PathBuf};
 
 mod access_log; // FRAPPE-ACCESS-LOG-SYNC-ASSERT
+mod confidential_file_alias; // FRAPPE-CONFIDENTIAL-FILE-ALIAS
 mod dead_except; // FRAPPE-DEAD-EXCEPT
 mod declared; // FRAPPE-DOCTYPE-DECLARED-EVERYWHERE
+mod file_guard_download; // FRAPPE-FILE-GUARD-DOWNLOAD-PATH
 mod llm_gateway; // FRAPPE-LLM-SINGLE-GATEWAY
 mod mandatory_server_filled; // MIRACENA-MANDATORY-SERVER-FILLED
 mod masked_literal; // TEST-NO-MASKED-LITERAL
+mod notification_actionable; // FRAPPE-NOTIFICATION-NOT-ACTIONABLE
 mod patch_mention; // FRAPPE-PATCH-MENTIONED
 mod patch_order; // FRAPPE-PATCH-ORDER-DEPENDENCY
+mod perm_hook_falsy; // FRAPPE-PERM-HOOK-FALSY
 mod privacy_lists; // FRAPPE-PRIVACY-LIST-NAMES-EXIST
 mod ruff_target; // RUFF-FORMAT-PEP758
 mod rules_stale; // MIRACENA-DOCTYPE-NO-RULES
@@ -40,9 +44,13 @@ pub(crate) static ITEMS: &[&Item] = &[
     &declared::ITEM,
     &mandatory_server_filled::ITEM,
     &llm_gateway::ITEM,
+    &confidential_file_alias::ITEM,
+    &file_guard_download::ITEM,
     &masked_literal::ITEM,
+    &notification_actionable::ITEM,
     &patch_mention::ITEM,
     &patch_order::ITEM,
+    &perm_hook_falsy::ITEM,
     &privacy_lists::ITEM,
     &ruff_target::ITEM,
     &rules_stale::ITEM,
