@@ -58,6 +58,7 @@ pub mod artefact;
 pub mod close;
 pub mod close_from_pr;
 pub mod close_wave;
+pub mod covers;
 pub mod drift;
 pub mod ghost;
 pub mod ids;
