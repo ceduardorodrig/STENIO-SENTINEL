@@ -462,7 +462,10 @@ const EMBEDDED_SOURCES: &[(&str, &str)] = &[
     ("src/hub/dispatch.rs", include_str!("dispatch.rs")),
     ("src/backlog/close.rs", include_str!("../backlog/close.rs")),
     ("src/gate/mod.rs", include_str!("../gate/mod.rs")),
-    ("src/release_engine.rs", include_str!("../release_engine.rs")),
+    (
+        "src/release_engine.rs",
+        include_str!("../release_engine.rs"),
+    ),
     ("src/hub/owner.rs", include_str!("owner.rs")),
     ("src/gate/grant.rs", include_str!("../gate/grant.rs")),
     ("src/hub/hooks.rs", include_str!("hooks.rs")),
@@ -784,12 +787,15 @@ pub fn report() -> Report {
     let mut sites_by_act: BTreeMap<&str, Vec<ResolvedSite>> = BTreeMap::new();
     for hit in &grant_acts {
         if let Some(spec) = ACTS.iter().find(|a| a.act == hit.act) {
-            sites_by_act.entry(spec.act).or_default().push(ResolvedSite {
-                file: "src/hub/grant.rs".to_string(),
-                line: hit.line,
-                kind: SiteKind::GrantAct,
-                context: hit.const_name.clone(),
-            });
+            sites_by_act
+                .entry(spec.act)
+                .or_default()
+                .push(ResolvedSite {
+                    file: "src/hub/grant.rs".to_string(),
+                    line: hit.line,
+                    kind: SiteKind::GrantAct,
+                    context: hit.const_name.clone(),
+                });
         }
     }
     if let Some(line) = never_line {
@@ -820,7 +826,10 @@ pub fn report() -> Report {
                         kind: site.kind,
                         context: rule.label.to_string(),
                     };
-                    sites_by_act.entry(rule.act).or_default().push(resolved.clone());
+                    sites_by_act
+                        .entry(rule.act)
+                        .or_default()
+                        .push(resolved.clone());
                     // `owner_override`'s `confirm_owner` is also the terminal gate for
                     // `GATE-TRUST` and `GATE-SECRET`, which no signed grant lifts.
                     if rule.act == "gate.override" && site.file == "src/gate/mod.rs" {
@@ -1003,7 +1012,11 @@ impl Report {
                 .map(ResolvedSite::location)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let _ = writeln!(out, "{:<25} {:<9} {:<13} {}", entry.spec.act, audit, grant, locs);
+            let _ = writeln!(
+                out,
+                "{:<25} {:<9} {:<13} {}",
+                entry.spec.act, audit, grant, locs
+            );
         }
         let _ = writeln!(
             out,

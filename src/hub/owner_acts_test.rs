@@ -17,9 +17,7 @@ fn collect_prod_rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Resul
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            if name.ends_with("_test.rs")
-                || name == "owner_acts.rs"
-                || name == "owner_acts_test.rs"
+            if name.ends_with("_test.rs") || name == "owner_acts.rs" || name == "owner_acts_test.rs"
             {
                 continue;
             }
@@ -51,7 +49,11 @@ fn every_grant_act_in_source_has_a_row() -> Outcome {
     let grant_src = std::fs::read_to_string(repo_root().join("src/hub/grant.rs"))?;
     let found = verify_grant_acts(&grant_src)
         .map_err(|errs| format!("grant act drift:\n{}", errs.join("\n")))?;
-    assert_eq!(found.len(), 11, "expected 11 grant acts in src/hub/grant.rs");
+    assert_eq!(
+        found.len(),
+        11,
+        "expected 11 grant acts in src/hub/grant.rs"
+    );
 
     let (never_line, never_rules) = scan_never_grantable(&grant_src)?;
     assert!(never_line.is_some(), "NEVER_GRANTABLE must be present");
@@ -123,8 +125,9 @@ pub fn uncatalogued_three() -> bool {
         "missing confirm_owner failure: {errs:?}"
     );
     assert!(
-        errs.iter().any(|e| e.contains("at_owner_terminal")
-            && e.contains("src/hub/synthetic_owner_act.rs:7")),
+        errs.iter()
+            .any(|e| e.contains("at_owner_terminal")
+                && e.contains("src/hub/synthetic_owner_act.rs:7")),
         "missing at_owner_terminal failure: {errs:?}"
     );
     assert!(
@@ -162,7 +165,10 @@ fn report_json_and_text_cover_every_act_with_real_file_lines() -> Outcome {
         let sites = entry["sites"]
             .as_array()
             .ok_or("sites must be a JSON array")?;
-        assert!(!sites.is_empty(), "act '{name}' must have at least one site");
+        assert!(
+            !sites.is_empty(),
+            "act '{name}' must have at least one site"
+        );
 
         for site in sites {
             let file = site["file"].as_str().ok_or("site.file must be string")?;
