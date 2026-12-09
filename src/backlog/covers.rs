@@ -440,10 +440,11 @@ fn is_rule_token(token: &str) -> bool {
     {
         return false;
     }
-    if !rest
-        .iter()
-        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-    {
+    if !rest.iter().all(|p| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    }) {
         return false;
     }
     crate::registry::IDS.contains(&token)
@@ -536,7 +537,11 @@ pub fn split_item_sections(item: &str, reference: &str) -> RowSections {
                     .chars()
                     .next_back()
                     .is_none_or(|c| c.is_whitespace() || matches!(c, '*' | '.' | ';' | '|' | '('));
-            if boundary && lower.is_char_boundary(at) && item.is_char_boundary(at) && item.is_char_boundary(content_start) {
+            if boundary
+                && lower.is_char_boundary(at)
+                && item.is_char_boundary(at)
+                && item.is_char_boundary(content_start)
+            {
                 // Skip leading `**` immediately before a bolded field header like `**Evidence:**`.
                 let span_start = item[..at].trim_end_matches('*').len();
                 cuts.push((span_start, content_start, tag));
@@ -575,7 +580,9 @@ pub fn split_item_sections(item: &str, reference: &str) -> RowSections {
     } else {
         push(SectionTag::Body, &item[..clean_cuts[0].0]);
         for (idx, (_, content_start, tag)) in clean_cuts.iter().enumerate() {
-            let end = clean_cuts.get(idx + 1).map_or(item.len(), |(next, _, _)| *next);
+            let end = clean_cuts
+                .get(idx + 1)
+                .map_or(item.len(), |(next, _, _)| *next);
             if *content_start <= end {
                 push(*tag, &item[*content_start..end]);
             }
@@ -596,12 +603,12 @@ pub fn match_field(target: &Target, field: Field, text: &str) -> Vec<Hit> {
     }
     let mut hits = BTreeSet::new();
 
-    for (raw_token, cited_path, cited_range) in scan_path_tokens(text) {
-        if let Some(kind) = compare_path(target, &cited_path, cited_range) {
+    for token in scan_path_tokens(text) {
+        if let Some(kind) = compare_path(target, &token.path, token.range) {
             hits.insert(Hit {
                 field,
                 kind,
-                value: raw_token,
+                value: token.raw,
             });
         }
     }
@@ -626,8 +633,14 @@ pub fn match_field(target: &Target, field: Field, text: &str) -> Vec<Hit> {
     hits.into_iter().collect()
 }
 
+struct PathToken {
+    raw: String,
+    path: String,
+    range: Option<(usize, usize)>,
+}
+
 /// Scans `text` for path tokens, extracting optional `:line`, `:start-end`, `#Lline`, or `#Lstart-Lend`.
-fn scan_path_tokens(text: &str) -> Vec<(String, String, Option<(usize, usize)>)> {
+fn scan_path_tokens(text: &str) -> Vec<PathToken> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '`' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'')
@@ -642,7 +655,11 @@ fn scan_path_tokens(text: &str) -> Vec<(String, String, Option<(usize, usize)>)>
             continue;
         }
         if path_like(&norm) || norm.contains('/') {
-            out.push((token.to_string(), norm, range));
+            out.push(PathToken {
+                raw: token.to_string(),
+                path: norm,
+                range,
+            });
         }
     }
     out
@@ -678,9 +695,7 @@ fn compare_path(
     cited_path: &str,
     cited_range: Option<(usize, usize)>,
 ) -> Option<MatchKind> {
-    let target_range = target
-        .line
-        .map(|s| (s, target.end_line.unwrap_or(s)));
+    let target_range = target.line.map(|s| (s, target.end_line.unwrap_or(s)));
 
     let path_matches = if cited_path == target.file {
         true
@@ -758,10 +773,22 @@ fn read_open_rows(text: &str, prefix: &str) -> Vec<ParsedOpenRow> {
         let Some(first) = cells.first() else { continue };
         if normalize_header(first) == "id" {
             let id_col = header_index(&cells, &["id"]);
-            let item_col = header_index(&cells, &["item", "items", "tarefa", "descrição", "description", "title"]);
+            let item_col = header_index(
+                &cells,
+                &[
+                    "item",
+                    "items",
+                    "tarefa",
+                    "descrição",
+                    "description",
+                    "title",
+                ],
+            );
             let state_col = header_index(&cells, &["state", "estado", "status"]);
             let ref_col = header_index(&cells, &["ref"]);
-            cols = id_col.zip(item_col).map(|(i, it)| (i, it, state_col, ref_col));
+            cols = id_col
+                .zip(item_col)
+                .map(|(i, it)| (i, it, state_col, ref_col));
             continue;
         }
         let Some((id_col, item_col, state_col, ref_col)) = cols else {
@@ -993,7 +1020,9 @@ pub fn evaluate(
     if let Some(forge) = forge {
         if repos.is_empty() {
             prs_checked = false;
-            notes.push("no repository inferred for open PR scan; pass --repo owner/name".to_string());
+            notes.push(
+                "no repository inferred for open PR scan; pass --repo owner/name".to_string(),
+            );
         } else {
             for repo in repos {
                 match fetch_open_pulls(forge, repo) {
@@ -1402,13 +1431,13 @@ mod tests {
         );
 
         let mut t1 = parse_target("src/hub/grant.rs:2").expect("t1");
-        let notes = enrich_target(&mut t1, &[root.clone()], &[], &[]);
+        let notes = enrich_target(&mut t1, std::slice::from_ref(&root), &[], &[]);
         assert!(notes.is_empty());
         assert_eq!(t1.acts, vec!["quota.override"]);
         assert!(t1.rules.is_empty());
 
         let mut t2 = parse_target("src/hub/grant.rs:3").expect("t2");
-        enrich_target(&mut t2, &[root.clone()], &[], &[]);
+        enrich_target(&mut t2, std::slice::from_ref(&root), &[], &[]);
         assert_eq!(t2.acts, vec!["merge.approve"]);
         assert_eq!(t2.rules, vec!["GATE-TRUST"]);
 
@@ -1431,7 +1460,11 @@ mod tests {
 
         let (scanned, covers) = cover_rows_in_text(&target, &backlog, "GB");
         assert_eq!(scanned, 4, "resolved row must be skipped");
-        assert_eq!(covers.len(), 3, "other-line row GB-743 must not match line 35");
+        assert_eq!(
+            covers.len(),
+            3,
+            "other-line row GB-743 must not match line 35"
+        );
 
         let gb740 = covers.iter().find(|r| r.id == "GB-740").expect("GB-740");
         assert_eq!(gb740.field, Field::Evidence);
@@ -1484,11 +1517,20 @@ mod tests {
         target.rules = vec!["GATE-TRUST".to_string()];
 
         let matched = cover_pulls(&target, &pulls);
-        assert_eq!(matched.len(), 1, "HTML comments and different lines must not match");
+        assert_eq!(
+            matched.len(),
+            1,
+            "HTML comments and different lines must not match"
+        );
         assert_eq!(matched[0].number, 142);
         assert_eq!(matched[0].field, Field::Body);
         assert_eq!(matched[0].verdict, HitVerdict::Direct);
-        assert!(matched[0].matches.iter().any(|m| m.kind == MatchKind::PathLine));
+        assert!(
+            matched[0]
+                .matches
+                .iter()
+                .any(|m| m.kind == MatchKind::PathLine)
+        );
         assert!(matched[0].matches.iter().any(|m| m.kind == MatchKind::Rule));
     }
 
@@ -1603,7 +1645,7 @@ mod tests {
     fn real_engine_lines_extract_act_and_rule() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut grant_target = parse_target("src/hub/grant.rs:35").expect("grant target");
-        let notes = enrich_target(&mut grant_target, &[root.clone()], &[], &[]);
+        let notes = enrich_target(&mut grant_target, std::slice::from_ref(&root), &[], &[]);
         assert!(notes.is_empty(), "unexpected notes: {notes:?}");
         assert_eq!(grant_target.acts, vec![grant::QUOTA]);
 
