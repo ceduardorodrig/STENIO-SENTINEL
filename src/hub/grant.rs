@@ -738,6 +738,16 @@ fn ensure_ledger_id(tx: &Connection) -> HubResult<String> {
     }
 }
 
+fn request_reason_and_client(args: &Map<String, Value>) -> HubResult<(String, String)> {
+    let reason = limited(args, "reason", REASON_CHARS)?.to_string();
+    let client = args
+        .get("client")
+        .and_then(Value::as_str)
+        .unwrap_or("local")
+        .to_string();
+    Ok((reason, client))
+}
+
 pub fn request_at(store: &mut Store, args: &Map<String, Value>, now: i64) -> HubResult<Value> {
     if args.contains_key("items") {
         return request_batch_at(store, args, now);
@@ -746,12 +756,7 @@ pub fn request_at(store: &mut Store, args: &Map<String, Value>, now: i64) -> Hub
     required(store)?;
     let worker = given(args, "worker")?.to_string();
     let act = given(args, "act")?.to_string();
-    let reason = limited(args, "reason", REASON_CHARS)?.to_string();
-    let client = args
-        .get("client")
-        .and_then(Value::as_str)
-        .unwrap_or("local")
-        .to_string();
+    let (reason, client) = request_reason_and_client(args)?;
     let inline_patch = args
         .get("patch")
         .and_then(Value::as_str)
@@ -857,12 +862,7 @@ pub fn request_batch_at(
     let signers = armed(store)?;
     required(store)?;
     let worker = given(args, "worker")?.to_string();
-    let reason = limited(args, "reason", REASON_CHARS)?.to_string();
-    let client = args
-        .get("client")
-        .and_then(Value::as_str)
-        .unwrap_or("local")
-        .to_string();
+    let (reason, client) = request_reason_and_client(args)?;
     let raw_items = args
         .get("items")
         .and_then(Value::as_array)
@@ -1193,7 +1193,7 @@ fn apply(
                 return Err(expired("the approval would already be over"));
             }
             let expected_tree = doc.text("tree");
-            if !expected_tree.is_empty() {
+            let (pins, pinned_tree) = if !expected_tree.is_empty() {
                 let matched = produced_patches.iter().find(|p| p.tree == expected_tree);
                 let Some(outcome) = matched else {
                     let found = if produced_patches.is_empty() {
@@ -1230,22 +1230,15 @@ fn apply(
                     }
                     pins.push(item);
                 }
-                return super::owner::record_approvals_pinned(
-                    tx,
-                    &pins,
-                    until,
-                    "grant",
-                    Some(&doc.id),
-                    doc.batch.as_deref(),
-                    Some(expected_tree),
-                )
-                .map(|_| ());
-            }
-            let pins = doc
-                .pulls()
-                .into_iter()
-                .map(super::owner::pin)
-                .collect::<HubResult<Vec<_>>>()?;
+                (pins, Some(expected_tree))
+            } else {
+                let pins = doc
+                    .pulls()
+                    .into_iter()
+                    .map(super::owner::pin)
+                    .collect::<HubResult<Vec<_>>>()?;
+                (pins, None)
+            };
             super::owner::record_approvals_pinned(
                 tx,
                 &pins,
@@ -1253,7 +1246,7 @@ fn apply(
                 "grant",
                 Some(&doc.id),
                 doc.batch.as_deref(),
-                None,
+                pinned_tree,
             )
             .map(|_| ())
         }
@@ -1467,25 +1460,15 @@ pub fn submit_at(store: &mut Store, id: &str, proof: &Proof, now: i64) -> HubRes
             },
         )?;
         store.write(|tx| {
-            let taken = tx.execute(
-                "UPDATE grants SET state = ?1, proof = ?2, signer = ?3, decided = ?4 \
-                 WHERE id = ?5 AND state = 'pending'",
-                params!["consumed", proof_text, fingerprint, now, id],
-            )?;
-            if taken != 1 {
-                return Err(unusable(id, &row(tx, id)?.state));
-            }
-            append(
+            transition_pending(tx, id, "consumed", &proof_text, &fingerprint, now)?;
+            append_event(
                 tx,
-                NewEvent {
-                    worker: "owner",
-                    run: None,
-                    kind: "grant_consumed",
-                    resource: &doc.act,
-                    payload: json!({"grant": id, "doc_sha256": digest(&stored.doc),
-                        "signer": signer.name, "fingerprint": fingerprint,
-                        "signature_id": signature_id, "proof_sha256": signature_id}),
-                },
+                "owner",
+                "grant_consumed",
+                &doc.act,
+                json!({"grant": id, "doc_sha256": digest(&stored.doc),
+                    "signer": signer.name, "fingerprint": fingerprint,
+                    "signature_id": signature_id, "proof_sha256": signature_id}),
             )?;
             record_patch_applied(tx, &doc, &outcome, None)?;
             Ok(())
@@ -1512,25 +1495,15 @@ pub fn submit_at(store: &mut Store, id: &str, proof: &Proof, now: i64) -> HubRes
     };
     store.write(|tx| {
         // The one statement that makes a second use impossible.
-        let taken = tx.execute(
-            "UPDATE grants SET state = ?1, proof = ?2, signer = ?3, decided = ?4 \
-             WHERE id = ?5 AND state = 'pending'",
-            params![state, proof_text, fingerprint, now, id],
-        )?;
-        if taken != 1 {
-            return Err(unusable(id, &row(tx, id)?.state));
-        }
-        append(
+        transition_pending(tx, id, state, &proof_text, &fingerprint, now)?;
+        append_event(
             tx,
-            NewEvent {
-                worker: "owner",
-                run: None,
-                kind,
-                resource: &doc.act,
-                payload: json!({"grant": id, "doc_sha256": digest(&stored.doc),
-                    "signer": signer.name, "fingerprint": fingerprint,
-                    "proof_sha256": digest(&proof_text)}),
-            },
+            "owner",
+            kind,
+            &doc.act,
+            json!({"grant": id, "doc_sha256": digest(&stored.doc),
+                "signer": signer.name, "fingerprint": fingerprint,
+                "proof_sha256": digest(&proof_text)}),
         )?;
         if now_applies {
             apply(tx, &doc, now, &[])?;
@@ -1542,6 +1515,115 @@ pub fn submit_at(store: &mut Store, id: &str, proof: &Proof, now: i64) -> HubRes
         json!({"ok": true, "grant": id, "state": state, "signer": signer.name,
         "fingerprint": fingerprint, "summary": doc.summary()}),
     )
+}
+
+fn append_event(
+    tx: &Connection,
+    worker: &str,
+    kind: &str,
+    resource: &str,
+    payload: Value,
+) -> HubResult<()> {
+    append(
+        tx,
+        NewEvent {
+            worker,
+            run: None,
+            kind,
+            resource,
+            payload,
+        },
+    )
+    .map(|_| ())
+}
+
+fn transition_pending(
+    tx: &Connection,
+    id: &str,
+    state: &str,
+    proof_text: &str,
+    fingerprint: &str,
+    now: i64,
+) -> HubResult<()> {
+    let taken = tx.execute(
+        "UPDATE grants SET state = ?1, proof = ?2, signer = ?3, decided = ?4 \
+         WHERE id = ?5 AND state = 'pending'",
+        params![state, proof_text, fingerprint, now, id],
+    )?;
+    if taken != 1 {
+        return Err(unusable(id, &row(tx, id)?.state));
+    }
+    Ok(())
+}
+
+struct BatchProgress<'a> {
+    batch_id: &'a str,
+    now: i64,
+    applied: usize,
+    failed: usize,
+    results: Vec<Value>,
+}
+
+impl<'a> BatchProgress<'a> {
+    fn new(batch_id: &'a str, now: i64, cap: usize) -> Self {
+        Self {
+            batch_id,
+            now,
+            applied: 0,
+            failed: 0,
+            results: Vec::with_capacity(cap),
+        }
+    }
+
+    fn record_ok(&mut self, value: Value) {
+        self.applied += 1;
+        self.results.push(value);
+    }
+
+    fn record_err(
+        &mut self,
+        store: &mut Store,
+        item_id: &str,
+        act: &str,
+        err: &HubError,
+    ) -> HubResult<()> {
+        self.failed += 1;
+        self.results.push(mark_batch_item_failed(
+            store,
+            self.batch_id,
+            item_id,
+            act,
+            err,
+            self.now,
+        )?);
+        Ok(())
+    }
+}
+
+fn batch_child_rows(
+    tx: &Connection,
+    batch_id: &str,
+    only_pending: bool,
+) -> HubResult<Vec<(String, String, String, String)>> {
+    let sql = if only_pending {
+        "SELECT id, act, doc, state FROM grants \
+         WHERE batch = ?1 AND act != ?2 AND state = 'pending' ORDER BY rowid ASC"
+    } else {
+        "SELECT id, act, doc, state FROM grants \
+         WHERE batch = ?1 AND act != ?2 ORDER BY rowid ASC"
+    };
+    let mut stmt = tx.prepare(sql)?;
+    let rows = stmt
+        .query_map(params![batch_id, BATCH], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1568,41 +1650,28 @@ fn submit_batch_at(
     }
     let item_ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     store.write(|tx| {
-        let taken = tx.execute(
-            "UPDATE grants SET state = ?1, proof = ?2, signer = ?3, decided = ?4 \
-             WHERE id = ?5 AND state = 'pending'",
-            params!["consumed", proof_text, fingerprint, now, doc.id],
-        )?;
-        if taken != 1 {
-            return Err(unusable(&doc.id, &row(tx, &doc.id)?.state));
-        }
-        append(
+        transition_pending(tx, &doc.id, "consumed", proof_text, fingerprint, now)?;
+        append_event(
             tx,
-            NewEvent {
-                worker: "owner",
-                run: None,
-                kind: "grant_consumed",
-                resource: BATCH,
-                payload: json!({
-                    "grant": doc.id,
-                    "batch": doc.id,
-                    "batch_sha256": expected_digest,
-                    "doc_sha256": digest(&stored.doc),
-                    "signer": signer_name,
-                    "fingerprint": fingerprint,
-                    "signature_id": signature_id,
-                    "proof_sha256": signature_id,
-                    "items": item_ids,
-                }),
-            },
-        )?;
-        Ok(())
+            "owner",
+            "grant_consumed",
+            BATCH,
+            json!({
+                "grant": doc.id,
+                "batch": doc.id,
+                "batch_sha256": expected_digest,
+                "doc_sha256": digest(&stored.doc),
+                "signer": signer_name,
+                "fingerprint": fingerprint,
+                "signature_id": signature_id,
+                "proof_sha256": signature_id,
+                "items": item_ids,
+            }),
+        )
     })?;
 
     let mut produced_patches: Vec<PatchOutcome> = Vec::new();
-    let mut results = Vec::with_capacity(entries.len());
-    let mut applied = 0usize;
-    let mut failed = 0usize;
+    let mut progress = BatchProgress::new(&doc.id, now, entries.len());
 
     for entry in &entries {
         let loaded = store.read(|c| {
@@ -1613,10 +1682,7 @@ fn submit_batch_at(
         let (item_row, item_doc) = match loaded {
             Ok(pair) => pair,
             Err(e) => {
-                failed += 1;
-                results.push(mark_batch_item_failed(
-                    store, &doc.id, &entry.id, &entry.act, &e, now,
-                )?);
+                progress.record_err(store, &entry.id, &entry.act, &e)?;
                 continue;
             }
         };
@@ -1628,10 +1694,7 @@ fn submit_batch_at(
                 "batch item {} no longer matches the signed batch (state: {})",
                 entry.id, item_row.state
             ));
-            failed += 1;
-            results.push(mark_batch_item_failed(
-                store, &doc.id, &entry.id, &entry.act, &err, now,
-            )?);
+            progress.record_err(store, &entry.id, &entry.act, &err)?;
             continue;
         }
 
@@ -1639,15 +1702,7 @@ fn submit_batch_at(
             let bytes = match store.read(|c| load_patch_bytes(c, &item_doc)) {
                 Ok(b) => b,
                 Err(e) => {
-                    failed += 1;
-                    results.push(mark_batch_item_failed(
-                        store,
-                        &doc.id,
-                        &entry.id,
-                        &item_doc.act,
-                        &e,
-                        now,
-                    )?);
+                    progress.record_err(store, &entry.id, &item_doc.act, &e)?;
                     continue;
                 }
             };
@@ -1668,8 +1723,7 @@ fn submit_batch_at(
                         record_patch_applied(tx, &item_doc, &outcome, Some(&doc.id))?;
                         Ok(())
                     })?;
-                    applied += 1;
-                    results.push(json!({
+                    progress.record_ok(json!({
                         "grant": entry.id,
                         "act": PATCH_APPLY,
                         "ok": true,
@@ -1682,108 +1736,49 @@ fn submit_batch_at(
                     }));
                     produced_patches.push(outcome);
                 }
-                Err(e) => {
-                    failed += 1;
-                    results.push(mark_batch_item_failed(
-                        store,
-                        &doc.id,
-                        &entry.id,
-                        &item_doc.act,
-                        &e,
-                        now,
-                    )?);
-                }
+                Err(e) => progress.record_err(store, &entry.id, &item_doc.act, &e)?,
             }
             continue;
         }
 
         let is_ledger = [QUOTA, ANSWER, DISMISS, RESET, MERGE].contains(&item_doc.act.as_str());
-        if is_ledger {
-            let outcome = store.write(|tx| {
-                let taken = tx.execute(
-                    "UPDATE grants SET state = 'consumed', proof = ?1, signer = ?2, decided = ?3 \
-                     WHERE id = ?4 AND state = 'pending'",
-                    params![proof_text, fingerprint, now, entry.id],
-                )?;
-                if taken != 1 {
-                    return Err(unusable(&entry.id, &row(tx, &entry.id)?.state));
-                }
-                apply(tx, &item_doc, now, &produced_patches)?;
-                Ok(())
-            });
-            match outcome {
-                Ok(()) => {
-                    applied += 1;
-                    results.push(json!({
-                        "grant": entry.id,
-                        "act": item_doc.act,
-                        "ok": true,
-                        "state": "consumed",
-                        "summary": item_doc.summary(),
-                    }));
-                }
-                Err(e) => {
-                    failed += 1;
-                    results.push(mark_batch_item_failed(
-                        store,
-                        &doc.id,
-                        &entry.id,
-                        &item_doc.act,
-                        &e,
-                        now,
-                    )?);
-                }
-            }
+        let (target_state, outcome) = if is_ledger {
+            (
+                "consumed",
+                store.write(|tx| {
+                    transition_pending(tx, &entry.id, "consumed", proof_text, fingerprint, now)?;
+                    apply(tx, &item_doc, now, &produced_patches)
+                }),
+            )
         } else {
-            let outcome = store.write(|tx| {
-                let taken = tx.execute(
-                    "UPDATE grants SET state = 'approved', proof = ?1, signer = ?2, decided = ?3 \
-                     WHERE id = ?4 AND state = 'pending'",
-                    params![proof_text, fingerprint, now, entry.id],
-                )?;
-                if taken != 1 {
-                    return Err(unusable(&entry.id, &row(tx, &entry.id)?.state));
-                }
-                append(
-                    tx,
-                    NewEvent {
-                        worker: "owner",
-                        run: None,
-                        kind: "grant_batch_item_approved",
-                        resource: &item_doc.act,
-                        payload: json!({
+            (
+                "approved",
+                store.write(|tx| {
+                    transition_pending(tx, &entry.id, "approved", proof_text, fingerprint, now)?;
+                    append_event(
+                        tx,
+                        "owner",
+                        "grant_batch_item_approved",
+                        &item_doc.act,
+                        json!({
                             "grant": entry.id,
                             "batch": doc.id,
                             "doc_sha256": entry.doc_sha256,
                             "signature_id": signature_id,
                         }),
-                    },
-                )?;
-                Ok(())
-            });
-            match outcome {
-                Ok(()) => {
-                    applied += 1;
-                    results.push(json!({
-                        "grant": entry.id,
-                        "act": item_doc.act,
-                        "ok": true,
-                        "state": "approved",
-                        "summary": item_doc.summary(),
-                    }));
-                }
-                Err(e) => {
-                    failed += 1;
-                    results.push(mark_batch_item_failed(
-                        store,
-                        &doc.id,
-                        &entry.id,
-                        &item_doc.act,
-                        &e,
-                        now,
-                    )?);
-                }
-            }
+                    )
+                }),
+            )
+        };
+        match outcome {
+            Ok(()) => progress.record_ok(json!({
+                "grant": entry.id,
+                "act": item_doc.act,
+                "ok": true,
+                "state": target_state,
+                "summary": item_doc.summary(),
+            })),
+            Err(e) => progress.record_err(store, &entry.id, &item_doc.act, &e)?,
         }
     }
 
@@ -1797,9 +1792,9 @@ fn submit_batch_at(
         "fingerprint": fingerprint,
         "signature_id": signature_id,
         "summary": doc.summary(),
-        "applied": applied,
-        "failed": failed,
-        "results": results,
+        "applied": progress.applied,
+        "failed": progress.failed,
+        "results": progress.results,
     }))
 }
 
@@ -1814,21 +1809,9 @@ fn rebuild_pending_batch(
         return Ok((parent.state, None, 0));
     }
     let mut parent_doc = Doc::parse(&parent.doc).map_err(HubError::Store)?;
-    let mut stmt = tx.prepare(
-        "SELECT id, act, doc FROM grants \
-         WHERE batch = ?1 AND act != ?2 AND state = 'pending' ORDER BY rowid ASC",
-    )?;
-    let remaining: Vec<BatchEntry> = stmt
-        .query_map(params![batch_id, BATCH], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+    let remaining: Vec<BatchEntry> = batch_child_rows(tx, batch_id, true)?
         .into_iter()
-        .map(|(id, act, doc_text)| {
+        .map(|(id, act, doc_text, _)| {
             let summary = Doc::parse(&doc_text)
                 .map(|d| d.summary())
                 .unwrap_or_default();
@@ -1847,15 +1830,12 @@ fn rebuild_pending_batch(
              WHERE id = ?2 AND state = 'pending'",
             params![now, batch_id],
         )?;
-        append(
+        append_event(
             tx,
-            NewEvent {
-                worker: "",
-                run: None,
-                kind: "grant_rejected",
-                resource: batch_id,
-                payload: json!({"grant": batch_id, "batch": batch_id, "revoked": revoked_item}),
-            },
+            "",
+            "grant_rejected",
+            batch_id,
+            json!({"grant": batch_id, "batch": batch_id, "revoked": revoked_item}),
         )?;
         return Ok(("rejected".to_string(), None, 0));
     }
@@ -1871,21 +1851,18 @@ fn rebuild_pending_batch(
         "UPDATE grants SET doc = ?1 WHERE id = ?2 AND state = 'pending'",
         params![new_bytes, batch_id],
     )?;
-    append(
+    append_event(
         tx,
-        NewEvent {
-            worker: "",
-            run: None,
-            kind: "grant_batch_updated",
-            resource: batch_id,
-            payload: json!({
-                "batch": batch_id,
-                "revoked": revoked_item,
-                "batch_sha256": new_digest,
-                "doc_sha256": digest(&new_bytes),
-                "remaining": remaining.len(),
-            }),
-        },
+        "",
+        "grant_batch_updated",
+        batch_id,
+        json!({
+            "batch": batch_id,
+            "revoked": revoked_item,
+            "batch_sha256": new_digest,
+            "doc_sha256": digest(&new_bytes),
+            "remaining": remaining.len(),
+        }),
     )?;
     Ok(("pending".to_string(), Some(new_bytes), remaining.len()))
 }
@@ -2254,21 +2231,9 @@ fn status(store: &mut Store, id: Option<&str>) -> HubResult<Value> {
             if doc.act == BATCH {
                 row_json["batch_sha256"] = json!(doc.text("batch_sha256"));
                 if has_batch {
-                    let mut child_stmt = tx.prepare(
-                        "SELECT id, doc, state FROM grants \
-                         WHERE batch = ?1 AND act != 'batch' ORDER BY rowid ASC",
-                    )?;
-                    let children: Vec<Value> = child_stmt
-                        .query_map([&id], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                            ))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?
+                    let children: Vec<Value> = batch_child_rows(tx, &id, false)?
                         .into_iter()
-                        .filter_map(|(cid, cdoc, cstate)| {
+                        .filter_map(|(cid, _, cdoc, cstate)| {
                             let parsed = Doc::parse(&cdoc).ok()?;
                             Some(json!({
                                 "grant": cid,

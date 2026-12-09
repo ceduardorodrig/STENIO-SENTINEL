@@ -62,6 +62,18 @@ fn ok(kind: &'static str, body: String) -> Reply {
     }
 }
 
+fn json_outcome(done: HubResult<Value>) -> Reply {
+    let (status, answer) = match done {
+        Ok(answer) => (StatusCode::OK, answer),
+        Err(e) => (StatusCode::CONFLICT, e.to_json()),
+    };
+    Reply {
+        status,
+        kind: "application/json",
+        body: answer.to_string(),
+    }
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -368,16 +380,20 @@ impl Page {
         window.1 <= PER_MINUTE
     }
 
+    fn check_origin(&self, headers: &HeaderMap) -> Result<(), Reply> {
+        let (_, site) = self.open(headers)?;
+        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        if origin != Some(site.origin.trim_end_matches('/')) {
+            return Err(plain(StatusCode::FORBIDDEN, "origin not allowed"));
+        }
+        Ok(())
+    }
+
     /// Revokes one item from a pending batch before the owner signs, returning the updated digest
     /// and passkey challenge.
     pub fn revoke_item(&self, headers: &HeaderMap, id: &str, item_id: &str) -> Reply {
-        let (_, site) = match self.open(headers) {
-            Ok(found) => found,
-            Err(reply) => return reply,
-        };
-        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        if origin != Some(site.origin.trim_end_matches('/')) {
-            return plain(StatusCode::FORBIDDEN, "origin not allowed");
+        if let Err(reply) = self.check_origin(headers) {
+            return reply;
         }
         if !self.admitted(now_ms()) {
             return plain(StatusCode::TOO_MANY_REQUESTS, "wait a minute");
@@ -385,25 +401,12 @@ impl Page {
         let done = self
             .store()
             .and_then(|mut store| grant::reject_batch_item(&mut store, id, item_id));
-        let (status, answer) = match done {
-            Ok(answer) => (StatusCode::OK, answer),
-            Err(e) => (StatusCode::CONFLICT, e.to_json()),
-        };
-        Reply {
-            status,
-            kind: "application/json",
-            body: answer.to_string(),
-        }
+        json_outcome(done)
     }
 
     pub fn submit(&self, headers: &HeaderMap, id: &str, body: &[u8]) -> Reply {
-        let (_, site) = match self.open(headers) {
-            Ok(found) => found,
-            Err(reply) => return reply,
-        };
-        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        if origin != Some(site.origin.trim_end_matches('/')) {
-            return plain(StatusCode::FORBIDDEN, "origin not allowed");
+        if let Err(reply) = self.check_origin(headers) {
+            return reply;
         }
         if body.len() > BODY_LIMIT {
             return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
@@ -425,15 +428,7 @@ impl Page {
         let done = self
             .store()
             .and_then(|mut store| grant::submit_at(&mut store, id, &proof, now_ms()));
-        let (status, answer) = match done {
-            Ok(answer) => (StatusCode::OK, answer),
-            Err(e) => (StatusCode::CONFLICT, e.to_json()),
-        };
-        Reply {
-            status,
-            kind: "application/json",
-            body: answer.to_string(),
-        }
+        json_outcome(done)
     }
 }
 
