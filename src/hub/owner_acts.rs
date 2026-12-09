@@ -876,25 +876,36 @@ pub fn report() -> Report {
     }
 }
 
+fn site_fields(
+    location: String,
+    file: &str,
+    line: usize,
+    kind: &str,
+    context: &str,
+) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    m.insert("location".into(), json!(location));
+    m.insert("file".into(), json!(file));
+    m.insert("line".into(), json!(line));
+    m.insert("kind".into(), json!(kind));
+    m.insert("context".into(), json!(context));
+    m
+}
+
 fn site_json(s: &ResolvedSite) -> Value {
-    json!({
-        "location": s.location(),
-        "file": s.file,
-        "line": s.line,
-        "kind": s.kind.as_str(),
-        "context": s.context,
-    })
+    Value::Object(site_fields(
+        s.location(),
+        &s.file,
+        s.line,
+        s.kind.as_str(),
+        &s.context,
+    ))
 }
 
 fn non_act_json(s: &ResolvedNonActSite) -> Value {
-    json!({
-        "location": s.location(),
-        "file": s.file,
-        "line": s.line,
-        "kind": s.kind.as_str(),
-        "context": s.context,
-        "reason": s.reason,
-    })
+    let mut m = site_fields(s.location(), &s.file, s.line, s.kind.as_str(), &s.context);
+    m.insert("reason".into(), json!(s.reason));
+    Value::Object(m)
 }
 
 impl Report {
@@ -1003,28 +1014,17 @@ impl Report {
             "\nNever grantable gate rules: {}",
             self.never_grantable.join(", ")
         );
-        let prims = self
-            .gate_primitives
-            .iter()
-            .map(ResolvedNonActSite::location)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(
-            out,
-            "Gate primitives ({}): {prims}",
-            self.gate_primitives.len()
-        );
-        let non_owner = self
-            .non_owner_terminal_sites
-            .iter()
-            .map(ResolvedNonActSite::location)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(
-            out,
-            "Non-owner terminal checks ({}): {non_owner}",
-            self.non_owner_terminal_sites.len()
-        );
+        for (label, sites) in [
+            ("Gate primitives", &self.gate_primitives),
+            ("Non-owner terminal checks", &self.non_owner_terminal_sites),
+        ] {
+            let list = sites
+                .iter()
+                .map(ResolvedNonActSite::location)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "{label} ({}): {list}", sites.len());
+        }
         out
     }
 }
