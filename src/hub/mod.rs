@@ -34,6 +34,7 @@ pub mod merge;
 pub mod metrics;
 mod notify;
 pub mod owner;
+pub mod owner_acts;
 pub mod quota;
 pub mod receipt;
 pub mod remote;
