@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use crate::hub::signers::Trust;
 use crate::hub::{config, hooks};
 use judge::{Finding, Judge, MERGE, PUBLISH, UNREAD};
+pub use grant::is_trust_anchor;
 pub use selftest::self_test_cases;
 
 /// Whether the owner signer file of this host requires signed grants.

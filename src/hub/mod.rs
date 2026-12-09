@@ -20,8 +20,11 @@ pub mod dispatch;
 pub mod doctor;
 pub mod exclusions;
 pub mod grant;
+#[cfg(test)]
+mod grant_batch_test;
 pub mod grant_cli;
 mod grant_fixture;
+pub mod grant_patch;
 #[cfg(test)]
 mod grant_test;
 pub mod guard;

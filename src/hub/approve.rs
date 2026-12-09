@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as Segment, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -145,10 +145,15 @@ impl Page {
                 if !grant::table_exists(c)? {
                     return Ok(Vec::new());
                 }
-                let mut stmt = c.prepare(
+                let sql = if grant::has_batch_column(c)? {
+                    "SELECT id, doc FROM grants \
+                     WHERE state = 'pending' AND (batch IS NULL OR act = 'batch') \
+                     ORDER BY created ASC LIMIT 50"
+                } else {
                     "SELECT id, doc FROM grants WHERE state = 'pending' \
-                     ORDER BY created ASC LIMIT 50",
-                )?;
+                     ORDER BY created ASC LIMIT 50"
+                };
+                let mut stmt = c.prepare(sql)?;
                 let rows =
                     stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 let mut items = Vec::new();
@@ -205,18 +210,31 @@ impl Page {
         let found = self.store().and_then(|mut store| {
             store.read(|c| {
                 let stored = grant::row(c, id)?;
-                let question = Doc::parse(&stored.doc)
-                    .ok()
+                let parsed = Doc::parse(&stored.doc).ok();
+                let question = parsed
+                    .as_ref()
                     .filter(|d| d.act == grant::ANSWER)
                     .and_then(|d| {
-                        let id = d.params.get("question")?.as_i64()?;
-                        let (sha, text, _) = grant::question_digest(c, id).ok()?;
+                        let qid = d.params.get("question")?.as_i64()?;
+                        let (sha, text, _) = grant::question_digest(c, qid).ok()?;
                         Some((sha == d.text("question_sha256")).then_some(text))
                     });
-                Ok((stored, question))
+                let mut batch_docs = Vec::new();
+                if let Some(ref d) = parsed
+                    && d.act == grant::BATCH
+                {
+                    for entry in d.batch_items() {
+                        if let Ok(item_row) = grant::row(c, &entry.id)
+                            && let Ok(item_doc) = Doc::parse(&item_row.doc)
+                        {
+                            batch_docs.push((entry.id, item_row.state, item_doc));
+                        }
+                    }
+                }
+                Ok((stored, question, batch_docs))
             })
         });
-        let Ok((stored, question)) = found else {
+        let Ok((stored, question, batch_docs)) = found else {
             return plain(StatusCode::NOT_FOUND, "not found");
         };
         let Ok(doc) = Doc::parse(&stored.doc) else {
@@ -231,6 +249,41 @@ impl Page {
             .filter_map(|s| s.credential_id.as_deref())
             .collect();
         let mut body = format!("<p><strong>{}</strong></p>", escape(&doc.summary()));
+        if doc.act == grant::BATCH {
+            body.push_str(&format!(
+                "<p>Batch digest (SHA-256): <code id=\"batch-digest\">{}</code></p>\
+                 <ol id=\"batch-items\">",
+                escape(doc.text("batch_sha256"))
+            ));
+            for (item_id, item_state, item_doc) in &batch_docs {
+                body.push_str(&format!(
+                    "<li data-item=\"{}\"><strong>{}</strong>: {}<br>\
+                     <small>State: {} &middot; Reason (agent-written, not verified): {}</small>",
+                    escape(item_id),
+                    escape(&item_doc.act),
+                    escape(&item_doc.summary()),
+                    escape(item_state),
+                    escape(&item_doc.reason),
+                ));
+                if item_doc.act == grant::PATCH_APPLY {
+                    let anchors = item_doc.anchors();
+                    if !anchors.is_empty() {
+                        body.push_str(&format!(
+                            "<br><strong>Trust anchor edit: {}</strong>",
+                            escape(&anchors.join(", "))
+                        ));
+                    }
+                }
+                if open && item_state == "pending" {
+                    body.push_str(&format!(
+                        " <button type=\"button\" class=\"revoke\" data-item=\"{}\">Revoke item</button>",
+                        escape(item_id)
+                    ));
+                }
+                body.push_str("</li>");
+            }
+            body.push_str("</ol>");
+        }
         match question {
             Some(Some(text)) => body.push_str(&format!(
                 "<p>Question, written by an agent:</p><blockquote>{}</blockquote>",
@@ -252,12 +305,22 @@ impl Page {
         ));
         let mut data = String::new();
         if open {
-            body.push_str(
-                "<p><button id=\"go\" type=\"button\">Approve with passkey</button></p>\
-                 <p>To refuse, close this page: the request expires.</p>",
-            );
+            let button_label = if doc.act == grant::BATCH {
+                "Approve batch with passkey"
+            } else {
+                "Approve with passkey"
+            };
+            body.push_str(&format!(
+                "<p><button id=\"go\" type=\"button\">{button_label}</button></p>\
+                 <p>To refuse, close this page: the request expires.</p>"
+            ));
+            let batch_attr = if doc.act == grant::BATCH {
+                format!(" data-batch=\"{}\"", escape(id))
+            } else {
+                String::new()
+            };
             data = format!(
-                "data-rp=\"{}\" data-challenge=\"{}\" data-credentials=\"{}\"",
+                "data-rp=\"{}\" data-challenge=\"{}\" data-credentials=\"{}\"{batch_attr}",
                 escape(&site.rp_id),
                 challenge(stored.doc.as_bytes()),
                 escape(&credentials.join(" "))
@@ -280,6 +343,34 @@ impl Page {
         }
         window.1 += 1;
         window.1 <= PER_MINUTE
+    }
+
+    /// Revokes one item from a pending batch before the owner signs, returning the updated digest
+    /// and passkey challenge.
+    pub fn revoke_item(&self, headers: &HeaderMap, id: &str, item_id: &str) -> Reply {
+        let (_, site) = match self.open(headers) {
+            Ok(found) => found,
+            Err(reply) => return reply,
+        };
+        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        if origin != Some(site.origin.trim_end_matches('/')) {
+            return plain(StatusCode::FORBIDDEN, "origin not allowed");
+        }
+        if !self.admitted(now_ms()) {
+            return plain(StatusCode::TOO_MANY_REQUESTS, "wait a minute");
+        }
+        let done = self
+            .store()
+            .and_then(|mut store| grant::reject_batch_item(&mut store, id, item_id));
+        let (status, answer) = match done {
+            Ok(answer) => (StatusCode::OK, answer),
+            Err(e) => (StatusCode::CONFLICT, e.to_json()),
+        };
+        Reply {
+            status,
+            kind: "application/json",
+            body: answer.to_string(),
+        }
     }
 
     pub fn submit(&self, headers: &HeaderMap, id: &str, body: &[u8]) -> Reply {
@@ -384,6 +475,16 @@ pub fn routes(page: Page) -> Router {
                  h: HeaderMap,
                  body: Bytes| async move {
                     blocking(move || p.submit(&h, &id, &body)).await
+                },
+            ),
+        )
+        .route(
+            "/approve/{id}/revoke/{item}",
+            post(
+                |State(p): State<Arc<Page>>,
+                 Segment((id, item)): Segment<(String, String)>,
+                 h: HeaderMap| async move {
+                    blocking(move || p.revoke_item(&h, &id, &item)).await
                 },
             ),
         )
