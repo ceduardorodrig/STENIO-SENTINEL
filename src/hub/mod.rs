@@ -19,6 +19,7 @@ pub mod digest;
 pub mod dispatch;
 pub mod doctor;
 pub mod exclusions;
+pub mod gate_audit;
 pub mod grant;
 #[cfg(test)]
 mod grant_batch_test;
@@ -42,6 +43,7 @@ pub mod receipt;
 pub mod remote;
 pub mod resource;
 pub mod route;
+mod schema;
 mod selftest;
 pub mod server;
 pub mod signers;

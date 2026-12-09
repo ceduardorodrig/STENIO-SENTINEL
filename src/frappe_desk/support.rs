@@ -103,7 +103,7 @@ pub(super) fn records(c: &Ctx, doctypes: &[&str]) -> Vec<Record> {
 }
 
 /// A column every Frappe table has, so naming it is never a typo.
-pub(super) fn standard_column(name: &str) -> bool {
+pub(crate) fn standard_column(name: &str) -> bool {
     [
         "name",
         "owner",

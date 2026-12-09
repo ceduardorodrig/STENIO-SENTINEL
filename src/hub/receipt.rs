@@ -45,7 +45,7 @@ use std::process::{Command, Stdio};
 
 use super::merge::Forge;
 use super::remote::{self, Remote};
-use super::store::{Store, write_event};
+use super::store::{NewEvent, Store, append};
 use super::{HubError, HubResult, config, ledger, resource};
 
 pub const KIND: &str = "receipt";
@@ -78,6 +78,190 @@ const QUEUE_FILES: [&str; 2] = ["backlog.md", "backlog-archive.md"];
 /// The frontmatter key the engine maintains in every linked document: closing a row removes its
 /// id from the list, and adding one inserts it. It is an index, not delivered content.
 const PENDING_KEY: &[u8] = b"pending:";
+
+/// What a receipt's command can prove about the row's acceptance (GB-776).
+///
+/// A citation once protected a false close. Five disproved closes carried `git log --grep=<id>`
+/// receipts, which exit 0 whether or not the acceptance holds, so `backlog reopen` refused all
+/// five: the check built to stop an arbitrary reopen was holding a wrong close shut. A command
+/// that only *looks up* a commit, a pull request or an id in prose can say where a claim was
+/// written and never that the acceptance is true. Only a command that *exercises* the acceptance —
+/// a test run, a probe of the live service, an `--explain`, a `gate` check — is a replay, and only
+/// a replay may refuse a reopen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// The command exercises the acceptance: it runs and can fail on it.
+    Replay,
+    /// The command only reads a reference: a commit, a pull request, an id in prose.
+    Citation,
+}
+
+impl Class {
+    /// The word stored with the receipt and printed in a record.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Replay => "replay",
+            Class::Citation => "citation",
+        }
+    }
+
+    /// The class a stored word names, `None` for anything else (an older engine's receipt).
+    pub fn named(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "replay" => Some(Class::Replay),
+            "citation" => Some(Class::Citation),
+            _ => None,
+        }
+    }
+
+    /// Whether this receipt may refuse a reopen: only a replay proves the acceptance holds.
+    pub fn blocks(self) -> bool {
+        matches!(self, Class::Replay)
+    }
+}
+
+/// Programs whose run is a lookup of something already written: history, a forge page, a file's
+/// text. `git log --grep`, `git show` and `gh pr view` all exit 0 for the wrong commit as readily
+/// as for the right one.
+const LOOKUPS: [&str; 18] = [
+    "git", "gh", "rg", "grep", "ag", "ack", "fd", "bat", "cat", "head", "tail", "sed", "awk", "jq",
+    "yq", "ls", "eza", "glow",
+];
+/// Programs that carry a test suite as an argument: `cargo test`, `npm test`, `go test ./...`.
+const RUNNERS: [&str; 9] = [
+    "cargo", "npm", "pnpm", "yarn", "bun", "go", "dotnet", "mvn", "mix",
+];
+/// Interpreters that carry the runner as an argument: `python -m pytest`, `node --test`.
+const INTERPRETERS: [&str; 8] = [
+    "python", "python3", "uv", "poetry", "pipenv", "ruby", "node", "bundle",
+];
+/// Programs that are a test suite on their own.
+const TESTERS: [&str; 12] = [
+    "pytest",
+    "py.test",
+    "tox",
+    "nox",
+    "jest",
+    "vitest",
+    "mocha",
+    "rspec",
+    "phpunit",
+    "bats",
+    "ctest",
+    "playwright",
+];
+/// A probe of the live acceptance: what it prints is the acceptance, not a note about it.
+const PROBES: [&str; 6] = ["curl", "xh", "http", "nc", "dig", "ping"];
+/// The `stenio` verbs and flags that run the engine's own checks against what is on disk.
+const EXERCISES: [&str; 13] = [
+    "gate",
+    "--gate",
+    "scan",
+    "--scan",
+    "diff",
+    "--diff",
+    "--explain",
+    "--self-test",
+    "verify",
+    "verify-host",
+    "verify-release",
+    "health",
+    "--health",
+];
+/// Programs that only add context to the command they wrap.
+const WRAPPERS: [&str; 6] = ["sudo", "env", "time", "nohup", "nice", "command"];
+
+/// True for `NAME=value` in front of a command, which adds nothing to what the command proves.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+/// True when the arguments name a test suite: `test`, `nextest`, `--test`, `-m pytest`,
+/// `test:unit`. A subcommand such as `build` or `run` does not.
+fn mentions_test(args: &[&str]) -> bool {
+    args.iter()
+        .any(|arg| arg.to_ascii_lowercase().contains("test"))
+}
+
+/// The class of one command, from its argv alone (GB-776).
+///
+/// The rule is positive: a command earns `replay` by being a test run, a probe, a `stenio` check
+/// or a `--explain`; everything else is a `citation`. The default is deliberate — blocking a
+/// reopen requires evidence that the command exercises the acceptance, and a script the engine
+/// cannot read (`bash scripts/check.sh`) is unprovable by its name, so it is a citation and never
+/// holds a close shut.
+pub fn classify(command: &[String]) -> Class {
+    let words: Vec<&str> = command
+        .iter()
+        .map(|word| word.trim())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        if !(is_assignment(word) || WRAPPERS.contains(word)) {
+            break;
+        }
+        at += 1;
+    }
+    let Some(program) = words.get(at) else {
+        return Class::Citation;
+    };
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let rest = words.get(at + 1..).unwrap_or_default();
+    if LOOKUPS.contains(&program) {
+        return Class::Citation;
+    }
+    if program == "stenio" {
+        return if rest.iter().any(|word| EXERCISES.contains(word)) {
+            Class::Replay
+        } else {
+            Class::Citation
+        };
+    }
+    if PROBES.contains(&program) || TESTERS.contains(&program) {
+        return Class::Replay;
+    }
+    if RUNNERS.contains(&program) || INTERPRETERS.contains(&program) {
+        return if mentions_test(rest) {
+            Class::Replay
+        } else {
+            Class::Citation
+        };
+    }
+    if ["make", "just", "task"].contains(&program) && mentions_test(rest) {
+        return Class::Replay;
+    }
+    Class::Citation
+}
+
+/// The command a receipt stored, as argv.
+pub fn command_of(receipt: &Value) -> Vec<String> {
+    receipt["command"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The class a stored receipt carries. A receipt recorded before the class existed is classified
+/// by its command here, so the citations already in the ledger read as citations instead of being
+/// trusted: the five closes GB-776 is about are exactly that case.
+pub fn class_of(receipt: &Value) -> Class {
+    receipt["class"]
+        .as_str()
+        .and_then(Class::named)
+        .unwrap_or_else(|| classify(&command_of(receipt)))
+}
 
 /// What a fingerprint left out, so the reader sees the tree it did not prove.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -891,22 +1075,56 @@ pub fn pr_resource(repo: &str, pr: u64) -> String {
     format!("pr:{}#{pr}", repo.to_ascii_lowercase())
 }
 
-/// The worker must hold the row: a receipt is part of working on it.
-fn require_holder(conn: &Connection, worker: &str, name: &str) -> HubResult<()> {
+/// Who may record a receipt of `name`: the worker that holds it, or — for a row handed back as
+/// `done` and not closed since — any other worker, as the reviewer of that hand-back. The
+/// hand-back it reviews is returned so the stored receipt names both who proved it and what it
+/// reviewed; holding the row stays the only way to prove one's own work.
+fn admit(conn: &Connection, worker: &str, name: &str) -> HubResult<Option<Value>> {
     ledger::worker(conn, worker)?;
     let held = ledger::claims(conn, "WHERE released IS NULL AND resource = ?1", [name])?;
     if held.iter().any(|c| c.holder == worker) {
-        return Ok(());
+        return Ok(None);
     }
-    Err(not_holder(worker, name))
+    match name.strip_prefix("row:") {
+        Some(row) => ledger::review_basis(conn, row)?
+            .map_or_else(|| Err(not_holder(worker, name)), |basis| Ok(Some(basis))),
+        None => Err(not_holder(worker, name)),
+    }
+}
+
+/// The worker must hold the resource: a pull-request review is part of working on it.
+fn require_holder(conn: &Connection, worker: &str, name: &str) -> HubResult<()> {
+    admit(conn, worker, name).map(|_| ())
 }
 
 fn not_holder(worker: &str, name: &str) -> HubError {
     HubError::refused(
         "not_holder",
         format!("{worker} does not hold {name}"),
-        "claim the row first",
+        "claim the row first; a row already handed back as done takes a receipt from any worker, \
+         which records the hand-back it reviews",
     )
+}
+
+/// A receipt recorded by a reviewer carries the hand-back it reviews and names itself, written by
+/// the ledger and not by the caller: the closure then names both. Fields a client sends under
+/// those two names are dropped, so nobody can name a hand-back it did not review.
+fn stamped(payload: &Value, worker: &str, basis: Option<Value>) -> Value {
+    let mut out = payload.clone();
+    let Some(map) = out.as_object_mut() else {
+        return out;
+    };
+    map.remove("reviewer");
+    map.remove("reviews");
+    if let Some(basis) = basis {
+        map.insert("reviewer".to_string(), json!(worker));
+        map.insert(
+            "reviews".to_string(),
+            json!({"worker": basis["by"], "fence": basis["fence"],
+                "handed_back": basis["handed_back"]}),
+        );
+    }
+    out
 }
 
 /// Where receipts are recorded. The command and its tree always stay on this machine.
@@ -920,11 +1138,11 @@ impl Ledger<'_> {
         match self {
             Ledger::Local(store) => {
                 ledger::sweep_now(store)?;
-                store.read(|conn| require_holder(conn, worker, name))
+                store.read(|conn| admit(conn, worker, name).map(|_| ()))
             }
             Ledger::Served(server) => {
                 let found = server.call("claim_holder", json!({"resource": name}))?;
-                if found["holder"] == json!(worker) {
+                if found["holder"] == json!(worker) || found["review"].is_object() {
                     return Ok(());
                 }
                 Err(not_holder(worker, name))
@@ -969,6 +1187,23 @@ impl Ledger<'_> {
             }
         }
     }
+
+    /// The receipt `--reuse` cites, with the resource that holds it: a row id names that row's
+    /// newest receipt, anything else is an `output_sha256` already in the ledger.
+    fn find(&mut self, cited: &str) -> HubResult<Option<(String, Value)>> {
+        match self {
+            Ledger::Local(store) => store.read(|conn| find_of(conn, cited)),
+            Ledger::Served(server) => {
+                let found = server.call("receipt_find", json!({"cited": cited}))?;
+                let receipt = found["receipt"].clone();
+                if receipt.is_null() {
+                    return Ok(None);
+                }
+                let resource = found["resource"].as_str().unwrap_or_default().to_string();
+                Ok(Some((resource, receipt)))
+            }
+        }
+    }
 }
 
 /// The answer of a served ledger to a receipt this engine judged well formed. A refusal about its
@@ -993,20 +1228,26 @@ fn durable_shape(sent: HubResult<Value>, local: HubResult<()>) -> HubResult<Valu
     }
 }
 
-/// Stores a receipt of a row its worker holds.
+/// Stores a receipt of a row its worker holds, or of a row it reviews.
 pub fn record(store: &mut Store, worker: &str, row: &str, payload: &Value) -> HubResult<()> {
     // A receipt that proves nothing is refused before the transaction opens, so a served ledger
     // and a local one refuse the same payload at the same point (GB-536).
     check_shape(payload)?;
     let name = row_name(row)?;
-    write_event(
-        store,
-        |tx| require_holder(tx, worker, &name),
-        worker,
-        KIND,
-        &name,
-        payload,
-    )
+    store.write(|tx| {
+        let basis = admit(tx, worker, &name)?;
+        append(
+            tx,
+            NewEvent {
+                worker,
+                run: None,
+                kind: KIND,
+                resource: &name,
+                payload: stamped(payload, worker, basis),
+            },
+        )?;
+        Ok(())
+    })
 }
 
 /// Stores a receipt of a pull request its worker's repository claim covers.
@@ -1020,14 +1261,21 @@ pub fn record_pr(
     check_shape(payload)?;
     let held = format!("repo:{}", repo.to_ascii_lowercase());
     let name = pr_resource(repo, pr);
-    write_event(
-        store,
-        |tx| require_holder(tx, worker, &held),
-        worker,
-        KIND,
-        &name,
-        payload,
-    )
+    store.write(|tx| {
+        // A pull-request review is not a row: only the repository claim opens it.
+        require_holder(tx, worker, &held)?;
+        append(
+            tx,
+            NewEvent {
+                worker,
+                run: None,
+                kind: KIND,
+                resource: &name,
+                payload: payload.clone(),
+            },
+        )?;
+        Ok(())
+    })
 }
 
 /// The newest receipt of a row, `null` when it has none.
@@ -1039,7 +1287,7 @@ pub fn latest_of(store: &mut Store, row: &str) -> HubResult<Value> {
 
 /// The newest receipt of a row from the ledger this host reads, `None` when it holds none.
 /// A host without a ledger answers `None` instead of creating one: reading a proof must not
-/// write a store.
+/// write a store (GB-769: `backlog reopen` asks what a close claimed before re-running it).
 pub fn newest(row: &str) -> HubResult<Option<Value>> {
     let name = row_name(row)?;
     if let Some(server) = remote::declared()? {
@@ -1092,6 +1340,138 @@ pub struct Proof<'a> {
 pub fn run(book: &mut Ledger<'_>, worker: &str, row: &str, proof: &Proof<'_>) -> HubResult<Value> {
     let name = row_name(row)?;
     book.check_holder(worker, &name)?;
+    let spec = proof.spec.map(Path::to_path_buf).or_else(|| row_spec(row));
+    let payload = measured(proof, spec.as_deref())?;
+    finish(book, worker, &name, payload)
+}
+
+/// One measurement, many rows: the honest form of running the same proof N times.
+///
+/// The command runs **once** in `dir`; the fingerprint it was authoritative on and the hash of its
+/// output are recorded for every listed row. A row that already carries a receipt for another
+/// command is refused, because re-recording it here would silently move what that row's proof
+/// means — the ledger could no longer say what was proved. Nothing is measured or recorded until
+/// every row has a holder and an agreeing command.
+pub fn run_rows(
+    book: &mut Ledger<'_>,
+    worker: &str,
+    rows: &[String],
+    proof: &Proof<'_>,
+) -> HubResult<Value> {
+    let mut names: Vec<String> = Vec::new();
+    for row in rows {
+        let name = row_name(row)?;
+        if names.contains(&name) {
+            return Err(HubError::Usage(format!("{name} is listed twice")));
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err(HubError::Usage("--rows needs at least one row".to_string()));
+    }
+    let wanted = json!(proof.command);
+    for name in &names {
+        book.check_holder(worker, name)?;
+        if let Some(previous) = book.latest(name)?
+            && previous["command"] != wanted
+        {
+            return Err(HubError::refused(
+                "proof_command_differs",
+                format!(
+                    "{name} was proved by `{}`, not by `{}`: this receipt would not be the same \
+                     proof; nothing recorded",
+                    said_command(&previous["command"]),
+                    said_command(&wanted)
+                ),
+                "record the row on its own with its own command, or prove every row with one command",
+            )
+            .with("row", name.clone())
+            .with("recorded_command", previous["command"].clone()));
+        }
+    }
+    let shared = match proof.spec {
+        Some(path) => Some(path.to_path_buf()),
+        None => shared_spec(rows)?,
+    };
+    let payload = measured(proof, shared.as_deref())?;
+    let ok = passed(&payload);
+    for (recorded, name) in names.iter().enumerate() {
+        if let Err(e) = book.put(worker, name, &payload) {
+            return Err(HubError::Store(format!(
+                "{recorded} of {} receipt(s) were recorded before the failure: {e}",
+                names.len()
+            )));
+        }
+    }
+    let mut answer = payload;
+    answer["ok"] = json!(ok);
+    answer["rows"] = json!(names);
+    Ok(answer)
+}
+
+/// The one spec the listed rows are pinned to. Two rows pinned to different specs cannot share a
+/// receipt: its `spec_sha256` would name one row's spec for the other.
+fn shared_spec(rows: &[String]) -> HubResult<Option<PathBuf>> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for row in rows {
+        if let Some(spec) = row_spec(row)
+            && !found.contains(&spec)
+        {
+            found.push(spec);
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        many => Err(HubError::refused(
+            "spec_conflict",
+            format!(
+                "the listed rows are pinned to {many} different specs ({}); one receipt cannot \
+                 carry them all: record each group separately",
+                found
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "stenio hub receipt --rows <ids of one spec> --tree <dir> -- <command>, once per spec",
+        )),
+    }
+}
+
+/// A recorded command as one line, for a refusal that has to show what differs.
+fn said_command(command: &Value) -> String {
+    command
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether the measured payload is a proof that passed.
+fn passed(payload: &Value) -> bool {
+    let passed = if payload["stage"] == json!(PR_DIFF) {
+        payload["verdict"] == json!("pass")
+    } else {
+        payload["exit"] == json!(0)
+    };
+    payload["authoritative"] == json!(true) && passed
+}
+
+/// The spec one row is pinned to, when the row declares `requires_spec`.
+fn row_spec(row: &str) -> Option<PathBuf> {
+    super::spec::discover(row, None)
+        .ok()
+        .flatten()
+        .map(|found| found.spec_path)
+}
+
+/// The measured payload of one proof, before it is recorded on any row: `run` records it for one
+/// row, `run_rows` records the same measurement for every row that shares it. `spec` is the file
+/// the receipt is pinned to, already resolved by the caller.
+fn measured(proof: &Proof<'_>, spec: Option<&Path>) -> HubResult<Value> {
     let dir = proof
         .dir
         .canonicalize()
@@ -1156,33 +1536,155 @@ pub fn run(book: &mut Ledger<'_>, worker: &str, row: &str, proof: &Proof<'_>) ->
     {
         payload["ci_run"] = json!(ci_run);
     }
-    let spec_path = match proof.spec {
-        Some(path) => Some(path.to_path_buf()),
-        None => super::spec::discover(row, None)
-            .ok()
-            .flatten()
-            .map(|found| found.spec_path),
-    };
-    if let Some(path) = spec_path {
-        let (sha, _) = super::spec::sha256(&path)?;
+    if let Some(path) = spec {
+        let (sha, _) = super::spec::sha256(path)?;
         payload["spec_sha256"] = json!(sha);
         payload["spec"] = json!(path.display().to_string());
     }
-    finish(book, worker, &name, payload)
+    Ok(payload)
 }
 
 fn finish(book: &mut Ledger<'_>, worker: &str, name: &str, payload: Value) -> HubResult<Value> {
+    let mut payload = payload;
+    // The class travels with the receipt: what its command can prove is decided once, where the
+    // command is recorded, and read back by `backlog close` and `backlog reopen` (GB-776).
+    payload["class"] = json!(classify(&command_of(&payload)).as_str());
     book.put(worker, name, &payload)?;
-    let passed = if payload["stage"] == json!(PR_DIFF) {
-        payload["verdict"] == json!("pass")
-    } else {
-        payload["exit"] == json!(0)
-    };
-    let ok = payload["authoritative"] == json!(true) && passed;
+    let ok = passed(&payload);
     let mut answer = payload;
     answer["ok"] = json!(ok);
     answer["row"] = json!(name);
     Ok(answer)
+}
+
+/// The receipt `--reuse` cites: a row id names that row's newest receipt; any other word is an
+/// `output_sha256` of a receipt already in the ledger. `None` when neither matches.
+fn find_of(conn: &Connection, cited: &str) -> HubResult<Option<(String, Value)>> {
+    let cited = cited.trim();
+    if let Ok(id) = resource::row_id(cited) {
+        let name = format!("row:{id}");
+        return Ok(latest(conn, &name)?.map(|receipt| (name, receipt)));
+    }
+    let mut stmt =
+        conn.prepare("SELECT resource, payload FROM events WHERE type = ?1 ORDER BY seq DESC")?;
+    let mut rows = stmt.query([KIND])?;
+    while let Some(row) = rows.next()? {
+        let resource: String = row.get(0)?;
+        let payload: String = row.get(1)?;
+        let receipt: Value =
+            serde_json::from_str(&payload).map_err(|e| HubError::Store(e.to_string()))?;
+        if receipt["output_sha256"].as_str() == Some(cited) {
+            return Ok(Some((resource, receipt)));
+        }
+    }
+    Ok(None)
+}
+
+/// The answer of a served ledger to `receipt_find`: the receipt `--reuse` cites, or null.
+pub fn find_reuse(store: &mut Store, cited: &str) -> HubResult<Value> {
+    let found = store.read(|conn| find_of(conn, cited))?;
+    Ok(match found {
+        Some((resource, receipt)) => {
+            json!({"ok": true, "resource": resource, "receipt": receipt})
+        }
+        None => json!({"ok": true, "resource": null, "receipt": null}),
+    })
+}
+
+/// `hub receipt --row B --tree DIR --reuse SHA`: file a receipt for a row that cites a run already
+/// recorded for another row. The cited receipt is judged against `dir` first, so the new receipt
+/// can never be born stale; the tree fingerprint, command, exit and output hash are carried over
+/// unchanged, and `shared_with` names the row the run is shared with.
+pub fn reuse(
+    book: &mut Ledger<'_>,
+    worker: &str,
+    row: &str,
+    dir: &Path,
+    cited: &str,
+) -> HubResult<Value> {
+    let name = row_name(row)?;
+    book.check_holder(worker, &name)?;
+    let Some((resource, receipt)) = book.find(cited)? else {
+        return Err(HubError::refused(
+            "cited_missing",
+            format!(
+                "no receipt matches `{cited}`: it is neither a row with a receipt nor an \
+                 output_sha256 in the ledger"
+            ),
+            "record the receipt that proves this tree, then cite its row or output_sha256",
+        ));
+    };
+    let cited_row = resource
+        .strip_prefix("row:")
+        .unwrap_or(&resource)
+        .to_string();
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| HubError::Usage(format!("--tree {}: {e}", dir.display())))?;
+    let payload = reuse_payload(&receipt, &cited_row, &dir)?;
+    let ok = passed(&payload);
+    book.put(worker, &name, &payload)?;
+    let mut answer = payload;
+    answer["ok"] = json!(ok);
+    answer["row"] = json!(name);
+    answer["note"] = json!(format!(
+        "execution shared with row {cited_row}: cited `{cited}`, not re-run"
+    ));
+    Ok(answer)
+}
+
+/// The payload a reused receipt carries: the cited proof, re-judged against `dir` before it is
+/// filed. A failed or unauthoritative citation is refused; a citation that does not describe the
+/// tree standing at `dir` is refused as stale. The class travels with the proof unchanged.
+fn reuse_payload(cited: &Value, cited_row: &str, dir: &Path) -> HubResult<Value> {
+    if cited["stage"] == json!(PR_DIFF) {
+        return Err(HubError::refused(
+            "cited_missing",
+            "the cited receipt is a pull-request review, not a tree proof to share",
+            "cite the tree receipt that proves this directory",
+        ));
+    }
+    check_shape(cited)?;
+    if cited["exit"] != json!(0) {
+        return Err(HubError::refused(
+            "cited_failed",
+            format!(
+                "the cited receipt's command exited {}: a failed run proves nothing to share",
+                cited["exit"]
+            ),
+            "record a receipt whose command passed, or run it on this tree",
+        ));
+    }
+    if cited["authoritative"] != json!(true) {
+        return Err(HubError::refused(
+            "cited_unauthoritative",
+            "the cited command changed the tree it ran on, so its receipt cannot be shared",
+            "run the command on this tree and record a fresh receipt",
+        ));
+    }
+    let mut probe = cited.clone();
+    probe["clone"] = json!(dir.display().to_string());
+    match judge_in(&Batch::new(), &probe) {
+        Ok(()) => {}
+        Err(e) if e.code() == "stale_receipt" => {
+            return Err(HubError::refused(
+                "stale_reuse",
+                format!(
+                    "the cited receipt proves another tree: its tree_hash is not the tree \
+                     standing at {}",
+                    dir.display()
+                ),
+                "run the command on this tree and record its own receipt",
+            )
+            .with("tree", json!(dir.display().to_string())));
+        }
+        Err(e) => return Err(e),
+    }
+    let mut payload = cited.clone();
+    payload["clone"] = json!(dir.display().to_string());
+    payload["shared_with"] = json!(cited_row);
+    payload["class"] = json!(class_of(cited).as_str());
+    Ok(payload)
 }
 
 /// A receipt whose command ran in a sandbox: the same holder rule, the measurement done by
@@ -1333,14 +1835,14 @@ fn review_verdict(exit: i32, stdout: &[u8], forced: Option<&str>) -> &'static st
             return "fail";
         }
     }
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout)
-        && let Some(word) = map.get("verdict").and_then(Value::as_str)
-    {
-        if word.eq_ignore_ascii_case("pass") {
-            return "pass";
-        }
-        if word.eq_ignore_ascii_case("fail") {
-            return "fail";
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(stdout) {
+        if let Some(word) = map.get("verdict").and_then(Value::as_str) {
+            if word.eq_ignore_ascii_case("pass") {
+                return "pass";
+            }
+            if word.eq_ignore_ascii_case("fail") {
+                return "fail";
+            }
         }
     }
     if exit == 0 { "pass" } else { "fail" }
@@ -1728,14 +2230,21 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
     )
 }
 
-/// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
-/// Returns the ids that have no receipt, or `None` on a machine without a ledger.
-pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Vec<String>>> {
-    refuse_invalid_in(&Batch::new(), ids)
+/// What one row's newest receipt says: the receipt itself when it still proves the row, `None`
+/// when there is none at all, or the refusal that leaves this row open.
+pub type Verdict = HubResult<Option<Value>>;
+
+/// The per-row verdict behind [`refuse_invalid`]: `Ok(Some(receipt))` a receipt that still proves
+/// its row, `Ok(None)` no receipt at all, `Err` a receipt the ledger holds and this engine refuses.
+///
+/// One ledger read per row, in the order the ids were given, so a caller that closes many rows can
+/// leave one row open instead of refusing the batch.
+pub fn judge_rows(ids: &[String]) -> HubResult<Option<Vec<(String, Verdict)>>> {
+    judge_rows_in(&Batch::new(), ids)
 }
 
-/// The same gate, reading each tree once for every row of one close ([`Batch`]).
-pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<String>>> {
+/// The same per-row verdicts, reading each tree once for every row of one close ([`Batch`]).
+pub fn judge_rows_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<(String, Verdict)>>> {
     let server = remote::declared()?;
     let mut store = None;
     let mut book = match &server {
@@ -1748,15 +2257,70 @@ pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<
             Ledger::Local(store.insert(Store::open(&path)?))
         }
     };
-    let mut unverified = Vec::new();
+    let mut verdicts = Vec::new();
     for id in ids {
         let name = row_name(id)?;
-        match book.latest(&name)? {
-            Some(receipt) => judge_in(batch, &receipt).map_err(|e| e.with("row", name.clone()))?,
-            None => unverified.push(id.clone()),
+        let verdict = match book.latest(&name)? {
+            Some(receipt) => judge_in(batch, &receipt)
+                .map(|()| Some(receipt))
+                .map_err(|e| e.with("row", name.clone())),
+            None => Ok(None),
+        };
+        verdicts.push((id.clone(), verdict));
+    }
+    Ok(Some(verdicts))
+}
+
+/// What `backlog close` reads from the ledger: the rows no receipt was found for, the proof
+/// each other row carries, in the words the archive keeps, and the rows whose receipt only cites
+/// a reference — those close as `provisional` (GB-776).
+#[derive(Debug, Default)]
+pub struct Gate {
+    pub unverified: Vec<String>,
+    pub proofs: std::collections::BTreeMap<String, String>,
+    /// Rows whose newest receipt is a citation: it names where a claim was written, not that the
+    /// acceptance holds.
+    pub cited: Vec<String>,
+}
+
+/// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
+/// Returns what the ledger could not prove, or `None` on a machine without a ledger.
+pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Gate>> {
+    refuse_invalid_in(&Batch::new(), ids)
+}
+
+/// The same gate, reading each tree once for every row of one close ([`Batch`]).
+pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Gate>> {
+    let Some(verdicts) = judge_rows_in(batch, ids)? else {
+        return Ok(None);
+    };
+    let mut gate = Gate::default();
+    for (id, verdict) in verdicts {
+        match verdict {
+            Ok(Some(receipt)) => {
+                if let Some(proof) = proof_of(&receipt) {
+                    gate.proofs.insert(id.clone(), proof);
+                }
+                if class_of(&receipt) == Class::Citation {
+                    gate.cited.push(id.clone());
+                }
+            }
+            Ok(None) => gate.unverified.push(id),
+            Err(e) => return Err(e),
         }
     }
-    Ok(Some(unverified))
+    Ok(Some(gate))
+}
+
+/// Who proved a row, in the archive's words. A receipt a reviewer recorded names both itself and
+/// the hand-back it reviewed; a receipt of its own work names one worker and no reviewer.
+pub fn proof_of(receipt: &Value) -> Option<String> {
+    let reviewer = receipt["reviewer"].as_str()?;
+    let of = receipt["reviews"]["worker"].as_str()?;
+    let fence = receipt["reviews"]["fence"].as_i64().unwrap_or_default();
+    Some(format!(
+        "proved by {reviewer} on the hand-back of {of} (fence {fence})"
+    ))
 }
 
 #[cfg(test)]
@@ -2434,5 +2998,211 @@ mod tests {
             .unwrap_or_default();
         assert!(refused.contains(&root.display().to_string()), "{refused}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_receipt_is_classified_by_what_its_command_can_prove() {
+        let class = |words: &[&str]| {
+            let command: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+            classify(&command)
+        };
+        // A citation looks a reference up and exits 0 whether the acceptance holds or not.
+        for command in [
+            vec!["git", "log", "--grep=GB-776", "--oneline"],
+            vec!["git", "show", "abc123"],
+            vec!["rg", "-n", "GB-776", "../backlog.md"],
+            vec!["gh", "pr", "view", "146"],
+            vec!["cat", "governance/doc.md"],
+            vec!["cargo", "build"],
+            vec!["bash", "scripts/check.sh"],
+            vec![],
+        ] {
+            assert_eq!(class(&command), Class::Citation, "{command:?}");
+        }
+        // A replay exercises the acceptance: it runs and can fail on it.
+        for command in [
+            vec!["cargo", "test", "--bin", "stenio"],
+            vec!["cargo", "nextest", "run"],
+            vec!["python", "-m", "pytest", "-q"],
+            vec!["node", "--test"],
+            vec!["make", "test"],
+            vec!["stenio", "--explain", "RUST-NO-UNWRAP"],
+            vec!["stenio", "gate", "--path", "/v"],
+            vec!["stenio", "backlog", "verify"],
+            vec!["curl", "-fsS", "localhost:8000/health"],
+            vec!["GB=1", "sudo", "cargo", "test"],
+            vec!["/usr/local/bin/pytest", "-k", "reopen"],
+        ] {
+            assert_eq!(class(&command), Class::Replay, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_stored_class_wins_and_an_old_receipt_is_classified_by_its_command() {
+        // A receipt recorded before the class existed: the five closes of GB-776 are this case.
+        let old = json!({"command": ["git", "log", "--grep=GB-132", "--oneline"]});
+        assert_eq!(class_of(&old), Class::Citation);
+        assert_eq!(
+            class_of(&json!({"command": ["cargo", "test"]})),
+            Class::Replay
+        );
+        // The stored word is the receipt's own judgement, and it is read back as written.
+        let stamped = json!({"command": ["git", "log", "--grep=GB-132"], "class": "replay"});
+        assert_eq!(class_of(&stamped), Class::Replay);
+        let stamped = json!({"command": ["cargo", "test"], "class": "citation"});
+        assert_eq!(class_of(&stamped), Class::Citation);
+        // A word no engine wrote names no class, so the command decides.
+        let unknown = json!({"command": ["cargo", "test"], "class": "maybe"});
+        assert_eq!(class_of(&unknown), Class::Replay);
+    }
+
+    /// A ledger with a joined worker holding the named rows, at a fresh scratch directory.
+    fn ledger_with(label: &str, rows: &[&str]) -> (Store, String, PathBuf) {
+        let dir = scratch(label);
+        let mut store = Store::open(&dir.join("hub.db")).expect("ledger");
+        let cfg = crate::hub::config::Config::load().expect("config");
+        let join = crate::hub::ledger::Join {
+            harness: "t".to_string(),
+            session: Some(label.to_string()),
+            ..crate::hub::ledger::Join::default()
+        };
+        let worker = crate::hub::ledger::join(&mut store, &cfg, &join).expect("join")["worker"]
+            .as_str()
+            .expect("worker")
+            .to_string();
+        let claim = crate::hub::ledger::ClaimRequest {
+            worker: worker.clone(),
+            resources: rows.iter().map(|row| format!("row:{row}")).collect(),
+            ..crate::hub::ledger::ClaimRequest::default()
+        };
+        crate::hub::ledger::claim(&mut store, &cfg, &claim).expect("claim");
+        (store, worker, dir)
+    }
+
+    #[test]
+    fn a_reused_receipt_carries_the_same_proof_and_names_the_row_it_shared() {
+        let (mut store, worker, dir) = ledger_with("reuse-share", &["GB-1", "GB-2"]);
+        // The ledger lives in `dir`, so it cannot also be the tree under proof: writing the cited
+        // receipt would change the very hash the reuse is checked against.
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).expect("work");
+        std::fs::write(work.join("note.md"), "one\n").expect("note");
+        let measured = measure(&work, &["true".to_string()]).expect("measure");
+        record(&mut store, &worker, "GB-1", &measured).expect("record cited");
+        let out = reuse(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            "GB-2",
+            &work,
+            "GB-1",
+        )
+        .expect("reuse");
+
+        // The proof is the cited run, not a new one.
+        assert_eq!(out["tree_hash"], measured["tree_hash"]);
+        assert_eq!(out["command"], measured["command"]);
+        assert_eq!(out["exit"], measured["exit"]);
+        assert_eq!(out["output_sha256"], measured["output_sha256"]);
+        // The marker names the row and the class travels unchanged.
+        let cited_row = row_name("GB-1").expect("row");
+        let cited_row = cited_row.trim_start_matches("row:");
+        assert_eq!(out["shared_with"], json!(cited_row));
+        assert_eq!(out["class"], json!(class_of(&measured).as_str()));
+        assert!(
+            out["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("GB-1")),
+            "{out}"
+        );
+        let stored = store
+            .read(|c| latest(c, &row_name("GB-2").expect("row")))
+            .expect("read")
+            .expect("stored");
+        assert_eq!(stored["shared_with"], json!(cited_row));
+        assert_eq!(stored["tree_hash"], measured["tree_hash"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reused_receipt_is_refused_on_another_tree() {
+        let (mut store, worker, dir) = ledger_with("reuse-other", &["GB-1", "GB-2"]);
+        std::fs::write(dir.join("note.md"), "one\n").expect("note");
+        let measured = measure(&dir, &["true".to_string()]).expect("measure");
+        record(&mut store, &worker, "GB-1", &measured).expect("record");
+        let other = scratch("reuse-other-tree");
+        std::fs::write(other.join("note.md"), "different\n").expect("note");
+
+        let refused = reuse(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            "GB-2",
+            &other,
+            "GB-1",
+        )
+        .expect_err("another tree");
+        assert_eq!(refused.code(), "stale_reuse");
+        let filed = store
+            .read(|c| latest(c, &row_name("GB-2").expect("row")))
+            .expect("read");
+        assert!(filed.is_none(), "a stale reuse filed a receipt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_reused_receipt_is_refused_when_the_cited_run_failed() {
+        let (mut store, worker, dir) = ledger_with("reuse-failed", &["GB-1", "GB-2"]);
+        std::fs::write(dir.join("note.md"), "one\n").expect("note");
+        let failed = measure(
+            &dir,
+            &["sh".to_string(), "-c".to_string(), "exit 3".to_string()],
+        )
+        .expect("measure");
+        assert_eq!(failed["exit"], json!(3));
+        record(&mut store, &worker, "GB-1", &failed).expect("record");
+
+        let refused = reuse(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            "GB-2",
+            &dir,
+            "GB-1",
+        )
+        .expect_err("a failed citation");
+        assert_eq!(refused.code(), "cited_failed");
+        let filed = store
+            .read(|c| latest(c, &row_name("GB-2").expect("row")))
+            .expect("read");
+        assert!(filed.is_none(), "a failed reuse filed a receipt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_normal_receipt_keeps_its_shape_and_has_no_shared_marker() {
+        let (mut store, worker, dir) = ledger_with("receipt-normal", &["GB-3"]);
+        std::fs::write(dir.join("note.md"), "one\n").expect("note");
+        let out = run(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            "GB-3",
+            &Proof {
+                dir: &dir,
+                command: &["true".to_string()],
+                stage: None,
+                verdict: None,
+                spec: None,
+                anchor: &Anchor::default(),
+            },
+        )
+        .expect("record a normal receipt");
+        assert!(check_shape(&out).is_ok());
+        assert!(out.get("shared_with").is_none(), "{out}");
+        let stored = store
+            .read(|c| latest(c, &row_name("GB-3").expect("row")))
+            .expect("read")
+            .expect("stored");
+        assert!(check_shape(&stored).is_ok());
+        assert!(stored.get("shared_with").is_none(), "{stored}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

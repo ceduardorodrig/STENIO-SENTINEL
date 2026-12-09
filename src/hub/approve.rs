@@ -32,6 +32,10 @@ pub struct Page {
     trust: Trust,
     /// The minute and the attempts seen in it.
     window: Mutex<(i64, u32)>,
+    /// The instant the page believes it is at, when a test pins it. `None` reads the real
+    /// clock: the budget must not be able to roll in the middle of a test that floods it,
+    /// and it must always roll in production.
+    clock: Mutex<Option<i64>>,
 }
 
 /// What a request gets back.
@@ -83,6 +87,7 @@ impl Page {
             hosts,
             trust,
             window: Mutex::new((0, 0)),
+            clock: Mutex::new(None),
         }
     }
 
@@ -332,6 +337,24 @@ impl Page {
         )
     }
 
+    /// The instant this page reads: the pinned one in a test, the wall clock everywhere else.
+    fn now(&self) -> i64 {
+        let pinned = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pinned.unwrap_or_else(now_ms)
+    }
+
+    /// Pins the page to one instant, so a flood of attempts meets one minute budget.
+    #[cfg(test)]
+    pub fn pin_clock(&self, at: i64) {
+        *self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+    }
+
     fn admitted(&self, now: i64) -> bool {
         let minute = now / 60_000;
         let mut window = self
@@ -385,7 +408,7 @@ impl Page {
         if body.len() > BODY_LIMIT {
             return plain(StatusCode::PAYLOAD_TOO_LARGE, "too large");
         }
-        if !self.admitted(now_ms()) {
+        if !self.admitted(self.now()) {
             return plain(StatusCode::TOO_MANY_REQUESTS, "wait a minute");
         }
         let proof = match serde_json::from_slice::<Value>(body)

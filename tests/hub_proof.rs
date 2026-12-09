@@ -666,3 +666,141 @@ fn a_planted_token_and_a_hidden_character_are_refused_and_nothing_is_stored() ->
     );
     Ok(())
 }
+
+/// A row handed back as `done` is final for a claim and open for the receipt of any worker: the
+/// reviewer proves the tree, the stored receipt names the hand-back it reviews, and the archive
+/// names both who proved it and who handed it back (GB-496, GB-510, GB-522, GB-523).
+#[test]
+fn a_handed_back_row_takes_a_reviewers_receipt_and_closes_naming_both() -> Fallible {
+    let f = Fixture::new("review")?;
+    let (w, other) = (f.join("claude")?, f.join("hermes")?);
+    let fence = f.claim(&w, "row:GB-001")?;
+    f.ok(&[
+        "handback",
+        "--lesson",
+        "none",
+        "--worker",
+        &w,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence.to_string(),
+        "--verdict",
+        "done",
+        "--proof",
+        "cargo test: ok",
+    ])?;
+
+    // Still final for a claim, and the refusal now names the way forward instead of a wall.
+    let no = f.refused(&["claim", "--worker", &other, "row:GB-001"], "row_final")?;
+    assert!(
+        no["next"]
+            .as_str()
+            .is_some_and(|text| text.contains("hub receipt")),
+        "{no}"
+    );
+    assert_eq!(no["remedy"]["of"], json!(w), "{no}");
+
+    // The reviewer holds nothing: the hand-back is what its receipt is allowed on.
+    let tree = f.vault().display().to_string();
+    let (code, receipt) = receipt_of(&f, &other, "GB-001", &tree, &[], &["true"])?;
+    assert_eq!(code, Some(0), "{receipt}");
+
+    // The stored receipt itself names the reviewer and the hand-back, written by the ledger.
+    let exported = f.command().args(["hub", "export"]).output()?;
+    let events = String::from_utf8(exported.stdout)?;
+    let stored: Vec<Value> = events
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let kept = stored
+        .iter()
+        .find(|e| e["type"] == json!("receipt") && e["resource"] == json!("row:GB-001"))
+        .ok_or("no receipt in the ledger")?;
+    assert_eq!(kept["payload"]["reviewer"], json!(other), "{kept}");
+    assert_eq!(kept["payload"]["reviews"]["worker"], json!(w), "{kept}");
+    assert_eq!(kept["payload"]["reviews"]["fence"], json!(fence), "{kept}");
+
+    // A receipt that still proves its tree closes the row, and the archive names both workers.
+    f.ok(&["closable", "--row", "GB-001"])?;
+    let (closed, said) = close_row(&f, "GB-001", false)?;
+    assert!(closed, "{said}");
+    let archive = fs::read_to_string(f.vault().join("governance/backlog-archive.md"))?;
+    let proof = format!("proved by {other} on the hand-back of {w} (fence {fence})");
+    assert!(archive.contains(&proof), "{archive}");
+    Ok(())
+}
+
+/// The review window is open only after a hand-back: a row another worker holds, or one never
+/// claimed, still answers `not_holder` to a receipt.
+#[test]
+fn a_receipt_without_a_hand_back_is_still_not_holder() -> Fallible {
+    let f = Fixture::new("no-basis")?;
+    let (w, other) = (f.join("claude")?, f.join("hermes")?);
+    f.claim(&w, "row:GB-001")?;
+    let tree = f.vault().display().to_string();
+    // Claimed and still held by `w`: the other worker proves nothing.
+    let (code, refused) = receipt_of(&f, &other, "GB-001", &tree, &[], &["true"])?;
+    assert_eq!(
+        (code, refused["code"].as_str()),
+        (Some(1), Some("not_holder"))
+    );
+    // Never claimed at all: the same refusal.
+    let (code, refused) = receipt_of(&f, &other, "GB-002", &tree, &[], &["true"])?;
+    assert_eq!(
+        (code, refused["code"].as_str()),
+        (Some(1), Some("not_holder"))
+    );
+    Ok(())
+}
+
+/// A hand-back that nobody closes inside the window is reported as work still owed, and the
+/// close that ends it takes it out of the report.
+#[test]
+fn an_unclosed_hand_back_shows_up_in_the_status_report() -> Fallible {
+    let f = Fixture::new("overdue")?;
+    // The fixture's own declaration, with the window down to zero seconds.
+    let config = fs::read_to_string(f.root.join("hub.toml"))?
+        .replace("max_unclosed_secs = 172800", "max_unclosed_secs = 0");
+    assert!(config.contains("max_unclosed_secs = 0"), "{config}");
+    fs::write(f.root.join("hub.toml"), config)?;
+    let w = f.join("claude")?;
+    let fence = f.claim(&w, "row:GB-001")?;
+    f.ok(&[
+        "handback",
+        "--lesson",
+        "none",
+        "--worker",
+        &w,
+        "--row",
+        "GB-001",
+        "--fence",
+        &fence.to_string(),
+        "--verdict",
+        "done",
+        "--proof",
+        "cargo test: ok",
+    ])?;
+    let status = f.ok(&["status"])?;
+    let overdue = status["items"]
+        .as_array()
+        .ok_or("no items")?
+        .iter()
+        .any(|i| i["kind"] == json!("review_overdue") && i["row"] == json!("GB-001"));
+    assert!(overdue, "{status}");
+    assert_eq!(status["counts"]["review_overdue"], json!(1), "{status}");
+
+    let tree = f.vault().display().to_string();
+    let (code, receipt) = receipt_of(&f, &w, "GB-001", &tree, &[], &["true"])?;
+    assert_eq!(code, Some(0), "{receipt}");
+    let (closed, said) = close_row(&f, "GB-001", false)?;
+    assert!(closed, "{said}");
+    let after = f.ok(&["status"])?;
+    let still = after["items"]
+        .as_array()
+        .ok_or("no items")?
+        .iter()
+        .any(|i| i["kind"] == json!("review_overdue"));
+    assert!(!still, "{after}");
+    Ok(())
+}

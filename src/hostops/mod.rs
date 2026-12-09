@@ -20,9 +20,12 @@ mod backup_verify; // GB-051
 mod boots; // GB-155
 mod build_age; // GB-238
 mod collector_budget; // GB-202
+mod dead_target; // GB-629
+mod direct_scanout_cm; // GB-277
 mod domains; // GB-259
 mod false_alive; // GB-231
 mod fundamental_probe; // GB-232
+mod grant_consulted; // GB-626
 mod hermes_release_tag; // GB-707
 mod kuma; // GB-014 GB-015
 pub mod log_drift; // GB-550
@@ -30,6 +33,7 @@ mod lua_load_api; // GB-234
 mod lua_shutdown; // GB-239
 mod mtu_budget; // GB-254
 mod onfailure; // GB-016
+mod polkit_action_match; // GB-621
 mod ports_vs_ss; // GB-013
 mod proxy_env; // GB-200
 mod router_identity; // GB-256
@@ -52,9 +56,13 @@ type Lint = fn(&[SourceFile]) -> Vec<Violation>;
 const LINTS: &[(&str, Lint)] = &[
     (alert_independence::RULE_ID, alert_independence::lint), // GB-213
     (backup_verify::RULE_ID, backup_verify::lint),           // GB-051
+    (direct_scanout_cm::RULE_ID, direct_scanout_cm::lint),   // GB-277
+    (dead_target::RULE_ID, dead_target::lint),               // GB-629
     (fundamental_probe::RULE_ID, fundamental_probe::lint),   // GB-232
+    (grant_consulted::RULE_ID, grant_consulted::lint),       // GB-626
     (lua_load_api::RULE_ID, lua_load_api::lint),             // GB-234
     (lua_shutdown::RULE_ID, lua_shutdown::lint),             // GB-239
+    (polkit_action_match::RULE_ID, polkit_action_match::lint), // GB-621
     (proxy_env::RULE_ID, proxy_env::lint),                   // GB-200
     (router_identity::RULE_ID, router_identity::lint),       // GB-256
     (session_orphan::RULE_ID, session_orphan::lint),         // GB-235
@@ -63,30 +71,34 @@ const LINTS: &[(&str, Lint)] = &[
 ];
 
 pub static EXPLANATIONS: &[RuleExplanation] = &[
-    alert_independence::EXPLAIN, // GB-213
-    autopilot_last::EXPLAIN,     // GB-175
-    backup_verify::EXPLAIN,      // GB-051
-    boots::EXPLAIN,              // GB-155
-    build_age::EXPLAIN,          // GB-238
-    collector_budget::EXPLAIN,   // GB-202
-    domains::EXPLAIN,            // GB-259
-    false_alive::EXPLAIN,        // GB-231
-    fundamental_probe::EXPLAIN,  // GB-232
-    hermes_release_tag::EXPLAIN, // GB-707
-    kuma::EXPLAIN_LOOPBACK,      // GB-014
-    kuma::EXPLAIN_NOTIFY,        // GB-015
-    log_drift::EXPLAIN,          // GB-550
-    lua_load_api::EXPLAIN,       // GB-234
-    lua_shutdown::EXPLAIN,       // GB-239
-    mtu_budget::EXPLAIN,         // GB-254
-    onfailure::EXPLAIN,          // GB-016
-    ports_vs_ss::EXPLAIN,        // GB-013
-    proxy_env::EXPLAIN,          // GB-200
-    router_identity::EXPLAIN,    // GB-256
-    session_orphan::EXPLAIN,     // GB-235
-    shrink_guard::EXPLAIN,       // GB-236
-    socket_order::EXPLAIN,       // GB-171
-    vdisplay::EXPLAIN,           // GB-253
+    alert_independence::EXPLAIN,  // GB-213
+    autopilot_last::EXPLAIN,      // GB-175
+    backup_verify::EXPLAIN,       // GB-051
+    boots::EXPLAIN,               // GB-155
+    build_age::EXPLAIN,           // GB-238
+    collector_budget::EXPLAIN,    // GB-202
+    dead_target::EXPLAIN,         // GB-629
+    direct_scanout_cm::EXPLAIN,   // GB-277
+    domains::EXPLAIN,             // GB-259
+    false_alive::EXPLAIN,         // GB-231
+    fundamental_probe::EXPLAIN,   // GB-232
+    grant_consulted::EXPLAIN,     // GB-626
+    hermes_release_tag::EXPLAIN,  // GB-707
+    kuma::EXPLAIN_LOOPBACK,       // GB-014
+    kuma::EXPLAIN_NOTIFY,         // GB-015
+    log_drift::EXPLAIN,           // GB-550
+    lua_load_api::EXPLAIN,        // GB-234
+    lua_shutdown::EXPLAIN,        // GB-239
+    mtu_budget::EXPLAIN,          // GB-254
+    onfailure::EXPLAIN,           // GB-016
+    polkit_action_match::EXPLAIN, // GB-621
+    ports_vs_ss::EXPLAIN,         // GB-013
+    proxy_env::EXPLAIN,           // GB-200
+    router_identity::EXPLAIN,     // GB-256
+    session_orphan::EXPLAIN,      // GB-235
+    shrink_guard::EXPLAIN,        // GB-236
+    socket_order::EXPLAIN,        // GB-171
+    vdisplay::EXPLAIN,            // GB-253
 ];
 
 const USAGE: &str = "usage: stenio hostops <check> [options]\n  lint --path DIR [--only RULE_ID]";
@@ -131,9 +143,12 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     all.extend(boots::self_test_cases()); // GB-155
     all.extend(build_age::self_test_cases()); // GB-238
     all.extend(collector_budget::self_test_cases()); // GB-202
+    all.extend(dead_target::self_test_cases()); // GB-629
+    all.extend(direct_scanout_cm::self_test_cases()); // GB-277
     all.extend(domains::self_test_cases()); // GB-259
     all.extend(false_alive::self_test_cases()); // GB-231
     all.extend(fundamental_probe::self_test_cases()); // GB-232
+    all.extend(grant_consulted::self_test_cases()); // GB-626
     all.extend(hermes_release_tag::self_test_cases()); // GB-707
     all.extend(kuma::self_test_cases()); // GB-014 GB-015
     all.extend(log_drift::self_test_cases()); // GB-550
@@ -141,6 +156,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     all.extend(lua_shutdown::self_test_cases()); // GB-239
     all.extend(mtu_budget::self_test_cases()); // GB-254
     all.extend(onfailure::self_test_cases()); // GB-016
+    all.extend(polkit_action_match::self_test_cases()); // GB-621
     all.extend(ports_vs_ss::self_test_cases()); // GB-013
     all.extend(proxy_env::self_test_cases()); // GB-200
     all.extend(router_identity::self_test_cases()); // GB-256
@@ -229,7 +245,8 @@ const SKIP_DIRS: &[&str] = &[
     "target",
 ];
 const LINT_EXTENSIONS: &[&str] = &[
-    "service", "socket", "timer", "conf", "lua", "sh", "md", "yml", "yaml", "desktop", "",
+    "service", "socket", "timer", "conf", "lua", "sh", "md", "yml", "yaml", "desktop", "rs",
+    "rules", "policy", "",
 ];
 
 /// Reads the lintable files under `root` (backups and rollback copies are skipped).

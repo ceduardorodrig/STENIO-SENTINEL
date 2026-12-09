@@ -11,14 +11,11 @@
 //! `--repair-dates` (with `--dry-run`) removes one duplicate prefix from the rows the earlier
 //! verb damaged, through the same guarded write path, so `backlog verify` answers `same`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use super::close::rows_of;
-use super::integrity::cells;
-use super::merge::{Rewrite, RowOp, Snapshot};
+use super::merge::Snapshot;
 use super::{BACKLOG_REL, extract_id, header_index, registry, resolve_queue_dir};
 use crate::opportunity::guarded_write;
 
@@ -129,7 +126,6 @@ fn note_column(header: &[String], id: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("{id}: no Notes, Evidence, or Item column in header"))
 }
 
-/// Computes the updated `backlog.md` content for `id`, returning `(path, before, after, updated_row)`.
 /// What a note appends: the row as a row operation, never a whole document to overwrite.
 #[derive(Clone, Debug)]
 pub struct NoteChange {
@@ -154,46 +150,17 @@ impl NoteChange {
 
 /// Computes the row operation that appends `note` to `id`; reads, writes nothing.
 pub fn plan_note(root: &Path, id: &str, note: &str, date: &str) -> Result<NoteChange, String> {
-    let id = id.trim().to_uppercase();
+    let id = super::ids::canonical(id).map_err(|e| e.to_string())?;
     // Verbatim: only the whitespace the shell adds around the argument is dropped. Interior
     // spacing, indentation, a trailing period and every `|` stay as written (GB-691).
     let note = note.trim();
     if note.is_empty() {
         return Err("--note must not be empty".to_string());
     }
-    let q = registry()
-        .into_iter()
-        .find(|q| extract_id(&id, &q.prefix).is_some())
-        .ok_or_else(|| format!("{id}: no queue has this prefix (backlog-queues.toml)"))?;
-    let dir = resolve_queue_dir(root, &q)
-        .ok_or_else(|| format!("{id}: queue {} not found under {}", q.name, root.display()))?;
-    let apath = dir.join(BACKLOG_REL);
-    let before =
-        fs::read_to_string(&apath).map_err(|e| format!("cannot read {}: {e}", apath.display()))?;
-    let lines: Vec<String> = before.split('\n').map(str::to_string).collect();
-    let found = rows_of(&lines, &id, &q.prefix);
-    let at = match found.as_slice() {
-        [one] => *one,
-        [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
-        many => {
-            let locs: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
-            return Err(format!(
-                "{id} identifies {} rows of {BACKLOG_REL} (lines {}): renumber first; nothing written",
-                many.len(),
-                locs.join(", ")
-            ));
-        }
-    };
+    let q = super::queue_of(&id)?;
+    let (apath, before, lines, at) = super::active_row(root, &q, &id)?;
     let header = super::governing_header(&lines, at, id.as_str())?;
-    let mut row = cells(&lines[at]);
-    if row.len() != header.len() {
-        return Err(format!(
-            "{id}: line {} has {} cells, the header has {} (an unescaped '|'?); fix the row first; nothing written",
-            at + 1,
-            row.len(),
-            header.len()
-        ));
-    }
+    let mut row = super::row_cells(&lines, at, &header, &id)?;
     let target_col = note_column(&header, id.as_str())?;
     let existing = row[target_col].trim();
     let entry = if starts_with_date(note) {
@@ -312,26 +279,27 @@ fn plan_repair_dates(root: &Path, only: Option<&str>) -> Result<Vec<QueueFix>, S
             continue;
         };
         let path = dir.join(BACKLOG_REL);
-        let Ok(before) = fs::read_to_string(&path) else {
+        let Ok((before, mut lines)) = super::read_lines(&path) else {
             continue;
         };
-        let mut lines: Vec<String> = before.split('\n').map(str::to_string).collect();
         let mut rewritten: Vec<(usize, String, RowFix)> = Vec::new();
         for at in 0..lines.len() {
             let line = &lines[at];
             if !line.trim_start().starts_with('|') {
                 continue;
             }
-            let mut row = cells(line);
-            let Some(id) = row.first().and_then(|c| extract_id(c, &q.prefix)) else {
+            let Some(id) = super::integrity::cells(line)
+                .first()
+                .and_then(|c| super::extract_id(c, &q.prefix))
+            else {
                 continue;
             };
             let Ok(header) = super::governing_header(&lines, at, &id) else {
                 continue;
             };
-            if row.len() != header.len() {
+            let Ok(mut row) = super::row_cells(&lines, at, &header, &id) else {
                 continue;
-            }
+            };
             let Ok(col) = note_column(&header, &id) else {
                 continue;
             };
@@ -446,100 +414,53 @@ pub fn run_cli(argv: &[String]) -> i32 {
         eprintln!("stenio backlog note needs an id and --note, or --repair-dates");
         return 2;
     };
-    let id = id.trim().to_uppercase();
-    let prefix = match registry()
-        .into_iter()
-        .find(|q| extract_id(&id, &q.prefix).is_some())
-    {
-        Some(q) => q.prefix.trim_end_matches('-').to_uppercase(),
-        None => {
-            eprintln!("{id}: no queue has this prefix (backlog-queues.toml)");
-            return 1;
-        }
+    let Ok((id, prefix)) = super::id_and_prefix(id) else {
+        return 1;
     };
     let date = a
         .date
         .clone()
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
-    if let Err(e) = super::outside::refuse_changed(&root, std::slice::from_ref(&prefix)) {
-        eprintln!("{e}");
-        return e.exit_code();
+    if let Some(code) = super::refuse_outside(&root, std::slice::from_ref(&prefix)) {
+        return code;
     }
-    let res = crate::hub::guard::guarded(
-        &root,
-        std::slice::from_ref(&prefix),
-        a.worker.as_deref(),
-        a.dry_run,
-        || {
-            let change = plan_note(&root, &id, note, &date)?;
-            let mut merged = Vec::new();
-            if !a.dry_run {
-                let op = RowOp::Replace {
-                    id: id.clone(),
-                    expect: change.expect.clone(),
-                    new: change.row.clone(),
-                };
-                let rewritten = super::merge::commit(&change.snapshot, &Rewrite::rows(vec![op]))?;
-                if let Some(note) = rewritten.note() {
-                    merged.push(note);
-                }
-            }
-            let files = if a.dry_run {
-                Vec::new()
-            } else {
-                vec![change.snapshot.path.clone()]
-            };
-            Ok((
-                (change, merged),
-                crate::hub::guard::Written {
-                    rows: vec![id.clone()],
-                    files,
-                },
-            ))
-        },
-    );
-    match res {
-        Ok((change, merged)) => {
-            let verb = if a.dry_run { "would update" } else { "updated" };
-            println!("{verb} {id} in {}", change.snapshot.path.display());
-            println!("  {}", change.row);
-            for line in merged {
-                println!("  {line}");
-            }
-            0
+    let res = super::guarded_row(&root, &prefix, a.worker.as_deref(), a.dry_run, || {
+        let change = plan_note(&root, &id, note, &date)?;
+        let moved = if a.dry_run {
+            None
+        } else {
+            super::replace_row(&change.snapshot, &id, &change.expect, &change.row)?
+        };
+        let written = super::written_row(&id, &change.snapshot, a.dry_run);
+        Ok(((change, moved), written))
+    });
+    super::finish(res, |(change, moved)| {
+        let verb = if a.dry_run { "would update" } else { "updated" };
+        println!("{verb} {id} in {}", change.snapshot.path.display());
+        println!("  {}", change.row);
+        if let Some(line) = moved {
+            println!("  {line}");
         }
-        Err(e) => {
-            eprintln!("{}", crate::hub::guard::failure_text(&e));
-            e.exit_code()
-        }
-    }
+        0
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backlog::integrity::cells;
+    use crate::backlog::test_support::TempVault;
+    use std::fs;
 
-    struct TempVault(PathBuf);
-
-    impl TempVault {
-        fn new(name: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("stenio-note-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            let _ = fs::create_dir_all(root.join("governance"));
-            Self(root)
-        }
-    }
-
-    impl Drop for TempVault {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    /// The vault of one note test: a directory this verb names, emptied by `TempVault`.
+    fn vault(name: &str) -> TempVault {
+        let root = std::env::temp_dir().join(format!("stenio-note-{name}-{}", std::process::id()));
+        TempVault::at(root)
     }
 
     #[test]
     fn appends_to_item_column_preserving_state() {
-        let dir = TempVault::new("item");
+        let dir = vault("item");
         let backlog = dir.0.join("governance/backlog.md");
         let initial = "\
 | ID | Item | Ref | Sev | State | Origin | Recurrence |\n\
@@ -569,16 +490,15 @@ mod tests {
         cells.last().map(|c| unescape_cell(c)).unwrap_or_default()
     }
 
+    /// The seven-column backlog both round-trip tests seed: Item plus a dedicated Notes column.
+    const NOTES_BACKLOG: &str = "| ID | Item | Ref | Sev | State | Acceptance | Notes |\n\
+| --- | --- | --- | --- | --- | --- | --- |\n\
+| GB-997 | Task | `doc.md` | 🟡 | open | Must pass | — |\n";
+
     #[test]
     fn a_note_round_trips_byte_identical_with_one_date() {
-        let dir = TempVault::new("roundtrip");
-        fs::write(
-            dir.0.join("governance/backlog.md"),
-            "| ID | Item | Ref | Sev | State | Acceptance | Notes |\n\
-| --- | --- | --- | --- | --- | --- | --- |\n\
-| GB-997 | Task | `doc.md` | 🟡 | open | Must pass | — |\n",
-        )
-        .ok();
+        let dir = vault("roundtrip");
+        fs::write(dir.0.join("governance/backlog.md"), NOTES_BACKLOG).ok();
         let note = "rg -c \"a|b\" f || true; echo `x` 'q' C:\\tmp\\y 20% | tail -1";
         let change = plan_note(&dir.0, "GB-997", note, "2026-12-06")
             .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
@@ -608,14 +528,8 @@ mod tests {
 
     #[test]
     fn a_note_that_carries_its_own_date_keeps_exactly_one_prefix() {
-        let dir = TempVault::new("own-date");
-        fs::write(
-            dir.0.join("governance/backlog.md"),
-            "| ID | Item | Ref | Sev | State | Acceptance | Notes |\n\
-| --- | --- | --- | --- | --- | --- | --- |\n\
-| GB-997 | Task | `doc.md` | 🟡 | open | Must pass | — |\n",
-        )
-        .ok();
+        let dir = vault("own-date");
+        fs::write(dir.0.join("governance/backlog.md"), NOTES_BACKLOG).ok();
         let change = plan_note(&dir.0, "GB-997", "2026-12-06: probed", "2026-12-06")
             .unwrap_or_else(|e| panic!("plan_note failed: {e}"));
         assert_eq!(appended_note(&change.after()), "2026-12-06: probed");
@@ -635,7 +549,7 @@ mod tests {
 
     #[test]
     fn repair_removes_one_prefix_from_a_doubled_row_and_nothing_else() {
-        let dir = TempVault::new("repair");
+        let dir = vault("repair");
         let backlog = dir.0.join("governance/backlog.md");
         fs::write(&backlog, DAMAGED).ok();
 
@@ -661,7 +575,7 @@ mod tests {
 
     #[test]
     fn a_row_whose_date_is_single_is_untouched() {
-        let dir = TempVault::new("single");
+        let dir = vault("single");
         fs::write(
             dir.0.join("governance/backlog.md"),
             "| ID | Item | Ref | Sev | State | Notes |\n\
@@ -676,7 +590,7 @@ mod tests {
 
     #[test]
     fn planning_the_repair_reports_the_rows_but_writes_nothing() {
-        let dir = TempVault::new("dry");
+        let dir = vault("dry");
         let backlog = dir.0.join("governance/backlog.md");
         fs::write(&backlog, DAMAGED).ok();
         // What `--dry-run` counts is the plan itself: one row, one prefix.
@@ -689,7 +603,7 @@ mod tests {
 
     #[test]
     fn appends_to_notes_column_when_present() {
-        let dir = TempVault::new("notes");
+        let dir = vault("notes");
         let backlog = dir.0.join("governance/backlog.md");
         let initial = "\
 | ID | Item | Ref | Sev | State | Acceptance | Notes |\n\
@@ -708,7 +622,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_note_or_missing_id() {
-        let dir = TempVault::new("reject");
+        let dir = vault("reject");
         fs::write(
             dir.0.join("governance/backlog.md"),
             "| ID | Item | Ref | Sev | State |\n| --- | --- | --- | --- | --- |\n",

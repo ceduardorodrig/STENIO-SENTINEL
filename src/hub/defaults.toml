@@ -72,6 +72,11 @@ max_age_secs = 93600
 # pr-diff`) for its exact head. A receipt that exists is always judged, required or not.
 require_diff_review = false
 
+[review]
+# A row handed back as `done` and not closed within this window is reported by `hub status` as
+# `review_overdue`: it is final for a claim and open for the receipt of any worker.
+max_unclosed_secs = 172800
+
 # Read-only commands that report account limits. Stenio never reads key files.
 [[quota.source]]
 account = "anthropic"

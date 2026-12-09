@@ -1015,6 +1015,9 @@ fn the_approval_page_accepts_only_a_signed_answer() -> Outcome {
 
     f.enroll(false, "")?;
     let page = page(&f)?;
+    // One instant for the whole test: the per-minute budget must not roll in the middle of the
+    // flood below, or the count of refused attempts depends on how slow the machine is.
+    page.pin_clock(now_ms());
     assert_eq!(page.enroll(&good).status, StatusCode::OK);
     let ask = json!({"act": QUOTA, "account": "a", "for_secs": 60,
         "reason": "<script>alert('x')</script>"});
