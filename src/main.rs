@@ -2308,6 +2308,13 @@ fn main() -> Result<()> {
         std::process::exit(backlog::ghost::run_cli(&rest))
     }
     if argv.get(1).map(String::as_str) == Some("backlog")
+        && argv.get(2).map(String::as_str) == Some("covers")
+    {
+        let mut rest = vec!["stenio backlog covers".to_string()];
+        rest.extend_from_slice(&argv[3..]);
+        std::process::exit(backlog::covers::run_cli(&rest))
+    }
+    if argv.get(1).map(String::as_str) == Some("backlog")
         && let Some(command @ ("verify" | "adopt")) = argv.get(2).map(String::as_str)
     {
         let mut rest = vec![format!("stenio backlog {command}")];

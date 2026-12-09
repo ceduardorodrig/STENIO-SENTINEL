@@ -38,6 +38,7 @@
 pub mod artefact;
 pub mod close;
 pub mod close_from_pr;
+pub mod covers;
 pub mod ghost;
 pub mod integrity;
 pub mod merge;
