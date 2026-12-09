@@ -12,12 +12,21 @@ use crate::rule::Severity;
 use std::path::{Path, PathBuf};
 
 mod access_log; // FRAPPE-ACCESS-LOG-SYNC-ASSERT
+mod confidential_file_alias; // FRAPPE-CONFIDENTIAL-FILE-ALIAS
 mod dead_except; // FRAPPE-DEAD-EXCEPT
 mod declared; // FRAPPE-DOCTYPE-DECLARED-EVERYWHERE
+mod file_guard_download; // FRAPPE-FILE-GUARD-DOWNLOAD-PATH
+mod llm_gateway; // FRAPPE-LLM-SINGLE-GATEWAY
+mod mandatory_server_filled; // MIRACENA-MANDATORY-SERVER-FILLED
 mod masked_literal; // TEST-NO-MASKED-LITERAL
+mod notification_actionable; // FRAPPE-NOTIFICATION-NOT-ACTIONABLE
+mod patch_mention; // FRAPPE-PATCH-MENTIONED
 mod patch_order; // FRAPPE-PATCH-ORDER-DEPENDENCY
+mod perm_hook_falsy; // FRAPPE-PERM-HOOK-FALSY
 mod privacy_lists; // FRAPPE-PRIVACY-LIST-NAMES-EXIST
+mod ruff_target; // RUFF-FORMAT-PEP758
 mod rules_stale; // MIRACENA-DOCTYPE-NO-RULES
+mod settings_drift; // FRAPPE-SETTINGS-DRIFT
 mod sidebar_lists; // FRAPPE-SIDEBAR-ALLOWLIST-PARITY
 mod test_cleanup; // FRAPPE-TEST-CLEANUP-DEFERRED
 mod test_verdict; // FRAPPE-TEST-VERDICT
@@ -33,10 +42,19 @@ pub(crate) static ITEMS: &[&Item] = &[
     &access_log::ITEM,
     &dead_except::ITEM,
     &declared::ITEM,
+    &mandatory_server_filled::ITEM,
+    &llm_gateway::ITEM,
+    &confidential_file_alias::ITEM,
+    &file_guard_download::ITEM,
     &masked_literal::ITEM,
+    &notification_actionable::ITEM,
+    &patch_mention::ITEM,
     &patch_order::ITEM,
+    &perm_hook_falsy::ITEM,
     &privacy_lists::ITEM,
+    &ruff_target::ITEM,
     &rules_stale::ITEM,
+    &settings_drift::ITEM,
     &sidebar_lists::ITEM,
     &test_cleanup::ITEM,
     &test_verdict::ITEM,
@@ -89,23 +107,7 @@ fn hit(item: &Item, path: &str, line: usize, snippet: &str, message: String) -> 
 /// given), `[frappe] rehearsal_file`, then the two documented repository positions — never a
 /// discovery walk outside the tree.
 fn rehearsal_script(c: &Ctx) -> Option<PathBuf> {
-    let configured = std::env::var("STENIO_FRAPPE_REHEARSAL")
-        .ok()
-        .into_iter()
-        .chain(c.cfg.rehearsal_file.clone());
-    let mut candidates: Vec<PathBuf> = configured
-        .map(|f| {
-            let p = Path::new(&f);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                c.root.join(p)
-            }
-        })
-        .collect();
-    candidates.push(c.root.join("scripts/rehearse.sh"));
-    candidates.push(c.root.join("compose/frappe/scripts/rehearse.sh"));
-    candidates.into_iter().find(|p| p.is_file())
+    super::rehearsal_script_in(c, false)
 }
 
 /// Names of the modules the rehearsal of THIS tree iterates, or `None` when this tree has no

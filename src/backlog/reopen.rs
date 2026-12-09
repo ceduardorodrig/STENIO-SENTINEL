@@ -14,6 +14,15 @@
 //! the refusal names what the caller can do — and it is the only reason a reopen may be refused
 //! besides a malformed or absent row.
 //!
+//! **Only a replay receipt may refuse (GB-776).** A receipt is judged by what its command can
+//! prove: a test run, a probe, a `--explain` or a `gate` check exercises the acceptance, so it is
+//! a `replay` and its exit 0 holds the close shut. A command that only looks up a commit, a pull
+//! request or an id in prose is a `citation` (`git log --grep`, `git show`, `gh pr view`): it
+//! exits 0 whether or not the acceptance holds, so it never runs and never refuses. The row comes
+//! back, and both the archive note and the ledger event state `citation receipt: <command> proved
+//! nothing about the acceptance`, because a reopen that hides why it was allowed repeats the lie
+//! the close told.
+//!
 //! The write is all-or-nothing and merged by row id (`merge::write_plan`): the active queue is
 //! written before the archive, so an interrupted run leaves the id in both files (drift, which is
 //! visible) and never a tombstone with no live row (a lost row). `--why` is mandatory: the
@@ -55,6 +64,8 @@ pub struct Evidence {
     pub exit: Option<i32>,
     /// The tail of what it printed.
     pub output: String,
+    /// What the receipt's command can prove: `replay`, `citation`, or `none` for no receipt.
+    pub class: String,
 }
 
 /// What one re-run of a receipt produced.
@@ -297,7 +308,19 @@ pub fn plan(
         // The archived row stays as the history: it keeps its closing date and gains the fact
         // that it was reopened, and its id cell stops claiming the id the active row owns again.
         let mut tombstone = row.clone();
-        tombstone[item_col] = format!("{} Reopened {date}: {why}.", row[item_col].trim_end());
+        let mut said = format!("{} Reopened {date}: {why}.", row[item_col].trim_end());
+        // A reopen on a citation says what the receipt proved, so the file keeps the correction
+        // and not only the fact (GB-776).
+        if let Some(cited) = evidence
+            .get(&id)
+            .filter(|e| e.class == crate::hub::receipt::Class::Citation.as_str())
+        {
+            said = format!(
+                "{said} Citation receipt: `{}` proved nothing about the acceptance.",
+                cited.command
+            );
+        }
+        tombstone[item_col] = said;
         tombstone[id_col] = format!("{} (reopened)", row[id_col]);
         let archived_line = f.read.archive_lines[at].clone();
         f.read.archive_lines[at] = format!("| {} |", tombstone.join(" | "));
@@ -415,21 +438,8 @@ pub fn run_command(command: &[String], dir: &Path) -> Result<Run, String> {
     })
 }
 
-/// The receipt's command as one line, for a record or a refusal.
-fn command_line(receipt: &Value) -> Vec<String> {
-    receipt["command"]
-        .as_array()
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Judges one receipt: `Err` when its proof still holds, `Ok` with the evidence when it does not.
+/// Judges one receipt: `Err` when a replay still passes, `Ok` with the evidence when it does not,
+/// or when the receipt is a citation, which proves nothing about the acceptance (GB-776).
 fn judge(
     id: &str,
     receipt: Option<&Value>,
@@ -438,18 +448,20 @@ fn judge(
     let Some(receipt) = receipt else {
         return Ok(Evidence {
             command: "(no receipt)".to_string(),
-            exit: None,
+            class: "none".to_string(),
             output: "no replay receipt in the ledger: the note is the only proof".to_string(),
             ..Evidence::default()
         });
     };
-    let command = command_line(receipt);
+    let command = crate::hub::receipt::command_of(receipt);
     let shown = command.join(" ");
+    let class = crate::hub::receipt::class_of(receipt);
     let before = receipt["exit"].as_i64().map(|exit| exit as i32);
     if receipt["stage"] == json!(crate::hub::receipt::PR_DIFF) {
         return Ok(Evidence {
             command: shown,
             exit: before,
+            class: class.as_str().to_string(),
             output: "a blind diff review: not re-runnable from this tree".to_string(),
             ..Evidence::default()
         });
@@ -457,8 +469,19 @@ fn judge(
     if command.is_empty() {
         return Ok(Evidence {
             command: "(no command)".to_string(),
-            exit: None,
+            class: class.as_str().to_string(),
             output: "the receipt names no command".to_string(),
+            ..Evidence::default()
+        });
+    }
+    // A citation is a lookup: `git log --grep=<id>` exits 0 for the right commit and for the wrong
+    // one alike. Running it again would prove nothing, so it does not run and it cannot refuse —
+    // the record keeps the fact that it proved nothing (GB-776).
+    if !class.blocks() {
+        return Ok(Evidence {
+            command: shown.clone(),
+            class: class.as_str().to_string(),
+            output: format!("citation receipt: {shown} proved nothing about the acceptance"),
             ..Evidence::default()
         });
     }
@@ -471,6 +494,7 @@ fn judge(
         return Ok(Evidence {
             command: shown,
             exit: before,
+            class: class.as_str().to_string(),
             output: format!(
                 "the tree {} of the receipt is not on this host",
                 dir.display()
@@ -493,6 +517,7 @@ fn judge(
     Ok(Evidence {
         command: shown,
         exit: Some(result.exit),
+        class: class.as_str().to_string(),
         output: result.output,
         ..Evidence::default()
     })
@@ -521,9 +546,13 @@ pub fn proofs(
     about = "Move a row the archive holds back to backlog.md, keeping the archive's history",
     after_help = "The row returns with its text intact and State: open; its id returns to the \
                   `pending:` list of the document its Ref names. The archived row keeps its \
-                  closing date and gains `Reopened <date>: <why>`. A close whose receipt still \
-                  passes is not reopened: the command is re-run on the current tree and the \
-                  refusal names it. Batch file: one row per line, ID or ID<TAB>why."
+                  closing date and gains `Reopened <date>: <why>`. Only a REPLAY receipt (a test \
+                  run, a probe, a `--explain`, a `gate` check) can refuse: it is re-run on the \
+                  current tree and an exit 0 refuses the batch naming the command. A CITATION \
+                  receipt (`git log --grep`, `git show`, `gh pr view`, `rg` for an id) proves \
+                  nothing about the acceptance, so it never blocks: the row comes back and the \
+                  record says `citation receipt: <command> proved nothing about the acceptance`. \
+                  Batch file: one row per line, ID or ID<TAB>why."
 )]
 struct ReopenArgs {
     /// Ids to reopen, e.g. GB-184 GB-229
@@ -611,7 +640,7 @@ fn payload(root: &Path, date: &str, worker: Option<&str>, plan: &Plan) -> Value 
         .iter()
         .map(|(id, e)| {
             json!({"id": id, "why": e.why, "command": e.command, "exit": e.exit,
-                "output": e.output})
+                "class": e.class, "output": e.output})
         })
         .collect();
     json!({
@@ -694,13 +723,17 @@ fn run(argv: &[String]) -> Result<i32, i32> {
             .find(|(row, _)| row == id)
             .map(|(_, e)| e.clone())
             .unwrap_or_default();
-        let how = evidence.exit.map_or_else(
-            || "did not run here".to_string(),
-            |exit| format!("exited {exit}"),
-        );
+        let how = match (evidence.class.as_str(), evidence.exit) {
+            ("citation" | "none", _) => "proved nothing about the acceptance".to_string(),
+            (_, Some(exit)) => format!("exited {exit}"),
+            _ => "did not run here".to_string(),
+        };
         vec![
             format!("  why: {}", evidence.why),
-            format!("  disproving: `{}` {how}", evidence.command),
+            format!(
+                "  receipt: {} — `{}` {how}",
+                evidence.class, evidence.command
+            ),
         ]
     });
     if !a.dry_run {
@@ -837,9 +870,10 @@ mod tests {
                     id.to_string(),
                     Evidence {
                         why: "why".to_string(),
-                        command: "rg -n needle".to_string(),
+                        command: "cargo test".to_string(),
                         exit: Some(1),
                         output: "no matches".to_string(),
+                        class: "replay".to_string(),
                     },
                 )
             })
@@ -950,9 +984,9 @@ mod tests {
     }
 
     #[test]
-    fn a_row_whose_proof_still_passes_is_refused_naming_the_command() {
+    fn a_replay_that_still_passes_is_refused_naming_the_command() {
         let receipt = json!({
-            "command": ["rg", "-n", "needle", "src"],
+            "command": ["cargo", "test", "--bin", "stenio"],
             "clone": std::env::temp_dir().display().to_string(),
             "exit": 0, "authoritative": true,
         });
@@ -960,7 +994,7 @@ mod tests {
         let passing = |_: &[String], _: &Path| {
             Ok(Run {
                 exit: 0,
-                output: "src/a.rs:1:needle".to_string(),
+                output: "test result: ok. 579 passed".to_string(),
             })
         };
         let err = proofs(&[item("GB-184", "cited a commit")], fetch, passing)
@@ -969,23 +1003,90 @@ mod tests {
         assert!(err.contains("proof_holds"), "{err}");
         assert!(err.contains("GB-184"), "{err}");
         assert!(
-            err.contains("rg -n needle src"),
+            err.contains("cargo test --bin stenio"),
             "the refusal names the command: {err}"
         );
         assert!(err.contains("exited 0"), "{err}");
 
-        // The same receipt whose command now fails does not refuse: it becomes the evidence.
+        // The same replay whose command now fails does not refuse: it becomes the evidence.
         let failing = |_: &[String], _: &Path| {
             Ok(Run {
                 exit: 1,
-                output: "no matches".to_string(),
+                output: "test result: FAILED. 1 failed".to_string(),
             })
         };
         let Ok(found) = proofs(&[item("GB-184", "cited a commit")], fetch, failing) else {
-            panic!("a failing proof must not refuse");
+            panic!("a failing replay must not refuse");
         };
         assert_eq!(found["GB-184"].exit, Some(1));
-        assert_eq!(found["GB-184"].output, "no matches");
+        assert_eq!(found["GB-184"].output, "test result: FAILED. 1 failed");
+        assert_eq!(found["GB-184"].class, "replay");
+    }
+
+    #[test]
+    fn a_citation_receipt_never_blocks_a_reopen_and_says_it_proved_nothing() {
+        // Yesterday's false closes carried exactly this: a lookup that exits 0 either way.
+        let receipt = json!({
+            "command": ["git", "log", "--grep=GB-132", "--oneline"],
+            "clone": std::env::temp_dir().display().to_string(),
+            "exit": 0, "authoritative": true,
+        });
+        let fetch = |_: &str| Ok(Some(receipt.clone()));
+        let ran = std::cell::Cell::new(false);
+        let watched = |_: &[String], _: &Path| {
+            ran.set(true);
+            Ok(Run {
+                exit: 0,
+                output: "abc123 the commit".to_string(),
+            })
+        };
+        let Ok(found) = proofs(
+            &[item("GB-132", "the commit touches another file")],
+            fetch,
+            watched,
+        ) else {
+            panic!("a citation must not refuse");
+        };
+        assert!(
+            !ran.get(),
+            "a citation is not re-run: its exit says nothing about the acceptance"
+        );
+        assert_eq!(found["GB-132"].class, "citation");
+        assert_eq!(
+            found["GB-132"].output,
+            "citation receipt: git log --grep=GB-132 --oneline proved nothing about the acceptance"
+        );
+
+        // And the row comes back, with the correction written beside it in the archive.
+        let v = Vault::new(
+            "citation",
+            "",
+            &closed("GB-132", "the cited commit", "2026-11-02"),
+            "",
+        );
+        let Ok(p) = plan(
+            v.root(),
+            &[item("GB-132", "the commit touches another file")],
+            "2026-12-06",
+            &found,
+        ) else {
+            panic!("plan refused a citation reopen");
+        };
+        assert!(apply(&p).is_ok());
+        let active = v.read("governance/backlog.md");
+        assert!(
+            active.contains("| **GB-132** | the cited commit |"),
+            "{active}"
+        );
+        let archive = v.read("governance/backlog-archive.md");
+        assert!(
+            archive.contains(
+                "Citation receipt: `git log --grep=GB-132 --oneline` proved nothing about the \
+                 acceptance."
+            ),
+            "the archive keeps the correction: {archive}"
+        );
+        assert!(v.findings().is_empty(), "the tombstone keeps drift silent");
     }
 
     #[test]
@@ -1105,7 +1206,8 @@ mod tests {
         let payload: Value = serde_json::from_str(&event.payload).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(payload["date"], "2026-12-06");
         assert_eq!(payload["rows"][0]["id"], "GB-001");
-        assert_eq!(payload["rows"][0]["command"], "rg -n needle");
+        assert_eq!(payload["rows"][0]["command"], "cargo test");
+        assert_eq!(payload["rows"][0]["class"], "replay");
         assert_eq!(payload["rows"][0]["exit"], 1);
         assert_eq!(payload["rows"][0]["output"], "no matches");
     }

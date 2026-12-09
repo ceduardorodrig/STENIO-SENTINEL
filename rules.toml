@@ -1,0 +1,34 @@
+# Runtime rule file: pattern-shaped built-in rules that no longer need a rebuild.
+# Search order at run time: $STENIO_RULES_FILE, then $XDG_CONFIG_HOME/stenio/rules.toml
+# (~/.config/stenio/rules.toml), then the copy embedded in the binary. A file that exists and does
+# not parse refuses the run (GB-790); the embedded copy stands in only when no file exists.
+
+[[rules]]
+id = "SEC-EXCEPT"
+tags = ["sec"]
+severity = "warning"
+message = "Prohibited Bare Except"
+description = "Except blocks must catch specific Exception types (avoid 'except:')."
+pattern = '''(?m)^\s*except\s*:'''
+extensions = ["py"]
+suggestion = "Specify the exception class (e.g. 'except Exception as err:' or specific error type)."
+
+[[rules]]
+id = "FRONT-LOGS"
+tags = ["frontend"]
+severity = "warning"
+message = "Residual Frontend Debug Logs"
+description = "Remove debugging console.log/console.debug before committing to production."
+pattern = '''(?m)^\s*console\.(log|debug)\('''
+extensions = ["ts", "tsx"]
+suggestion = "Remove console.log/debug or wrap in a development environment check."
+
+[[rules]]
+id = "INFRA-WS-BUFFERING"
+tags = ["infra"]
+severity = "warning"
+message = "Nginx WebSocket Buffering"
+description = "Nginx WebSocket proxy locations must specify 'proxy_buffering off' for real-time streaming."
+pattern = '''proxy_pass\s+http://[^;]+;\s*#\s*ws'''
+extensions = ["conf", "j2"]
+suggestion = "Add 'proxy_buffering off;' and 'proxy_cache off;' to the WebSocket proxy configuration."

@@ -27,11 +27,16 @@ use super::resource::{self, Resource};
 use super::signers::Trust;
 use super::store::{NewEvent, Store, append, meta, next_counter, set_meta};
 use super::{
-    HubError, HubResult, audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt, spec, view,
+    HubError, HubResult, audit, gate_audit, guard, hooks, iso, ledger, mcp, now_ms, quota, receipt,
+    spec, view,
 };
+use crate::backlog::drift;
 
 /// How long the queue write claim of one engine write lasts if its end never arrives.
 const WRITE_LEASE_MS: i64 = 120_000;
+
+/// The most events one wave may record: a queue has hundreds of rows, never thousands.
+const MAX_WAVE_EVENTS: usize = 500;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +298,47 @@ fn guard_begin(store: &mut Store, writer: &str, prefixes: &[String]) -> HubResul
     })
 }
 
+/// The per-row and batch events of a wave, sent by the engine that measured and named them: the
+/// ledger stores them and decides nothing (backlog-method.md section 6). Any other kind is refused,
+/// so this operation cannot write receipts, claims questions or grants through the back door.
+fn wave_events(store: &mut Store, worker: &str, args: &Map<String, Value>) -> HubResult<Value> {
+    let events = args
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if events.len() > MAX_WAVE_EVENTS {
+        return Err(HubError::Usage(format!(
+            "a wave records at most {MAX_WAVE_EVENTS} events"
+        )));
+    }
+    let count = events.len();
+    store.write(|tx| {
+        for event in &events {
+            let kind = match event["kind"].as_str().unwrap_or_default() {
+                "backlog_row" => "backlog_row",
+                "backlog_wave" => "backlog_wave",
+                other => {
+                    return Err(HubError::Usage(format!(
+                        "{other} is not a wave event (backlog_row or backlog_wave)"
+                    )));
+                }
+            };
+            append(
+                tx,
+                NewEvent {
+                    worker,
+                    run: None,
+                    kind,
+                    resource: event["resource"].as_str().unwrap_or_default(),
+                    payload: event["payload"].clone(),
+                },
+            )?;
+        }
+        Ok(json!({"ok": true, "events": count}))
+    })
+}
+
 /// After the write: ends the claims that `guard_begin` took and records what changed.
 fn guard_end(
     store: &mut Store,
@@ -388,6 +434,11 @@ pub fn dispatch_with_trust(
                 args.get("written").filter(|v| !v.is_null()),
             );
         }
+        "wave_events" => {
+            let worker = required(&args, "worker")?;
+            own_worker(&mut store, client, &worker)?;
+            return wave_events(&mut store, &worker, &args);
+        }
         "queue_history" => {
             return store.read(|c| Ok(json!({"ok": true, "events": guard::recorded_writes(c)?})));
         }
@@ -396,6 +447,11 @@ pub fn dispatch_with_trust(
                 Ok(json!({"ok": true,
                     "events": crate::backlog::outside::records(c)?}))
             });
+        }
+        // The facts `stenio backlog drift` compares with the queue files of the client. Read-only
+        // and computed on the ledger that holds them, so a client never needs the database file.
+        "queue_drift" => {
+            return store.read(|c| Ok(json!({"ok": true, "facts": drift::facts(c)?.to_json()})));
         }
         "queue_check" => {
             ledger::sweep_now(&mut store)?;
@@ -532,6 +588,7 @@ pub fn dispatch_with_trust(
             return Ok(json!({"ok": true}));
         }
         "receipt_latest" => return receipt::latest_of(&mut store, &required(&args, "row")?),
+        "receipt_find" => return receipt::find_reuse(&mut store, &required(&args, "cited")?),
         "pr_receipt_put" => {
             let (worker, payload) = receipt_payload(&mut store, client, &args)?;
             let pr = args
@@ -567,7 +624,13 @@ pub fn dispatch_with_trust(
                 .read(|c| ledger::claims(c, "WHERE released IS NULL AND resource = ?1", [&name]))?;
             let now = now_ms();
             let holder = live.iter().find(|c| c.live(now)).map(|c| c.holder.clone());
-            return Ok(json!({"ok": true, "holder": holder}));
+            // A row handed back as `done` answers with the hand-back it waits under: a worker
+            // that does not hold it may still record the receipt that reviews it.
+            let review = match name.strip_prefix("row:") {
+                Some(row) => store.read(|c| ledger::review_basis(c, row))?,
+                None => None,
+            };
+            return Ok(json!({"ok": true, "holder": holder, "review": review}));
         }
         "quota_need" => {
             let worker = required(&args, "worker")?;
@@ -683,6 +746,11 @@ pub fn dispatch_with_trust(
                 args.insert("client".to_string(), json!(client.name));
             }
             return grant::operate(&mut store, op, &args);
+        }
+        "gate_audit_forward" => return gate_audit::forward_op(&mut store, client, &args),
+        "gate_audit_stream" => {
+            let since = args.get("since_ms").and_then(Value::as_i64).unwrap_or(0);
+            return gate_audit::stream_op(&mut store, since);
         }
         "audit" => {
             let final_only = args.get("require_final") == Some(&json!(true));

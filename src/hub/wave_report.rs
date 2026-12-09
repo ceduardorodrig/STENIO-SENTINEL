@@ -605,11 +605,10 @@ mod tests {
         }
     }
 
-    /// 3 children, 2 close writes closing 3 rows with live receipts, 5 opening writes: C=3, O=5,
-    /// net -2, verdict `moved`. The two close writes are the "2 closes"; the batch closes 2 rows.
-    #[test]
-    fn two_closes_and_five_openings_move_the_queue_by_minus_two() -> HubResult<()> {
-        let mut f = fixture("net");
+    /// A fixture with one note committed to its tree, its receipt, and `coord`'s first two
+    /// children already joined: the start every wave test shares.
+    fn seeded(label: &str) -> HubResult<(Fixture, i64, Value)> {
+        let mut f = fixture(label);
         let at = now_ms();
         let tree = f.dir.join("tree");
         std::fs::create_dir_all(&tree).expect("tree");
@@ -618,6 +617,17 @@ mod tests {
         f.store.write(|tx| {
             child(tx, "c1", "coord", at)?;
             child(tx, "c2", "coord", at + 1)?;
+            Ok(())
+        })?;
+        Ok((f, at, receipt))
+    }
+
+    /// 3 children, 2 close writes closing 3 rows with live receipts, 5 opening writes: C=3, O=5,
+    /// net -2, verdict `moved`. The two close writes are the "2 closes"; the batch closes 2 rows.
+    #[test]
+    fn two_closes_and_five_openings_move_the_queue_by_minus_two() -> HubResult<()> {
+        let (mut f, at, receipt) = seeded("net")?;
+        f.store.write(|tx| {
             child(tx, "c3", "coord", at + 2)?;
             for (row, worker) in [("GB-1", "c1"), ("GB-2", "c1"), ("GB-3", "c2")] {
                 claim(tx, row, worker, "run-1", at + 10, None)?;
@@ -656,15 +666,8 @@ mod tests {
     /// complete.
     #[test]
     fn a_child_that_produced_nothing_is_named() -> HubResult<()> {
-        let mut f = fixture("silent");
-        let at = now_ms();
-        let tree = f.dir.join("tree");
-        std::fs::create_dir_all(&tree).expect("tree");
-        std::fs::write(tree.join("note.md"), "one\n").expect("note");
-        let receipt = content(&tree);
+        let (mut f, at, receipt) = seeded("silent")?;
         f.store.write(|tx| {
-            child(tx, "c1", "coord", at)?;
-            child(tx, "c2", "coord", at + 1)?;
             claim(tx, "GB-1", "c1", "run-1", at + 10, None)?;
             handback(tx, "GB-1", "c1", "run-1", "done", at + 20)?;
             receipt_of(tx, "GB-1", "c1", receipt)?;

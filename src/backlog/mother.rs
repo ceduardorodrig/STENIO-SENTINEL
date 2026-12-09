@@ -176,17 +176,76 @@ fn field(header: &[String], row: &[String], names: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+/// The verdict on one mother and every kid that named it: the line to print, or the refusal that
+/// stops the batch. `discarding` holds the ids this batch discards, because a row cannot absorb
+/// another in the same breath it is discarded.
+fn judge_mother(
+    root: &Path,
+    mother: &str,
+    kids: &[String],
+    discarding: &[String],
+) -> Result<String, String> {
+    let kids = kids.join(", ");
+    if discarding.iter().any(|i| i.eq_ignore_ascii_case(mother)) {
+        return Err(format!(
+            "mother_discarded: {mother} is discarded in this same batch, so it cannot absorb {kids}; nothing written"
+        ));
+    }
+    match resolve(root, mother)? {
+        Found::Open { class, file } => {
+            if let Some(c) = class
+                && !ABSORBENT.contains(&c)
+            {
+                return Err(format!(
+                    "mother_class: {mother} declares class {c}; only D (defect), R (rule) and J (already done) can absorb another row (governance/backlog-method.md section 6); nothing written"
+                ));
+            }
+            let class = class
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "not declared, D/R/J required".to_string());
+            Ok(format!(
+                "mother {mother}: open in {file}, class {class} — checked that {mother} exists and is open for {kids}; whether it covers them is a human judgement"
+            ))
+        }
+        Found::Archived { state, date, file } => {
+            let when = if date.is_empty() {
+                String::new()
+            } else {
+                format!(" on {date}")
+            };
+            let code = if state.contains("discarded") {
+                "mother_discarded"
+            } else {
+                "mother_closed"
+            };
+            Err(format!(
+                "{code}: {mother} is archived in {file} as {state}{when}, so it cannot absorb {kids}; name the open row that does, or discard {kids} without a mother id; nothing written"
+            ))
+        }
+        Found::Missing => Err(format!(
+            "mother_missing: {mother} (named by {kids}) is in neither {BACKLOG_REL} nor {ARCHIVE_REL} of a queue under {}; a discard names the open row that absorbs it, so that id has to resolve; nothing written",
+            root.display()
+        )),
+    }
+}
+
 /// Refuses a batch whose discarded note names a mother that cannot absorb it, and returns one line
 /// per mother the batch did check (printed by the command, dry run included).
 pub fn check(root: &Path, items: &[CloseItem]) -> Result<Vec<String>, String> {
     let mut mothers: Vec<(String, Vec<String>)> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
-    let discarded: Vec<&CloseItem> = items.iter().filter(|i| i.state == "discarded").collect();
-    for item in &discarded {
+    let discarding: Vec<String> = items
+        .iter()
+        .filter(|i| i.state == "discarded")
+        .map(|i| i.id.trim().to_uppercase())
+        .collect();
+    for item in items.iter().filter(|i| i.state == "discarded") {
         let id = item.id.trim().to_uppercase();
         let Some(mother) = named_mother(&item.note, &id) else {
             continue;
         };
+        // The note may spell the mother short; the queue row is the padded one.
+        let mother = super::ids::canonical(&mother).unwrap_or(mother);
         for extra in other_ids(&item.note, &id, &mother) {
             lines.push(format!(
                 "{id}: the note also names {extra}; only the first id is the mother and only it is resolved"
@@ -199,54 +258,29 @@ pub fn check(root: &Path, items: &[CloseItem]) -> Result<Vec<String>, String> {
     }
     let mut checked = Vec::new();
     for (mother, kids) in mothers {
-        let kids = kids.join(", ");
-        if discarded
-            .iter()
-            .any(|i| i.id.trim().eq_ignore_ascii_case(&mother))
-        {
-            return Err(format!(
-                "mother_discarded: {mother} is discarded in this same batch, so it cannot absorb {kids}; nothing written"
-            ));
-        }
-        match resolve(root, &mother)? {
-            Found::Open { class, file } => {
-                if let Some(c) = class
-                    && !ABSORBENT.contains(&c)
-                {
-                    return Err(format!(
-                        "mother_class: {mother} declares class {c}; only D (defect), R (rule) and J (already done) can absorb another row (governance/backlog-method.md section 6); nothing written"
-                    ));
-                }
-                let class = class
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "not declared, D/R/J required".to_string());
-                checked.push(format!(
-                    "mother {mother}: open in {file}, class {class} — checked that {mother} exists and is open for {kids}; whether it covers them is a human judgement"
-                ));
-            }
-            Found::Archived { state, date, file } => {
-                let when = if date.is_empty() {
-                    String::new()
-                } else {
-                    format!(" on {date}")
-                };
-                let code = if state.contains("discarded") {
-                    "mother_discarded"
-                } else {
-                    "mother_closed"
-                };
-                return Err(format!(
-                    "{code}: {mother} is archived in {file} as {state}{when}, so it cannot absorb {kids}; name the open row that does, or discard {kids} without a mother id; nothing written"
-                ));
-            }
-            Found::Missing => {
-                return Err(format!(
-                    "mother_missing: {mother} (named by {kids}) is in neither {BACKLOG_REL} nor {ARCHIVE_REL} of a queue under {}; a discard names the open row that absorbs it, so that id has to resolve; nothing written",
-                    root.display()
-                ));
-            }
-        }
+        checked.push(judge_mother(root, &mother, &kids, &discarding)?);
     }
     lines.extend(checked);
+    Ok(lines)
+}
+
+/// The mother check of one row, for a wave: the same verdict [`check`] reaches for it inside the
+/// batch, reached on its own, so a bad mother costs one row instead of the whole file.
+pub fn check_one(
+    root: &Path,
+    item: &CloseItem,
+    discarding: &[String],
+) -> Result<Vec<String>, String> {
+    let id = item.id.trim().to_uppercase();
+    let mut lines = Vec::new();
+    let Some(mother) = named_mother(&item.note, &id) else {
+        return Ok(lines);
+    };
+    for extra in other_ids(&item.note, &id, &mother) {
+        lines.push(format!(
+            "{id}: the note also names {extra}; only the first id is the mother and only it is resolved"
+        ));
+    }
+    lines.push(judge_mother(root, &mother, &[id], discarding)?);
     Ok(lines)
 }

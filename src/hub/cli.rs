@@ -160,6 +160,20 @@ pub struct ReceiptArgs {
     row: Option<String>,
     #[arg(
         long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help = "tree: rows that share this one proof, e.g. GB-1,GB-2 (one fingerprint, N receipts)"
+    )]
+    rows: Vec<String>,
+    #[arg(
+        long,
+        value_name = "SHA",
+        help = "Tree: cite an already-recorded receipt (its output_sha256 or the row it proves) \
+                instead of re-running the command"
+    )]
+    reuse: Option<String>,
+    #[arg(
+        long,
         help = "Tree the command runs in: a Git checkout or a plain directory"
     )]
     tree: Option<PathBuf>,
@@ -202,7 +216,7 @@ pub struct ReceiptArgs {
         help = "Directory the command runs in (default: --tree), e.g. the repo root"
     )]
     cwd: Option<PathBuf>,
-    #[arg(last = true, required = true)]
+    #[arg(last = true)]
     command: Vec<String>,
 }
 
@@ -675,8 +689,16 @@ fn record_receipt(
     worker: &str,
     a: &ReceiptArgs,
 ) -> HubResult<Value> {
+    if let Some(cited) = a.reuse.as_deref() {
+        return record_reuse(book, worker, a, cited);
+    }
     match a.stage.as_str() {
         "pr-diff" => {
+            if !a.rows.is_empty() {
+                return Err(HubError::Usage(
+                    "--rows is for tree/spec receipts, not for a pull request review".into(),
+                ));
+            }
             let repo = a
                 .repo
                 .as_deref()
@@ -696,13 +718,42 @@ fn record_receipt(
             )
         }
         other => {
+            let stage_arg = if other == "tree" { None } else { Some(other) };
+            if !a.rows.is_empty() {
+                if a.row.is_some() {
+                    return Err(HubError::Usage(
+                        "--row and --rows are exclusive: name one row, or the rows that share a proof"
+                            .into(),
+                    ));
+                }
+                let tree = a.tree.as_deref().ok_or_else(|| {
+                    HubError::Usage("--tree is required for tree/spec receipts".into())
+                })?;
+                return receipt::run_rows(
+                    book,
+                    worker,
+                    &a.rows,
+                    &receipt::Proof {
+                        dir: tree,
+                        command: &a.command,
+                        stage: stage_arg,
+                        verdict: a.verdict.as_deref(),
+                        spec: a.spec.as_deref(),
+                        anchor: &receipt::Anchor {
+                            commit: a.commit.clone(),
+                            ci_run: a.ci_run.clone(),
+                            paths: a.paths.clone(),
+                            cwd: a.cwd.clone(),
+                        },
+                    },
+                );
+            }
             let row = a.row.as_deref().ok_or_else(|| {
                 HubError::Usage("--row is required for tree/spec receipts".into())
             })?;
             let tree = a.tree.as_deref().ok_or_else(|| {
                 HubError::Usage("--tree is required for tree/spec receipts".into())
             })?;
-            let stage_arg = if other == "tree" { None } else { Some(other) };
             receipt::run(
                 book,
                 worker,
@@ -723,6 +774,51 @@ fn record_receipt(
             )
         }
     }
+}
+
+/// `hub receipt --reuse`: file a receipt for a row that cites an already-recorded run instead of
+/// running its command again. Every argument that would describe a run here is a usage error, so
+/// the citation cannot quietly mean two different things.
+fn record_reuse(
+    book: &mut receipt::Ledger<'_>,
+    worker: &str,
+    a: &ReceiptArgs,
+    cited: &str,
+) -> HubResult<Value> {
+    if a.stage.as_str() != "tree" {
+        return Err(HubError::Usage(format!(
+            "--reuse records a tree receipt; --stage {} cannot reuse one",
+            a.stage
+        )));
+    }
+    if !a.command.is_empty() {
+        return Err(HubError::Usage(
+            "--reuse records no run of its own: give it without a command after `--`".into(),
+        ));
+    }
+    let describing_a_run = [
+        (a.commit.is_some(), "--commit"),
+        (!a.paths.is_empty(), "--paths"),
+        (a.cwd.is_some(), "--cwd"),
+        (a.spec.is_some(), "--spec"),
+        (a.ci_run.is_some(), "--ci-run"),
+        (a.verdict.is_some(), "--verdict"),
+        (!a.rows.is_empty(), "--rows"),
+    ];
+    if let Some((_, flag)) = describing_a_run.iter().find(|(present, _)| *present) {
+        return Err(HubError::Usage(format!(
+            "--reuse cannot be combined with {flag}: it records no run of its own"
+        )));
+    }
+    let row = a
+        .row
+        .as_deref()
+        .ok_or_else(|| HubError::Usage("--row is required with --reuse".into()))?;
+    let tree = a
+        .tree
+        .as_deref()
+        .ok_or_else(|| HubError::Usage("--tree is required with --reuse".into()))?;
+    receipt::reuse(book, worker, row, tree, cited)
 }
 
 /// Commands the dispatcher decides before it opens a ledger; neither executor may answer them.
@@ -789,6 +885,9 @@ fn execute(command: Cmd) -> HubResult<Value> {
             request_grant,
             grant_for,
         } => {
+            // The policy comes from the settings file: a client config in the environment is
+            // never parsed as settings, and a missing settings file is named before the forge.
+            Config::check_for_merge()?;
             let options = merge::Options {
                 require_review,
                 request_grant,

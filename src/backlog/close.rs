@@ -17,9 +17,10 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 
 use super::integrity::cells;
-use super::merge::{Fingerprint, Rewrite, RowOp};
+use super::merge::{Fingerprint, Rewrite, RowOp, Snapshot};
 use super::{
-    ARCHIVE_REL, BACKLOG_REL, CLOSED_STATES, Queue, extract_id, normalize_header, remove_pending,
+    ARCHIVE_REL, BACKLOG_REL, CLOSED_STATES, Queue, audit_queue, extract_id, normalize_header,
+    registry, remove_pending, resolve_queue_dir,
 };
 
 /// One row to close.
@@ -30,7 +31,16 @@ pub struct CloseItem {
     pub state: String,
     /// How it was resolved (or why it was discarded).
     pub note: String,
+    /// Who proved it, when the ledger says: the reviewer and the hand-back it reviewed.
+    pub proof: Option<String>,
+    /// The newest receipt of this row only cites a reference, so the close is `provisional`
+    /// (GB-776): the acceptance was never exercised, and the archive must not read as proven.
+    pub provisional: bool,
 }
+
+/// What a close appends when its receipt only cited a reference (GB-776). `backlog drift` counts
+/// the closes that carry it apart from the proven ones.
+pub const PROVISIONAL: &str = "[provisional: citation receipt]";
 
 /// A computed file change: the row operations, never a document to overwrite.
 #[derive(Clone, Debug)]
@@ -46,6 +56,18 @@ pub struct Change {
     pub fingerprint: Fingerprint,
 }
 
+/// One queue as the plan read it, with the row operations the write must merge.
+struct QueueFiles {
+    queue: Queue,
+    dir: PathBuf,
+    active: Snapshot,
+    active_lines: Vec<String>,
+    archive: Snapshot,
+    archive_lines: Vec<String>,
+    remove: Vec<RowOp>,
+    append: Vec<RowOp>,
+}
+
 /// What [`plan`] computed.
 #[derive(Debug)]
 pub struct Plan {
@@ -59,9 +81,6 @@ pub struct Plan {
     pub checks: Vec<String>,
     queues: Vec<(Queue, PathBuf)>,
 }
-
-// The plan reports the shared shape: rows, changes, warnings, queues and checks.
-super::queue_plan!(Plan);
 
 /// A header-led id table: header names and the line index of its last row.
 struct IdTable {
@@ -135,6 +154,20 @@ fn archive_row(
             .cloned()
     };
     let note = clean_note(&item.note);
+    // A close the ledger only let through on a citation says so in the row itself: the drift
+    // report reads this marker back and counts those closes apart from the proven ones (GB-776).
+    let marker = if item.provisional {
+        format!(" {PROVISIONAL}")
+    } else {
+        String::new()
+    };
+    let proof = item
+        .proof
+        .as_deref()
+        .map(clean_note)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(" Proof: {p}."))
+        .unwrap_or_default();
     let origin = from(&["origin", "origem"]).unwrap_or_default();
     let out: Vec<String> = archive_header
         .iter()
@@ -145,12 +178,15 @@ fn archive_row(
                 for open in ["Status: open.", "Status: in progress.", "Status: blocked."] {
                     text = text.replace(open, "Status: closed.");
                 }
-                let recurrence = from(&["recurrence", "recorrência", "recorrencia"]);
-                if let Some(rec) = recurrence.filter(|rec| rec.chars().any(|c| c.is_ascii_digit()))
-                {
-                    text = format!("{text} Recurrence: {rec}.");
+                if let Some(rec) = from(&["recurrence", "recorrência", "recorrencia"]) {
+                    if rec.chars().any(|c| c.is_ascii_digit()) {
+                        text = format!("{text} Recurrence: {rec}.");
+                    }
                 }
-                format!("{text} Closed {date} ({}): {note}.", item.state)
+                format!(
+                    "{text} Closed {date} ({}): {note}.{proof}{marker}",
+                    item.state
+                )
             }
             "ref" => from(&["ref"]).unwrap_or_default(),
             "sev" | "severity" | "severidade" => {
@@ -179,89 +215,211 @@ fn documents(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Computes every change needed to close `items` under `root`; writes nothing.
-pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String> {
+/// A row a wave could not close, and the reason its own check gave.
+#[derive(Clone, Debug)]
+pub struct Skip {
+    pub id: String,
+    pub why: String,
+}
+
+/// What placing one row produced.
+struct Placed {
+    row: String,
+    warning: Option<String>,
+    check: Vec<String>,
+}
+
+/// Validates one row and places it in the in-memory queue files; mutates nothing before the last
+/// check passes.
+///
+/// Every refusal here concerns this row alone, so a wave can leave it open and close the others.
+/// `with_mother` runs GB-673's mother check for this row — a wave pays one row for a bad mother —
+/// where [`plan`] checks every mother of the batch once and before anything else.
+fn place(
+    root: &Path,
+    item: &CloseItem,
+    id: &str,
+    date: &str,
+    files: &mut BTreeMap<String, QueueFiles>,
+    discarding: &[String],
+    with_mother: bool,
+) -> Result<Placed, String> {
+    if !CLOSED_STATES.contains(&item.state.as_str()) {
+        return Err(format!(
+            "{id}: state '{}' is not 'resolved' or 'discarded'",
+            item.state
+        ));
+    }
+    if clean_note(&item.note).is_empty() {
+        return Err(format!("{id}: a closing note is mandatory"));
+    }
+    let check = if with_mother {
+        super::mother::check_one(root, item, discarding)?
+    } else {
+        Vec::new()
+    };
+    let q = registry()
+        .into_iter()
+        .find(|q| extract_id(id, &q.prefix).is_some())
+        .ok_or_else(|| format!("{id}: no queue has this prefix (backlog-queues.toml)"))?;
+    if !files.contains_key(&q.prefix) {
+        let dir = resolve_queue_dir(root, &q)
+            .ok_or_else(|| format!("{id}: queue {} not found under {}", q.name, root.display()))?;
+        let active = Snapshot::read(&dir.join(BACKLOG_REL))?;
+        let archive = Snapshot::read(&dir.join(ARCHIVE_REL))?;
+        files.insert(
+            q.prefix.clone(),
+            QueueFiles {
+                active_lines: active.text.split('\n').map(str::to_string).collect(),
+                archive_lines: archive.text.split('\n').map(str::to_string).collect(),
+                active,
+                archive,
+                remove: Vec::new(),
+                append: Vec::new(),
+                queue: q.clone(),
+                dir,
+            },
+        );
+    }
+    let Some(f) = files.get_mut(&q.prefix) else {
+        return Err(format!("{id}: queue not loaded"));
+    };
+    let active = &mut f.active_lines;
+    let archive = &mut f.archive_lines;
+
+    let archived = rows_of(archive, id, &q.prefix);
+    if let Some(i) = archived.first() {
+        return Err(format!(
+            "{id} is already in {ARCHIVE_REL} (line {}); nothing written",
+            i + 1
+        ));
+    }
+    let found = rows_of(active, id, &q.prefix);
+    let at = match found.as_slice() {
+        [one] => *one,
+        [] => {
+            let active_text = active.join("\n");
+            let archive_text = archive.join("\n");
+            return Err(super::ids::absent(
+                id,
+                BACKLOG_REL,
+                &[&active_text, &archive_text],
+            ));
+        }
+        many => {
+            let lines: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
+            return Err(format!(
+                "{id} identifies {} rows of {BACKLOG_REL} (lines {}): renumber first; nothing written",
+                many.len(),
+                lines.join(", ")
+            ));
+        }
+    };
+    // The header that governs this row is the nearest one above it.
+    let active_header = super::governing_header(active.as_slice(), at, id)?;
+    let row = cells(&active[at]);
+    if row.len() != active_header.len() {
+        return Err(format!(
+            "{id}: line {} has {} cells, the header has {} (an unescaped '|'?); fix the row first; nothing written",
+            at + 1,
+            row.len(),
+            active_header.len()
+        ));
+    }
+    let table = id_table(archive)
+        .ok_or_else(|| format!("{id}: {ARCHIVE_REL} has no '| ID |' table; nothing written"))?;
+    let new_row = archive_row(&table.header, &active_header, &row, item, date);
+    archive.insert(table.last + 1, new_row.clone());
+    let expect = active.remove(at);
+    f.append.push(RowOp::Append {
+        prefix: q.prefix.clone(),
+        new: new_row.clone(),
+    });
+    f.remove.push(RowOp::Remove {
+        id: id.to_string(),
+        expect,
+    });
+    let warning = active_header
+        .iter()
+        .position(|h| h.starts_with("recurr") || h.starts_with("recorr"))
+        .and_then(|i| row.get(i))
+        .filter(|c| c.chars().any(|c| c.is_ascii_digit()))
+        .map(|rec| {
+            format!("{id} recurred from {rec}: check the 'Recurred-by' cell of that archived row")
+        });
+    Ok(Placed {
+        row: new_row,
+        warning,
+        check,
+    })
+}
+
+/// Plans every row; `skip` decides what one row's refusal costs.
+///
+/// Without `skip` the batch is all-or-nothing: the first refusal is the plan's error (GB-252).
+/// With `skip` the row is reported and the others are planned — a wave closes what passed and
+/// says what it left open.
+fn plan_each(
+    root: &Path,
+    items: &[CloseItem],
+    date: &str,
+    skip: bool,
+) -> Result<(Plan, Vec<Skip>), String> {
     if items.is_empty() {
         return Err("no id to close".to_string());
     }
     if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
         return Err(format!("--date '{date}' is not YYYY-MM-DD"));
     }
-    let mut seen = BTreeSet::new();
+    // One spelling per row: `GB-1`, `gb-001` and `GB-001` name the same row of the queue.
+    let items: Vec<CloseItem> = items
+        .iter()
+        .map(|item| {
+            super::ids::canonical(&item.id)
+                .map(|id| CloseItem {
+                    id,
+                    state: item.state.clone(),
+                    note: item.note.clone(),
+                    proof: item.proof.clone(),
+                    provisional: item.provisional,
+                })
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<_, String>>()?;
+    let discarding: Vec<String> = items
+        .iter()
+        .filter(|i| i.state == "discarded")
+        .map(|i| i.id.clone())
+        .collect();
     // GB-673: a discarded note names the row that absorbs it; that id is resolved before anything
     // is planned, so a mother that closed, vanished or cannot absorb refuses the whole batch.
-    let checks = super::mother::check(root, items)?;
+    // A wave checks one row at a time instead, so a bad mother costs only that row.
+    let mut checks = if skip {
+        Vec::new()
+    } else {
+        super::mother::check(root, &items)?
+    };
     // One entry per queue: what it read, and the row operations the write will merge.
-    let mut files: BTreeMap<String, super::QueueFiles> = BTreeMap::new();
+    let mut files: BTreeMap<String, QueueFiles> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
+    let mut skipped: Vec<Skip> = Vec::new();
+    let mut seen = BTreeSet::new();
 
-    for item in items {
-        let id = item.id.trim().to_uppercase();
+    for item in &items {
+        let id = item.id.clone();
         if !seen.insert(id.clone()) {
             return Err(format!("{id} is listed twice"));
         }
-        if !CLOSED_STATES.contains(&item.state.as_str()) {
-            return Err(format!(
-                "{id}: state '{}' is not 'resolved' or 'discarded'",
-                item.state
-            ));
-        }
-        if clean_note(&item.note).is_empty() {
-            return Err(format!("{id}: a closing note is mandatory"));
-        }
-        let f = super::files_for(root, &mut files, &id)?;
-        let prefix = f.read.queue.prefix.clone();
-        let active = &mut f.read.active_lines;
-        let archive = &mut f.read.archive_lines;
-
-        let archived = rows_of(archive, &id, &prefix);
-        if let Some(i) = archived.first() {
-            return Err(format!(
-                "{id} is already in {ARCHIVE_REL} (line {}); nothing written",
-                i + 1
-            ));
-        }
-        let found = rows_of(active, &id, &prefix);
-        let at = match found.as_slice() {
-            [one] => *one,
-            [] => return Err(format!("{id} is not in {BACKLOG_REL}; nothing written")),
-            many => {
-                let lines: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
-                return Err(format!(
-                    "{id} identifies {} rows of {BACKLOG_REL} (lines {}): renumber first; nothing written",
-                    many.len(),
-                    lines.join(", ")
-                ));
+        match place(root, item, &id, date, &mut files, &discarding, skip) {
+            Ok(placed) => {
+                rows.push((id, placed.row));
+                warnings.extend(placed.warning);
+                checks.extend(placed.check);
             }
-        };
-        // The header that governs this row is the nearest one above it.
-        let active_header = super::governing_header(active.as_slice(), at, id.as_str())?;
-        let row = super::row_cells(active, at, &active_header, &id)?;
-        let table = id_table(archive)
-            .ok_or_else(|| format!("{id}: {ARCHIVE_REL} has no '| ID |' table; nothing written"))?;
-        let new_row = archive_row(&table.header, &active_header, &row, item, date);
-        archive.insert(table.last + 1, new_row.clone());
-        let expect = active.remove(at);
-        f.append.push(RowOp::Append {
-            prefix: prefix.clone(),
-            new: new_row.clone(),
-        });
-        f.remove.push(RowOp::Remove {
-            id: id.clone(),
-            expect: expect.clone(),
-        });
-        let rec = active_header
-            .iter()
-            .position(|h| h.starts_with("recurr") || h.starts_with("recorr"))
-            .and_then(|i| row.get(i))
-            .filter(|c| c.chars().any(|c| c.is_ascii_digit()));
-        if let Some(rec) = rec {
-            warnings.push(format!(
-                "{id} recurred from {rec}: check the 'Recurred-by' cell of that archived row"
-            ));
+            Err(why) if skip => skipped.push(Skip { id, why }),
+            Err(why) => return Err(why),
         }
-        rows.push((id, new_row));
     }
 
     let ids: Vec<String> = rows.iter().map(|(i, _)| i.clone()).collect();
@@ -271,38 +429,38 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     let mut handled = BTreeSet::new();
     let mut queues = Vec::new();
     for f in files.into_values() {
-        let apath = f.read.dir.join(BACKLOG_REL);
-        let hpath = f.read.dir.join(ARCHIVE_REL);
+        let apath = f.dir.join(BACKLOG_REL);
+        let hpath = f.dir.join(ARCHIVE_REL);
         // The queue files may carry their own `pending:` frontmatter: take the closed ids off it
         // in the same write, and only those the plan saw there.
         let queued = |text: &str| super::merge::present_pending(text, &ids);
         archives.push(Change {
             path: hpath.clone(),
-            after: remove_pending(&f.read.archive_lines.join("\n"), &ids)
-                .unwrap_or_else(|| f.read.archive_lines.join("\n")),
-            before: f.read.archive.text.clone(),
-            fingerprint: f.read.archive.fingerprint.clone(),
+            after: remove_pending(&f.archive_lines.join("\n"), &ids)
+                .unwrap_or_else(|| f.archive_lines.join("\n")),
+            before: f.archive.text.clone(),
+            fingerprint: f.archive.fingerprint.clone(),
             rewrite: Rewrite {
                 rows: f.append,
-                drop_pending: queued(&f.read.archive.text),
+                drop_pending: queued(&f.archive.text),
                 add_pending: Vec::new(),
             },
         });
         actives.push(Change {
             path: apath.clone(),
-            after: remove_pending(&f.read.active_lines.join("\n"), &ids)
-                .unwrap_or_else(|| f.read.active_lines.join("\n")),
-            before: f.read.active.text.clone(),
-            fingerprint: f.read.active.fingerprint.clone(),
+            after: remove_pending(&f.active_lines.join("\n"), &ids)
+                .unwrap_or_else(|| f.active_lines.join("\n")),
+            before: f.active.text.clone(),
+            fingerprint: f.active.fingerprint.clone(),
             rewrite: Rewrite {
                 rows: f.remove,
-                drop_pending: queued(&f.read.active.text),
+                drop_pending: queued(&f.active.text),
                 add_pending: Vec::new(),
             },
         });
         handled.insert(apath);
         handled.insert(hpath);
-        queues.push((f.read.queue, f.read.dir));
+        queues.push((f.queue, f.dir));
     }
     let mut candidates = documents(root);
     for (_, dir) in &queues {
@@ -338,18 +496,41 @@ pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String
     let mut changes = archives;
     changes.extend(actives);
     changes.extend(docs);
-    Ok(Plan {
-        changes,
-        rows,
-        warnings,
-        checks,
-        queues,
-    })
+    Ok((
+        Plan {
+            changes,
+            rows,
+            warnings,
+            checks,
+            queues,
+        },
+        skipped,
+    ))
+}
+
+/// Computes every change needed to close `items` under `root`; writes nothing.
+///
+/// All-or-nothing: one row that fails its own check refuses the batch (GB-252).
+pub fn plan(root: &Path, items: &[CloseItem], date: &str) -> Result<Plan, String> {
+    plan_each(root, items, date, false).map(|(plan, _)| plan)
+}
+
+/// Computes what a wave can close and what it must leave open; writes nothing, takes no lock.
+///
+/// A row that fails its own check is a [`Skip`] and costs nothing to the others. A refusal that
+/// belongs to the file rather than to a row — an empty batch, a repeated id, an invalid date — is
+/// still an error, because leaving "the file" open would say nothing.
+pub fn plan_wave(
+    root: &Path,
+    items: &[CloseItem],
+    date: &str,
+) -> Result<(Plan, Vec<Skip>), String> {
+    plan_each(root, items, date, true)
 }
 
 /// Writes the plan. Every rewrite is merged into the file read on disk first, so a refusal leaves
 /// every file untouched and a row another worker wrote is kept; on a write failure the files
-/// already written are restored.
+/// already written are restored (`merge::write_plan` — one implementation for close and reopen).
 pub fn apply(plan: &Plan) -> Result<Vec<String>, String> {
     super::merge::write_plan(&plan.changes)
 }
@@ -398,8 +579,6 @@ struct CloseArgs {
     worker: Option<String>,
 }
 
-super::queue_args!(CloseArgs);
-
 /// Parses the batch file format of `--file`.
 pub fn parse_batch(text: &str, default_state: &str) -> Result<Vec<CloseItem>, String> {
     let mut out = Vec::new();
@@ -422,6 +601,8 @@ pub fn parse_batch(text: &str, default_state: &str) -> Result<Vec<CloseItem>, St
             id: id.to_string(),
             state: state.to_string(),
             note: note.to_string(),
+            proof: None,
+            provisional: false,
         });
     }
     Ok(out)
@@ -443,9 +624,18 @@ fn collect_items(a: &CloseArgs) -> Result<Vec<CloseItem>, String> {
             id: id.clone(),
             state: a.state.clone(),
             note: note.clone(),
+            proof: None,
+            provisional: false,
         }));
     }
-    Ok(items)
+    items
+        .into_iter()
+        .map(|item| {
+            super::ids::canonical(&item.id)
+                .map(|id| CloseItem { id, ..item })
+                .map_err(|e| e.to_string())
+        })
+        .collect()
 }
 
 /// GB-475: a row is resolved only on a receipt; one without it may be discarded (and is reported
@@ -477,49 +667,201 @@ pub fn proven(
 
 /// Entry point of `stenio backlog close`. Exit codes: 0 done, 1 refused, 2 usage, 3 ledger unavailable.
 pub fn run_cli(argv: &[String]) -> i32 {
-    run(argv).unwrap_or_else(|code| code)
-}
-
-/// The verb itself: `Err(code)` is the exit code a refusal returns.
-fn run(argv: &[String]) -> Result<i32, i32> {
-    let (a, root, date, items, prefixes) = super::head(argv, collect_items, |i| i.id.clone())?;
+    let (a, root, date) = crate::backlog::write_preamble!(CloseArgs, argv);
+    let mut items = match collect_items(&a) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let mut prefixes: Vec<String> = items
+        .iter()
+        .filter_map(|i| i.id.split_once('-'))
+        .map(|(prefix, _)| prefix.trim().to_uppercase())
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
     // GB-354: a recorded proof that the tree has left behind does not close a row.
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-    let unverified = match crate::hub::receipt::refuse_invalid(&ids) {
+    let gate = match crate::hub::receipt::refuse_invalid(&ids) {
         Ok(found) => found.unwrap_or_default(),
         Err(e) => {
             eprintln!("{e}");
-            return Err(e.exit_code());
+            return e.exit_code();
         }
     };
+    // The archive names who proved the row and the hand-back it reviewed, read from the ledger and
+    // never from the note the caller wrote. A row whose receipt only cites a reference closes as
+    // `provisional` (GB-776): the archive and the drift count both say the acceptance was not
+    // exercised, instead of reading as proven.
+    for item in &mut items {
+        item.proof = gate.proofs.get(&item.id).cloned();
+        item.provisional = gate.cited.contains(&item.id);
+    }
+    let cited = gate.cited;
+    let unverified = gate.unverified;
+    // A queue another worker holds is said first.
+    if let Err(e) = crate::hub::guard::guarded(&root, &prefixes, a.worker.as_deref(), true, || {
+        Ok(((), crate::hub::guard::Written::default()))
+    }) {
+        eprintln!("{}", crate::hub::guard::failure_text(&e));
+        return e.exit_code();
+    }
     if let Err(why) = proven(&items, &unverified, a.without_receipt, || {
         crate::gate::confirm_owner("UNVERIFIED")
     }) {
         eprintln!("{why}");
-        return Err(1);
+        return 1;
     }
     for id in &unverified {
         println!("unverified {id}: no replay receipt, the note is the only proof");
     }
-    if let Some(code) = super::refuse_outside(&root, &prefixes) {
-        return Err(code);
+    for id in &cited {
+        println!(
+            "provisional {id}: the receipt cites a reference; it proves nothing about the \
+             acceptance, and the row is recorded as provisional"
+        );
+    }
+    if let Err(e) = super::outside::refuse_changed(&root, &prefixes) {
+        eprintln!("{e}");
+        return e.exit_code();
     }
     // Planned and applied under one lock, so no other writer changes a file in between.
-    let (p, notes) = super::commit(
-        &root,
-        &prefixes,
-        a.worker.as_deref(),
-        a.dry_run,
-        || plan(&root, &items, &date),
-        apply,
-    )?;
+    let written =
+        crate::hub::guard::guarded(&root, &prefixes, a.worker.as_deref(), a.dry_run, || {
+            let p = plan(&root, &items, &date)?;
+            let notes = if a.dry_run { Vec::new() } else { apply(&p)? };
+            let changed = crate::hub::guard::Written {
+                rows: p.rows.iter().map(|(id, _)| id.clone()).collect(),
+                files: p
+                    .changes
+                    .iter()
+                    .filter(|c| c.before != c.after)
+                    .map(|c| c.path.clone())
+                    .collect(),
+            };
+            Ok(((p, notes), changed))
+        });
+    let (p, notes) = match written {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", crate::hub::guard::failure_text(&e));
+            return e.exit_code();
+        }
+    };
     let verb = if a.dry_run { "would close" } else { "closed" };
-    let open = super::print_report(&root, verb, a.dry_run, &notes, &p, |_| Vec::new());
+    for note in &notes {
+        println!("{note}");
+    }
+    for line in &p.checks {
+        println!("check {line}");
+    }
+    for (id, row) in &p.rows {
+        println!("{verb} {id}");
+        if a.dry_run {
+            println!("  {row}");
+        }
+    }
+    for c in p.changes.iter().filter(|c| c.before != c.after) {
+        let how = if a.dry_run { "would write" } else { "wrote" };
+        println!("{how} {}", c.path.display());
+    }
+    for w in &p.warnings {
+        println!("warning: {w}");
+    }
     if !a.dry_run {
+        let mut open = 0usize;
+        for (q, dir) in &p.queues {
+            let report = audit_queue(&root, dir, q);
+            for v in report
+                .violations
+                .iter()
+                .filter(|v| p.rows.iter().any(|(id, _)| v.snippet == *id))
+            {
+                open += 1;
+                println!(
+                    "audit: [{}] {}:{} {}",
+                    v.rule_id, v.file_path, v.line_number, v.message
+                );
+            }
+        }
         println!(
             "{} row(s) moved; {open} audit finding(s) on them",
             p.rows.len()
         );
     }
-    Ok(0)
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(header: &[&str]) -> Vec<String> {
+        header.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn row() -> Vec<String> {
+        names(&[
+            "**GB-001**",
+            "the row",
+            "[d](doc.md)",
+            "🟡",
+            "open",
+            "2026-11-01",
+            "—",
+        ])
+    }
+
+    fn item(provisional: bool) -> CloseItem {
+        CloseItem {
+            id: "GB-001".to_string(),
+            state: "resolved".to_string(),
+            note: "the probe exits 1".to_string(),
+            proof: None,
+            provisional,
+        }
+    }
+
+    #[test]
+    fn a_close_on_a_citation_is_recorded_provisional() {
+        let archive_header = names(&["id", "item", "ref", "sev", "state", "closed", "recurred-by"]);
+        let active_header = names(&["id", "item", "ref", "sev", "state", "origin", "recurrence"]);
+        let proven = archive_row(
+            &archive_header,
+            &active_header,
+            &row(),
+            &item(false),
+            "2026-12-07",
+        );
+        assert!(
+            proven.contains("Closed 2026-12-07 (resolved): the probe exits 1."),
+            "{proven}"
+        );
+        assert!(
+            !proven.contains(PROVISIONAL),
+            "a replay close is proven: {proven}"
+        );
+
+        let cited = archive_row(
+            &archive_header,
+            &active_header,
+            &row(),
+            &item(true),
+            "2026-12-07",
+        );
+        assert!(
+            cited.contains(
+                "Closed 2026-12-07 (resolved): the probe exits 1. [provisional: citation receipt]"
+            ),
+            "a citation close is provisional: {cited}"
+        );
+        // The marker rides inside the Item cell: the row keeps the archive's column count.
+        assert_eq!(
+            cited.matches('|').count(),
+            proven.matches('|').count(),
+            "{cited}"
+        );
+    }
 }

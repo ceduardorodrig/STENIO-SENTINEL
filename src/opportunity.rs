@@ -30,7 +30,6 @@ const FIELDS: [&str; 5] = [
 const BACKLOG_REL: &str = "governance/backlog.md";
 const DEFAULT_QUEUE: &str = "GB";
 const DEFAULT_REF: &str = "governance/stenio-troubleshooting.md";
-const DEFAULT_VAULT: &str = "/mnt/NVME_PCI/agentic-ai";
 
 /// `STENIO-ITEM-FORMAT`: a row titled `Stenio: ...` must carry the five mandatory fields.
 pub fn check_format(display: &str, row: &str, id: &str, line: usize) -> Vec<Violation> {
@@ -169,10 +168,13 @@ pub(crate) fn vault_root(given: Option<&Path>) -> PathBuf {
         return p.to_path_buf();
     }
     let cwd = std::env::current_dir().unwrap_or_default();
-    cwd.ancestors()
+    let found = cwd
+        .ancestors()
         .find(|a| a.join(BACKLOG_REL).is_file())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_VAULT))
+        .map(Path::to_path_buf);
+    found
+        .or_else(|| std::env::var_os("STENIO_VAULT").map(PathBuf::from))
+        .unwrap_or(cwd)
 }
 
 /// The link from a queue directory (`queue` and `doc` are both relative to the root).
