@@ -32,7 +32,10 @@ pub struct RequestArgs {
         help = "merge.approve: owner/name#number@<full head>, repeatable"
     )]
     pulls: Vec<String>,
-    #[arg(long, help = "merge.approve: 40-char hex tree hash produced by patch.apply")]
+    #[arg(
+        long,
+        help = "merge.approve: 40-char hex tree hash produced by patch.apply"
+    )]
     tree: Option<String>,
     #[arg(
         long = "for",
@@ -128,7 +131,11 @@ fn normalize_batch_item(raw: Value) -> HubResult<Value> {
         let list = match pr {
             Value::String(s) => vec![Value::String(s)],
             Value::Array(arr) => arr,
-            _ => return Err(usage("'pr' must be a string or array of strings".to_string())),
+            _ => {
+                return Err(usage(
+                    "'pr' must be a string or array of strings".to_string(),
+                ));
+            }
         };
         obj.insert("pulls".into(), Value::Array(list));
     }
@@ -148,8 +155,8 @@ fn normalize_batch_item(raw: Value) -> HubResult<Value> {
 
 /// Parses a `--batch <file.json>` specification into `(reason, normalized_items)`.
 pub fn parse_batch_json(text: &str, cli_reason: Option<String>) -> HubResult<(String, Vec<Value>)> {
-    let parsed: Value = serde_json::from_str(text)
-        .map_err(|e| usage(format!("invalid batch JSON: {e}")))?;
+    let parsed: Value =
+        serde_json::from_str(text).map_err(|e| usage(format!("invalid batch JSON: {e}")))?;
     let (file_reason, raw_items) = match parsed {
         Value::Array(items) => (None, items),
         Value::Object(mut map) => {
@@ -162,7 +169,9 @@ pub fn parse_batch_json(text: &str, cli_reason: Option<String>) -> HubResult<(St
             let items = map
                 .remove("items")
                 .and_then(|v| v.as_array().cloned())
-                .ok_or_else(|| usage("batch JSON object must contain an 'items' array".to_string()))?;
+                .ok_or_else(|| {
+                    usage("batch JSON object must contain an 'items' array".to_string())
+                })?;
             (r, items)
         }
         _ => {

@@ -386,7 +386,9 @@ pub(super) fn record_approvals_pinned(
                 payload,
             },
         )?;
-        done.push(json!({"repo": item.repo, "pr": item.pr, "head": head, "tree": tree, "seq": seq}));
+        done.push(
+            json!({"repo": item.repo, "pr": item.pr, "head": head, "tree": tree, "seq": seq}),
+        );
     }
     Ok(done)
 }

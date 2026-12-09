@@ -262,7 +262,13 @@ pub fn digest(text: &str) -> String {
 pub fn batch_digest(items: &[BatchEntry]) -> String {
     let entries: Vec<[&str; 3]> = items
         .iter()
-        .map(|item| [item.id.as_str(), item.act.as_str(), item.doc_sha256.as_str()])
+        .map(|item| {
+            [
+                item.id.as_str(),
+                item.act.as_str(),
+                item.doc_sha256.as_str(),
+            ]
+        })
         .collect();
     digest(&json!(entries).to_string())
 }
@@ -746,7 +752,10 @@ pub fn request_at(store: &mut Store, args: &Map<String, Value>, now: i64) -> Hub
         .and_then(Value::as_str)
         .unwrap_or("local")
         .to_string();
-    let inline_patch = args.get("patch").and_then(Value::as_str).map(str::to_string);
+    let inline_patch = args
+        .get("patch")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let (id, merged, doc) = store.write(|tx| {
         ledger::worker(tx, &worker)?;
         ensure_table(tx)?;
@@ -1198,9 +1207,7 @@ fn apply(
                     };
                     return Err(HubError::refused(
                         "tree_mismatch",
-                        format!(
-                            "merge.approve pinned tree {expected_tree}, found {found}"
-                        ),
+                        format!("merge.approve pinned tree {expected_tree}, found {found}"),
                         "ensure the batch patch produces the signed tree hash",
                     ));
                 };
@@ -1634,7 +1641,12 @@ fn submit_batch_at(
                 Err(e) => {
                     failed += 1;
                     results.push(mark_batch_item_failed(
-                        store, &doc.id, &entry.id, &item_doc.act, &e, now,
+                        store,
+                        &doc.id,
+                        &entry.id,
+                        &item_doc.act,
+                        &e,
+                        now,
                     )?);
                     continue;
                 }
@@ -1673,7 +1685,12 @@ fn submit_batch_at(
                 Err(e) => {
                     failed += 1;
                     results.push(mark_batch_item_failed(
-                        store, &doc.id, &entry.id, &item_doc.act, &e, now,
+                        store,
+                        &doc.id,
+                        &entry.id,
+                        &item_doc.act,
+                        &e,
+                        now,
                     )?);
                 }
             }
@@ -1708,7 +1725,12 @@ fn submit_batch_at(
                 Err(e) => {
                     failed += 1;
                     results.push(mark_batch_item_failed(
-                        store, &doc.id, &entry.id, &item_doc.act, &e, now,
+                        store,
+                        &doc.id,
+                        &entry.id,
+                        &item_doc.act,
+                        &e,
+                        now,
                     )?);
                 }
             }
@@ -1753,7 +1775,12 @@ fn submit_batch_at(
                 Err(e) => {
                     failed += 1;
                     results.push(mark_batch_item_failed(
-                        store, &doc.id, &entry.id, &item_doc.act, &e, now,
+                        store,
+                        &doc.id,
+                        &entry.id,
+                        &item_doc.act,
+                        &e,
+                        now,
                     )?);
                 }
             }
@@ -2409,16 +2436,13 @@ pub fn audit_with_batches(
                                         "batch {id} item {}: batch id mismatch",
                                         entry.id
                                     )),
-                                    Err(why) => problems.push(format!(
-                                        "batch {id} item {}: {why}",
-                                        entry.id
-                                    )),
+                                    Err(why) => problems
+                                        .push(format!("batch {id} item {}: {why}", entry.id)),
                                 }
                             }
-                            Err(_) => problems.push(format!(
-                                "batch {id} item {} has no record",
-                                entry.id
-                            )),
+                            Err(_) => {
+                                problems.push(format!("batch {id} item {} has no record", entry.id))
+                            }
                         }
                     }
                     batches.push(json!({
@@ -2503,12 +2527,10 @@ pub fn audit_with_batches(
                         let repo = said["repo"].as_str().unwrap_or_default();
                         let pr = said["pr"].as_u64().unwrap_or(0);
                         let tree = doc.text("tree");
-                        let tree_ok = tree.is_empty()
-                            || said["tree"].as_str() == Some(tree);
+                        let tree_ok = tree.is_empty() || said["tree"].as_str() == Some(tree);
                         let pull_ok = doc.pulls().iter().any(|entry| {
-                            super::owner::pin(entry).is_ok_and(|p| {
-                                p.repo.eq_ignore_ascii_case(repo) && p.pr == pr
-                            })
+                            super::owner::pin(entry)
+                                .is_ok_and(|p| p.repo.eq_ignore_ascii_case(repo) && p.pr == pr)
                         });
                         tree_ok && pull_ok
                     }

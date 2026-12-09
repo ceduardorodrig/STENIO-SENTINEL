@@ -1652,15 +1652,28 @@ mod tests {
         assert_eq!(parse_github_slug("https://example.com/a/b.git"), None);
     }
 
+    /// `file:line` of the first line of `file` that starts with `needle`, so the test follows the
+    /// source when lines above it move.
+    fn line_of(root: &Path, file: &str, needle: &str) -> String {
+        let text = fs::read_to_string(root.join(file)).unwrap_or_default();
+        let line = text
+            .lines()
+            .position(|l| l.starts_with(needle))
+            .map_or(0, |i| i + 1);
+        format!("{file}:{line}")
+    }
+
     #[test]
     fn real_engine_lines_extract_act_and_rule() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let mut grant_target = parse_target("src/hub/grant.rs:35").expect("grant target");
+        let mut grant_target = parse_target(&line_of(&root, "src/hub/grant.rs", "pub const QUOTA"))
+            .expect("grant target");
         let notes = enrich_target(&mut grant_target, std::slice::from_ref(&root), &[], &[]);
         assert!(notes.is_empty(), "unexpected notes: {notes:?}");
         assert_eq!(grant_target.acts, vec![grant::QUOTA]);
 
-        let mut rule_target = parse_target("src/gate/judge.rs:29").expect("rule target");
+        let mut rule_target = parse_target(&line_of(&root, "src/gate/judge.rs", "pub const TRUST"))
+            .expect("rule target");
         let notes = enrich_target(&mut rule_target, &[root], &[], &[]);
         assert!(notes.is_empty(), "unexpected notes: {notes:?}");
         assert_eq!(rule_target.rules, vec!["GATE-TRUST"]);

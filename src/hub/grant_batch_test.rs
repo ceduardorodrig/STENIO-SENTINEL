@@ -48,7 +48,11 @@ fn body(proof: &super::signers::Proof) -> Result<Vec<u8>, Box<dyn std::error::Er
 }
 
 fn git(repo: &Path, argv: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
-    let out = Command::new("git").arg("-C").arg(repo).args(argv).output()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(argv)
+        .output()?;
     if !out.status.success() {
         return Err(format!(
             "git {} failed: {}",
@@ -144,8 +148,8 @@ fn request_batch_via_cli(
         argv.push("--reason".to_string());
         argv.push(r.to_string());
     }
-    let parsed = GrantCliHarness::try_parse_from(argv)
-        .map_err(|e| HubError::Usage(e.to_string()))?;
+    let parsed =
+        GrantCliHarness::try_parse_from(argv).map_err(|e| HubError::Usage(e.to_string()))?;
     parsed.cmd.run(|op, payload| {
         let map = args(payload)
             .into_iter()
@@ -489,7 +493,11 @@ fn acceptance_4_one_approval_page_per_item_revocation_and_single_signature_audit
     let shown = page.show(&good, &batch_id);
     assert_eq!(shown.status, StatusCode::OK);
     assert!(shown.body.contains("acc-a"), "{}", shown.body);
-    assert!(shown.body.contains(&format!("question {q}")), "{}", shown.body);
+    assert!(
+        shown.body.contains(&format!("question {q}")),
+        "{}",
+        shown.body
+    );
     assert!(shown.body.contains("GB-712"), "{}", shown.body);
     assert!(shown.body.contains("Approve batch with passkey"));
     assert!(shown.body.contains(&format!("data-item=\"{item2_id}\"")));
@@ -507,8 +515,17 @@ fn acceptance_4_one_approval_page_per_item_revocation_and_single_signature_audit
 
     // Submitting the stale pre-revocation signature MUST be refused.
     let stale_reply = page.submit(&good, &batch_id, &stale_assertion);
-    assert_eq!(stale_reply.status, StatusCode::CONFLICT, "{}", stale_reply.body);
-    assert!(stale_reply.body.contains("bad_signature"), "{}", stale_reply.body);
+    assert_eq!(
+        stale_reply.status,
+        StatusCode::CONFLICT,
+        "{}",
+        stale_reply.body
+    );
+    assert!(
+        stale_reply.body.contains("bad_signature"),
+        "{}",
+        stale_reply.body
+    );
     assert!(!overridden(&mut store, "acc-a")?);
 
     // One passkey signature over the updated batch digest approves the 2 remaining acts.
@@ -524,7 +541,11 @@ fn acceptance_4_one_approval_page_per_item_revocation_and_single_signature_audit
     // Item 1 and item 3 applied; revoked item 2 stayed untouched.
     assert!(overridden(&mut store, "acc-a")?);
     let q_state: String = store.read(|c| {
-        Ok(c.query_row("SELECT state FROM questions WHERE id = ?1", [q], |r| r.get(0))?)
+        Ok(
+            c.query_row("SELECT state FROM questions WHERE id = ?1", [q], |r| {
+                r.get(0)
+            })?,
+        )
     })?;
     assert_eq!(q_state, "waiting", "revoked item must not be applied");
 
@@ -540,7 +561,9 @@ fn acceptance_4_one_approval_page_per_item_revocation_and_single_signature_audit
     }
     assert_eq!(report["verdict"], "PASS", "{report}");
     assert_eq!(report["ok"], true);
-    let batches = report["batches"].as_array().ok_or("missing batches in audit")?;
+    let batches = report["batches"]
+        .as_array()
+        .ok_or("missing batches in audit")?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0]["batch"], batch_id);
     assert_eq!(batches[0]["signatures"], 1);
@@ -553,7 +576,8 @@ fn acceptance_4_one_approval_page_per_item_revocation_and_single_signature_audit
 /// Additional checks: direct submission of a child item is refused; `gate.override` inside a
 /// signed batch installs and verifies on the host; revoking every item rejects the batch.
 #[test]
-fn batch_child_direct_submit_refused_gate_bundle_verifies_and_full_revoke_closes_batch() -> Outcome {
+fn batch_child_direct_submit_refused_gate_bundle_verifies_and_full_revoke_closes_batch() -> Outcome
+{
     let f = Fixture::new()?;
     let mut store = f.store()?;
     f.enroll(true, "")?;
@@ -576,13 +600,21 @@ fn batch_child_direct_submit_refused_gate_bundle_verifies_and_full_revoke_closes
         now_ms(),
     )?;
     let batch_id = req["batch"].as_str().unwrap_or_default().to_string();
-    let item_id = req["items"][0]["grant"].as_str().unwrap_or_default().to_string();
+    let item_id = req["items"][0]["grant"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     // Direct submission of a child item is refused.
     let item_doc = store.read(|c| grant::row(c, &item_id))?.doc;
     let child_proof = ssh_sign(&ssh_key(1), SSH_NAMESPACE, &item_doc)?;
     assert_eq!(
-        code(grant::submit_at(&mut store, &item_id, &child_proof, now_ms())),
+        code(grant::submit_at(
+            &mut store,
+            &item_id,
+            &child_proof,
+            now_ms()
+        )),
         "batch_item"
     );
 
@@ -614,7 +646,10 @@ fn batch_child_direct_submit_refused_gate_bundle_verifies_and_full_revoke_closes
         now_ms(),
     )?;
     let batch2 = req2["batch"].as_str().unwrap_or_default().to_string();
-    let item2 = req2["items"][0]["grant"].as_str().unwrap_or_default().to_string();
+    let item2 = req2["items"][0]["grant"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     let r = grant::reject_batch_item(&mut store, &batch2, &item2)?;
     assert_eq!(r["batch_state"], "rejected");
     assert_eq!(r["remaining"], 0);

@@ -110,8 +110,12 @@ fn escapes_repo(path: &str) -> bool {
     if p.is_absolute() {
         return true;
     }
-    p.components()
-        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    p.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
 }
 
 /// Trust anchor paths touched by a patch, using the gate engine's canonical definition.
