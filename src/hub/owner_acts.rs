@@ -380,12 +380,12 @@ pub const EXPECTED_SITES: &[ExpectedSite] = &[
     },
     ExpectedSite {
         file: "src/backlog/close.rs",
-        enclosing_fn: "run",
+        enclosing_fn: "run_cli",
         arm_hint: "",
         call_hint: "UNVERIFIED",
         kind: SiteKind::ConfirmOwner,
         act: "backlog.close_unverified",
-        label: "run / confirm_owner(\"UNVERIFIED\")",
+        label: "run_cli / confirm_owner(\"UNVERIFIED\")",
     },
     ExpectedSite {
         file: "src/hub/dispatch.rs",
