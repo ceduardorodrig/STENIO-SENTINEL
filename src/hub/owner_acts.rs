@@ -876,19 +876,42 @@ pub fn report() -> Report {
     }
 }
 
+fn site_json(s: &ResolvedSite) -> Value {
+    json!({
+        "location": s.location(),
+        "file": s.file,
+        "line": s.line,
+        "kind": s.kind.as_str(),
+        "context": s.context,
+    })
+}
+
+fn non_act_json(s: &ResolvedNonActSite) -> Value {
+    json!({
+        "location": s.location(),
+        "file": s.file,
+        "line": s.line,
+        "kind": s.kind.as_str(),
+        "context": s.context,
+        "reason": s.reason,
+    })
+}
+
+impl Report {
+    /// Acts with an audit-line equivalent, and acts a signed grant can lift.
+    fn counts(&self) -> (usize, usize) {
+        let count = |keep: fn(&ActSpec) -> bool| self.acts.iter().filter(|a| keep(&a.spec)).count();
+        (
+            count(|s| s.audit_line_equivalent),
+            count(|s| s.signed_grant_can_lift),
+        )
+    }
+}
+
 impl Report {
     /// Machine-readable JSON output for `stenio hub owner-acts --json`.
     pub fn document(&self) -> Value {
-        let audit_eq = self
-            .acts
-            .iter()
-            .filter(|a| a.spec.audit_line_equivalent)
-            .count();
-        let grantable = self
-            .acts
-            .iter()
-            .filter(|a| a.spec.signed_grant_can_lift)
-            .count();
+        let (audit_eq, grantable) = self.counts();
         let acts: Vec<Value> = self
             .acts
             .iter()
@@ -896,19 +919,7 @@ impl Report {
                 let primary = entry.sites.first();
                 let locations: Vec<String> =
                     entry.sites.iter().map(ResolvedSite::location).collect();
-                let sites: Vec<Value> = entry
-                    .sites
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "location": s.location(),
-                            "file": s.file,
-                            "line": s.line,
-                            "kind": s.kind.as_str(),
-                            "context": s.context,
-                        })
-                    })
-                    .collect();
+                let sites: Vec<Value> = entry.sites.iter().map(site_json).collect();
                 json!({
                     "act": entry.spec.act,
                     "grant_const": entry.spec.grant_const,
@@ -927,33 +938,11 @@ impl Report {
                 })
             })
             .collect();
-        let primitives: Vec<Value> = self
-            .gate_primitives
-            .iter()
-            .map(|s| {
-                json!({
-                    "location": s.location(),
-                    "file": s.file,
-                    "line": s.line,
-                    "kind": s.kind.as_str(),
-                    "context": s.context,
-                    "reason": s.reason,
-                })
-            })
-            .collect();
+        let primitives: Vec<Value> = self.gate_primitives.iter().map(non_act_json).collect();
         let non_owner: Vec<Value> = self
             .non_owner_terminal_sites
             .iter()
-            .map(|s| {
-                json!({
-                    "location": s.location(),
-                    "file": s.file,
-                    "line": s.line,
-                    "kind": s.kind.as_str(),
-                    "context": s.context,
-                    "reason": s.reason,
-                })
-            })
+            .map(non_act_json)
             .collect();
         json!({
             "ok": true,
@@ -969,16 +958,7 @@ impl Report {
 
     /// Plain-text report for `stenio hub owner-acts`.
     pub fn text(&self) -> String {
-        let audit_eq = self
-            .acts
-            .iter()
-            .filter(|a| a.spec.audit_line_equivalent)
-            .count();
-        let grantable = self
-            .acts
-            .iter()
-            .filter(|a| a.spec.signed_grant_can_lift)
-            .count();
+        let (audit_eq, grantable) = self.counts();
         let mut out = String::new();
         let _ = writeln!(
             out,
