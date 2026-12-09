@@ -10,8 +10,9 @@ use super::config::{self, Config, WORKER_ENV};
 use super::grant_cli::GrantCmd;
 use super::store::Store;
 use super::{
-    HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner, quota,
-    receipt, remote, route, server, signers::Trust, skill, spec, view, wave_report,
+    HubError, HubResult, audit, backup, doctor, grant, hooks, ledger, memory, merge, owner,
+    owner_acts, quota, receipt, remote, route, server, signers::Trust, skill, spec, view,
+    wave_report,
 };
 
 /// The one-page instructions for workers draining a queue.
@@ -562,6 +563,8 @@ enum Cmd {
     },
     /// Recommend a harness and model by size, risk, cost and quota (recommendation only)
     Route(route::Request),
+    /// Inventory of every act in the engine that still requires a person, with file:line and grant status
+    OwnerActs,
 }
 
 /// The row a spec command names, and the queue root that holds it.
@@ -829,6 +832,7 @@ fn before_ledger(cmd: &Cmd) -> HubResult<Value> {
             | Cmd::Skill { .. }
             | Cmd::Memory { .. }
             | Cmd::Route(_)
+            | Cmd::OwnerActs
     ));
     Err(HubError::Usage(
         "handled before the ledger is chosen".to_string(),
@@ -954,6 +958,7 @@ fn execute(command: Cmd) -> HubResult<Value> {
         )),
         Cmd::Memory { command } => memory::run(command),
         Cmd::Route(request) => route::run(&request),
+        Cmd::OwnerActs => Ok(owner_acts::report().document()),
         other => {
             let joining = match &other {
                 Cmd::Join { harness, .. } => Some(harness.trim().to_lowercase()),
@@ -1654,6 +1659,15 @@ pub fn run_cli(args: &[String]) -> i32 {
             emit(&report.text());
         }
         return report.exit;
+    }
+    if matches!(&parsed.command, Cmd::OwnerActs) {
+        let report = owner_acts::report();
+        if parsed.json {
+            emit(&format!("{}\n", report.document()));
+        } else {
+            emit(&report.text());
+        }
+        return 0;
     }
     match execute(parsed.command) {
         Ok(Value::String(text)) => {
