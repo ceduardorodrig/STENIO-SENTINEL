@@ -805,13 +805,8 @@ fn read_open_rows(text: &str, prefix: &str) -> Vec<ParsedOpenRow> {
             continue;
         }
         let item = cells.get(item_col).cloned().unwrap_or_default();
-        let reference = ref_col
-            .and_then(|i| cells.get(i))
-            .cloned()
-            .unwrap_or_default();
-        let title = crate::opportunity::row_title(line, prefix)
-            .unwrap_or_default()
-            .to_string();
+        let reference = cell_at(&cells, ref_col);
+        let title = title_of(line, prefix);
         out.push(ParsedOpenRow {
             id,
             queue: prefix.to_string(),
@@ -957,30 +952,27 @@ pub fn parse_github_slug(url: &str) -> Option<String> {
     }
 }
 
-fn git_remote_slug(dir: &Path) -> Option<String> {
+/// Stdout of one `git` call in `dir`, or `None` when git fails.
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
-        .args(["config", "--get", "remote.origin.url"])
+        .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_github_slug(&String::from_utf8_lossy(&out.stdout))
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn git_remote_slug(dir: &Path) -> Option<String> {
+    parse_github_slug(&git_stdout(dir, &["config", "--get", "remote.origin.url"])?)
 }
 
 fn git_toplevel(dir: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let path = git_stdout(dir, &["rev-parse", "--show-toplevel"])?
+        .trim()
+        .to_string();
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
@@ -1094,13 +1086,9 @@ impl Report {
                     "line": r.line,
                     "title": r.title,
                     "field": r.field.as_str(),
-                    "fields": r.fields.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+                    "fields": field_names(&r.fields),
                     "verdict": r.verdict.as_str(),
-                    "matches": r.matches.iter().map(|m| json!({
-                        "field": m.field.as_str(),
-                        "kind": m.kind.as_str(),
-                        "value": m.value,
-                    })).collect::<Vec<_>>(),
+                    "matches": hits_json(&r.matches),
                 })
             })
             .collect();
@@ -1114,13 +1102,9 @@ impl Report {
                     "url": p.url,
                     "title": p.title,
                     "field": p.field.as_str(),
-                    "fields": p.fields.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+                    "fields": field_names(&p.fields),
                     "verdict": p.verdict.as_str(),
-                    "matches": p.matches.iter().map(|m| json!({
-                        "field": m.field.as_str(),
-                        "kind": m.kind.as_str(),
-                        "value": m.value,
-                    })).collect::<Vec<_>>(),
+                    "matches": hits_json(&p.matches),
                 })
             })
             .collect();
@@ -1340,6 +1324,34 @@ pub fn run_cli(argv: &[String]) -> i32 {
     }
 }
 
+/// The text of an optional column, empty when the row is shorter.
+fn cell_at(cells: &[String], col: Option<usize>) -> String {
+    col.and_then(|i| cells.get(i)).cloned().unwrap_or_default()
+}
+
+/// The row's bold title, empty when the line has none.
+fn title_of(line: &str, prefix: &str) -> String {
+    crate::opportunity::row_title(line, prefix)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn field_names(fields: &[Field]) -> Vec<&'static str> {
+    fields.iter().map(|f| f.as_str()).collect()
+}
+
+fn hits_json(hits: &[Hit]) -> Vec<Value> {
+    hits.iter()
+        .map(|m| {
+            json!({
+                "field": m.field.as_str(),
+                "kind": m.kind.as_str(),
+                "value": m.value,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,6 +1400,11 @@ mod tests {
 
     const HEAD: &str =
         "| ID | Item | Ref | Sev | State | Origin | Recurrence |\n|---|---|---|---|---|---|---|\n";
+
+    /// Writes the fixture queue: the table head and the given rows.
+    fn write_queue(vault: &Path, rows: &str) {
+        assert!(fs::write(vault.join("governance/backlog.md"), format!("{HEAD}{rows}")).is_ok());
+    }
 
     fn fixture_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("stenio-covers-{name}-{}", std::process::id()));
@@ -1538,15 +1555,9 @@ mod tests {
     fn evaluate_distinguishes_covered_partial_uncovered_and_unproven() {
         let vault = fixture_dir("eval");
         assert!(fs::create_dir_all(vault.join("governance")).is_ok());
-        assert!(
-            fs::write(
-                vault.join("governance/backlog.md"),
-                format!(
-                    "{HEAD}\
-| **GB-750** | **Stenio: FILE-ONLY.** Evidence: mentions `src/hub/owner.rs` generally. Acceptance: clean. Origin: 2026-12-09. Status: open. | [d](doc.md) | 🟡 | open | 2026-12-09 | — |\n"
-                ),
-            )
-            .is_ok()
+        write_queue(
+            &vault,
+            "| **GB-750** | **Stenio: FILE-ONLY.** Evidence: mentions `src/hub/owner.rs` generally. Acceptance: clean. Origin: 2026-12-09. Status: open. | [d](doc.md) | 🟡 | open | 2026-12-09 | — |\n",
         );
 
         let empty_forge = FakeForge::new();
@@ -1659,15 +1670,9 @@ mod tests {
     fn run_cli_end_to_end_handles_valid_json_usage_and_missing_vault() {
         let vault = fixture_dir("cli");
         assert!(fs::create_dir_all(vault.join("governance")).is_ok());
-        assert!(
-            fs::write(
-                vault.join("governance/backlog.md"),
-                format!(
-                    "{HEAD}\
-| **GB-755** | **Stenio: COVERS-TEST.** Evidence: `src/hub/grant.rs:35` defines `quota.override`. Acceptance: unit test passes. Origin: 2026-12-09. Status: open. | [d](doc.md) | 🟡 | open | 2026-12-09 | — |\n"
-                ),
-            )
-            .is_ok()
+        write_queue(
+            &vault,
+            "| **GB-755** | **Stenio: COVERS-TEST.** Evidence: `src/hub/grant.rs:35` defines `quota.override`. Acceptance: unit test passes. Origin: 2026-12-09. Status: open. | [d](doc.md) | 🟡 | open | 2026-12-09 | — |\n",
         );
         let src_root = env!("CARGO_MANIFEST_DIR");
 
