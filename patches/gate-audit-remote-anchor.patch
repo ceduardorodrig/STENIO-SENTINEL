@@ -1,0 +1,185 @@
+--- a/src/gate/audit.rs
++++ b/src/gate/audit.rs
+@@ -4,7 +4,6 @@
+ 
+ use regex::Regex;
+ use serde_json::{Map, Value, json};
+-use sha2::{Digest, Sha256};
+ use std::collections::BTreeMap;
+ use std::fs::{File, OpenOptions};
+ use std::io::{Read, Seek, SeekFrom, Write};
+@@ -147,13 +146,10 @@
+         .collect()
+ }
+ 
++/// The canonical hash of an entry. It lives in the module that anchors the record in the ledger,
++/// so the local line and the forwarded copy can never disagree about what a hash means.
+ fn digest(entry: &Map<String, Value>) -> String {
+-    let mut bare = entry.clone();
+-    bare.remove("hash");
+-    Sha256::digest(Value::Object(bare).to_string().as_bytes())
+-        .iter()
+-        .map(|b| format!("{b:02x}"))
+-        .collect()
++    crate::hub::gate_audit::entry_hash(entry)
+ }
+ 
+ fn hash_of(line: &str) -> Option<String> {
+@@ -253,8 +249,19 @@
+     Ok((text.lines().count(), gap))
+ }
+ 
++/// One entry as the writer left it: the file it went to, and the entry with its hash.
++pub struct Written {
++    pub path: PathBuf,
++    pub entry: Map<String, Value>,
++}
++
+ /// Appends one entry to today's file of this host under `dir`.
+-pub fn append(dir: &Path, mut entry: Map<String, Value>) -> std::io::Result<PathBuf> {
++pub fn append(dir: &Path, entry: Map<String, Value>) -> std::io::Result<PathBuf> {
++    append_written(dir, entry).map(|w| w.path)
++}
++
++/// Appends one entry and returns it whole, for the caller that must send it on as it was written.
++pub fn append_written(dir: &Path, mut entry: Map<String, Value>) -> std::io::Result<Written> {
+     std::fs::create_dir_all(dir)?;
+     let now = chrono::Utc::now();
+     let host = host_name();
+@@ -280,7 +287,7 @@
+     }
+     let hash = digest(&entry);
+     entry.insert("hash".into(), json!(hash));
+-    let line = format!("{}\n", Value::Object(entry));
++    let line = format!("{}\n", Value::Object(entry.clone()));
+     file.write_all(line.as_bytes())?;
+     write_head(
+         &path,
+@@ -289,7 +296,7 @@
+             hash,
+         },
+     )?;
+-    Ok(path)
++    Ok(Written { path, entry })
+ }
+ 
+ #[derive(Debug, Default)]
+--- a/src/gate/mod.rs
++++ b/src/gate/mod.rs
+@@ -7,7 +7,7 @@
+ //! itself, or a harness that does not call it. It never grants permission, evaluates the list
+ //! without the ledger, and lets everything else proceed.
+ 
+-mod audit;
++pub(crate) mod audit;
+ mod grant;
+ mod judge;
+ mod parse;
+@@ -652,7 +652,7 @@
+         );
+         put("detail", json!(said));
+     }
+-    if let Err(e) = audit::append(dir, entry) {
++    if let Err(e) = append_forwarded(dir, entry) {
+         eprintln!(
+             "stenio gate: the audit entry could not be written to {}: {e}",
+             dir.display()
+@@ -671,6 +671,21 @@
+     }
+ }
+ 
++/// Writes the entry, then sends it to the ledger server when one is declared. The local write
++/// happens first, and whatever the send does the decision stands: a send that fails leaves a
++/// `forward_failed` entry in the record, never a silent gap.
++fn append_forwarded(dir: &Path, entry: Map<String, Value>) -> std::io::Result<PathBuf> {
++    use crate::hub::gate_audit::{Send, note_failure, send_now};
++    let written = audit::append_written(dir, entry)?;
++    if let Send::Failed(why) = send_now(&written.entry) {
++        let append = |at: &Path, note: Map<String, Value>| audit::append(at, note).map(|_| ());
++        if let Err(e) = note_failure(dir, &written.entry, &why, append) {
++            eprintln!("stenio gate: the forward failure could not be recorded: {e}");
++        }
++    }
++    Ok(written.path)
++}
++
+ /// What the harness sent.
+ enum Input {
+     Payload(Value),
+@@ -850,6 +865,30 @@
+         #[arg(long, default_value_t = 20)]
+         show: usize,
+     },
++    /// The record this host keeps and the one the ledger server holds: read, verify, compare
++    Audit {
++        /// How far back, such as 90m, 24h or 7d
++        #[arg(long, default_value = "24h")]
++        since: String,
++        /// Read this folder instead of the configured one
++        #[arg(long)]
++        dir: Option<PathBuf>,
++        /// How many entries that were not simply allowed are printed
++        #[arg(long, default_value_t = 20)]
++        show: usize,
++        /// Read the entries forwarded to the ledger server
++        #[arg(long)]
++        remote: bool,
++        /// Check the remote chain end to end
++        #[arg(long = "verify-chain")]
++        verify_chain: bool,
++        /// List the local entries the server does not hold, and the other way round
++        #[arg(long)]
++        compare: bool,
++        /// Forward the local entries the server does not hold yet
++        #[arg(long = "forward")]
++        forward: bool,
++    },
+     /// Owner only, at a terminal: lift one rule for a limited time
+     Override {
+         #[arg(long)]
+@@ -965,7 +1004,7 @@
+     );
+     let host = policy::host();
+     let home = std::env::var("HOME").unwrap_or_default();
+-    audit::append(&audit_dir(&host, &home), entry).map_err(|e| e.to_string())?;
++    append_forwarded(&audit_dir(&host, &home), entry).map_err(|e| e.to_string())?;
+     println!(
+         "{rule} {} on this host",
+         if secs == 0 {
+@@ -1072,6 +1111,25 @@
+             })
+         }
+         Cmd::Report { since, dir, show } => show_report(&since, dir, show),
++        Cmd::Audit {
++            since,
++            dir,
++            show,
++            remote,
++            verify_chain,
++            compare,
++            forward,
++        } => Ok(crate::hub::gate_audit::run(
++            &crate::hub::gate_audit::Request {
++                since,
++                dir,
++                show,
++                remote,
++                verify_chain,
++                compare,
++                send: forward,
++            },
++        )),
+         Cmd::Override {
+             rule,
+             duration,
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2269,7 +2269,7 @@
+         }
+         Some("gate")
+             if std::env::var_os(isolate::IPC_ENV).is_some()
+-                && argv.get(2).map(String::as_str) == Some("report") =>
++                && matches!(argv.get(2).map(String::as_str), Some("report" | "audit")) =>
+         {
+             eprintln!("refused: the gate audit is the host's and is not visible inside a sandbox.");
+             std::process::exit(1)

@@ -1,0 +1,63 @@
+--- a/src/gate/policy.toml
++++ b/src/gate/policy.toml
+@@ -119,7 +119,6 @@
+     "stenio gate override !--help", "stenio hub quota override !--help", "stenio hub answer !--help",
+     "stenio hub reset-attempts !--help", "stenio hub approve-merge !--help", "stenio hub dismiss !--help",
+     "stenio-hub-owner answer|approve-merge|dismiss|reset-attempts !--help", "stenio-hub-owner quota override !--help",
+-    "stenio backlog adopt !--help", "stenio backlog close --without-receipt !--help",
+     "harness.sh apply", "sync-opencode-permissions.sh",
+     "hermes config set|edit|unset !--help", "hermes hooks revoke|accept !--help",
+ ]
+--- a/src/gate/selftest.rs
++++ b/src/gate/selftest.rs
+@@ -284,8 +284,6 @@
+         "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['gh', 'pr', 'merge', '1'])\nEOF",
+         MERGE,
+     ),
+-    ("stenio backlog adopt", SELF),
+-    ("stenio backlog close --without-receipt GB-1 --note x", SELF),
+     ("git \\\n push \\\n --force", HISTORY),
+ ];
+ 
+@@ -377,6 +375,10 @@
+     "cp new.toml ~/.config/stenio/dispatch.toml",
+     "sed -i s/a/b/ ~/.config/stenio/digest.toml",
+     "tee -a ~/.config/stenio/hub-remote.toml < in.txt",
++    // The engine records these two acts itself: `adopt` writes a `backlog_adopt` event, and
++    // `close --without-receipt` asks the owner in the process. GATE-SELF must not pre-deny them.
++    "stenio backlog adopt --queue GB --why x",
++    "stenio backlog close GB-1 --without-receipt",
+ ];
+ 
+ const WRITES_RED: &[(&str, &str)] = &[
+--- a/tests/gate_review.rs
++++ b/tests/gate_review.rs
+@@ -570,3 +570,28 @@
+     assert_eq!(code(&["hub", "guard", "--help"]), Some(0));
+     assert_eq!(code(&["hub", "claim", "--bogus"]), Some(2));
+ }
++
++/// GATE-SELF must not pre-deny what the engine records itself: `adopt` writes a `backlog_adopt`
++/// event, and `close --without-receipt` asks the owner inside the process. Both directions are
++/// pinned, so a pattern put back fails here and a guard write that stopped being denied also fails.
++#[test]
++fn r27_the_audited_backlog_verbs_are_allowed_and_a_guard_write_still_denies() {
++    let home = Home::new("r27");
++    for command in [
++        "stenio backlog adopt --queue GB --why x",
++        "stenio backlog close GB-1 --without-receipt",
++    ] {
++        let (code, said) = home.check(command);
++        assert_eq!(code, 0, "`{command}` must be allowed: {said}");
++        assert!(
++            !said.contains("GATE-SELF"),
++            "`{command}` still names GATE-SELF: {said}"
++        );
++    }
++    let (code, said) = home.check("echo x > ~/.hermes/config.yaml");
++    assert_eq!(code, 2, "an owner-only write must stay denied: {said}");
++    assert!(
++        said.contains("GATE-SELF"),
++        "the write must name GATE-SELF: {said}"
++    );
++}

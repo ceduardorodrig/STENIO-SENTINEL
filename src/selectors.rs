@@ -39,7 +39,10 @@ const SUBSYSTEM_TAGS: &[(&str, &[&str])] = &[
     ("infra", &["INFRA-"]),
     ("homelab", &["HOMELAB-"]),
     ("vault", &["VAULT-", "PROJECT-"]),
-    ("doc", &["DOC-", "BACKLOG-", "HOMELAB-BACKLOG-"]),
+    (
+        "doc",
+        &["DOC-", "BACKLOG-", "HOMELAB-BACKLOG-", "TRANSCRIPT-"],
+    ),
     ("gov", &["GOV-"]),
     ("gpu", &["GPU-"]),
     ("db", &["DB-"]),

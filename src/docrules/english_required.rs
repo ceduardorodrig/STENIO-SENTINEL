@@ -107,9 +107,15 @@ const BUILTIN_ALLOW: &[(&str, &str)] = &[
 ];
 
 /// Spans of a Markdown line that cite something instead of saying it.
+///
+/// GB-689: `governance/language-policy.md` says a quoted span is a citation with no restriction
+/// on quote style, so a single-quoted owner quote is stripped exactly as a double-quoted one is.
+/// The quote must not follow a letter or a digit, which is what tells a quoted Portuguese sentence
+/// from the apostrophe of a possessive (`Miracena's`): the Rust `regex` crate has no look-behind,
+/// so the preceding character is part of the match and is replaced by the same space as the span.
 static CITATION: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"``[^`]*``|`[^`]*`|\]\([^)]*\)|\[\[[^\]]*\]\]|<[^>]*>|https?://\S+|"[^"]*"|“[^”]*”|«[^»]*»|\([^()]*\bpt-BR\b[^()]*\)"#,
+        r#"``[^`]*``|`[^`]*`|\]\([^)]*\)|\[\[[^\]]*\]\]|<[^>]*>|https?://\S+|"[^"]*"|“[^”]*”|«[^»]*»|\([^()]*\bpt-BR\b[^()]*\)|(?:^|[^A-Za-z0-9])'[^'\n]*'"#,
     )
     .ok()
 });
@@ -1426,6 +1432,34 @@ fn self_test() -> Vec<(String, bool)> {
             "table-cell",
             "docs/new.md",
             "| Step | Note |\n|---|---|\n| 1 | falta conferir |\n",
+        ),
+        // GB-689: a single-quoted owner quote is a citation, and an apostrophe earlier in the line
+        // does not unbalance the pair.
+        count(
+            "single-quoted-citation",
+            &[
+                config,
+                base,
+                old,
+                (
+                    "docs/new.md",
+                    "The owner wrote 'não está pronto' on the ticket.\n",
+                ),
+            ],
+            0,
+        ),
+        count(
+            "single-quote-after-apostrophe",
+            &[
+                config,
+                base,
+                old,
+                (
+                    "docs/new.md",
+                    "Miracena's owner wrote 'não está pronto' on the ticket.\n",
+                ),
+            ],
+            0,
         ),
         one(
             "title-case-heading",

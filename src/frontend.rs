@@ -58,6 +58,95 @@ fn collect_namespaces(content: &str, needle: &str, namespaces: &mut Vec<String>)
     }
 }
 
+/// The calls that tell the user something went wrong. One list, so the catch-scoped check of
+/// FRONT-FEEDBACK-ON-ERROR (GB-665) cannot drift from the file-wide one.
+const FEEDBACK_CALLS: &[&str] = &[
+    "toast.",
+    "setErr",
+    "setError(",
+    "isErr",
+    "notify(",
+    "snackbar",
+    "alert(",
+    "showError(",
+    "onStatus(",
+    "setStatus(",
+    "setFeedback(",
+];
+
+fn has_visual_feedback(text: &str) -> bool {
+    FEEDBACK_CALLS.iter().any(|call| text.contains(call))
+}
+
+/// A catch that logs and then hands the work to a fallback which reports status
+/// (`return fallbackServerExtract(file, onStatusUpdate)`) is not a silent failure: the user hears
+/// from the path the catch hands over to. Only the statement right after the block counts.
+fn delegates_to_status_callback(lines: &[&str], end: usize) -> bool {
+    lines
+        .get(end + 1..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .is_some_and(|next| {
+            (next.starts_with("return ") || next.starts_with("return await "))
+                && ["onStatus", "setStatus", "onProgress", "onUpdate"]
+                    .iter()
+                    .any(|callback| next.contains(callback))
+        })
+}
+
+/// Inclusive line spans of the `catch` blocks of a TypeScript source, by brace depth.
+///
+/// GB-665: the rule has to know whether the `console.error` and the feedback call sit in the same
+/// catch path. A `catch` is the keyword, not the stem of `catchError(`, and a block closes when the
+/// depth that its own `{` opened returns to zero.
+fn catch_spans(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for (idx, line) in lines.iter().copied().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let Some(at) = line.find("catch") else {
+            continue;
+        };
+        let before_is_word = line[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        let after = line[at + "catch".len()..].trim_start();
+        if !before_is_word || !(after.starts_with('{') || after.starts_with('(')) {
+            continue;
+        }
+        let (mut depth, mut started, mut end) = (0i32, false, idx);
+        'block: for (offset, body) in lines[idx..].iter().enumerate() {
+            for c in body.chars() {
+                if !started {
+                    // Everything before the `{` that opens the block is the catch clause itself.
+                    if c == '{' {
+                        started = true;
+                        depth = 1;
+                    }
+                    continue;
+                }
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = idx + offset;
+                    break 'block;
+                }
+            }
+        }
+        if started && depth == 0 && !spans.iter().any(|(start, _)| *start == idx) {
+            spans.push((idx, end));
+        }
+    }
+    spans
+}
+
 pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) -> Vec<Violation> {
     let mut violations = Vec::new();
     let path_str = path.to_string_lossy().to_string();
@@ -338,19 +427,16 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 11. PERF-GPU-ZERO-REPAINT: Prohibition of Paint Transitions on 3D Elements ──
+    // One implementation. A paint-property transition repaints wherever it sits; on a
+    // 3D/tilt grid it repaints every frame, which is why the rule is named for it.
     if path_str.ends_with(".css") || path_str.ends_with(".tsx") {
         for (line_idx, line) in content.lines().enumerate() {
-            let has_paint_transition = (line.contains("transition:")
-                || line.contains("transition "))
-                && (line.contains("box-shadow") || line.contains("backdrop-filter"))
-                && (line.contains("magic-card")
-                    || line.contains("card-cell")
-                    || line.contains("tilt"));
-
-            let has_tsx_paint_anim = line.contains("magic-card-tilt-container")
+            let transitions_paint = (line.contains("transition:") || line.contains("transition "))
+                && (line.contains("box-shadow") || line.contains("backdrop-filter"));
+            let tilt_transition = line.contains("magic-card-tilt-container")
                 && (line.contains("transition-colors") || line.contains("transition-all"));
 
-            if (has_paint_transition || has_tsx_paint_anim)
+            if (transitions_paint || tilt_transition)
                 && !whitelist.is_ignored(&path_str, "PERF-GPU-ZERO-REPAINT", line)
             {
                 violations.push(Violation {
@@ -368,22 +454,21 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 12. PERF-NO-LAYOUT-THRASH: Prohibition of Synchronous DOM Geometry Reads ──
-    if (path_str.ends_with(".tsx") || path_str.ends_with(".ts"))
-        && (content.contains("handleMouseMove")
-            || content.contains("onMouseMove")
-            || content.contains("pointermove"))
-    {
+    // One implementation: the read is the violation wherever it runs (it is worst inside a
+    // pointer stream at 1000Hz); the sanctioned pattern is a rect cached in a ref.
+    if path_str.ends_with(".tsx") || path_str.ends_with(".ts") {
+        let is_cached = content.contains("boundsRef.current")
+            || content.contains("isHoveredRef.current")
+            || content.contains("rectCache");
         for (line_idx, line) in content.lines().enumerate() {
+            // GB-467: the same read in bracket notation (`el["getBoundingClientRect"]()`).
+            let squashed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            let bracket_read = squashed.contains("[\"getBoundingClientRect\"]")
+                || squashed.contains("['getBoundingClientRect']");
             let calls_geometry = line.contains(".getBoundingClientRect()")
                 || line.contains(".offsetWidth")
-                || line.contains(".offsetHeight");
-
-            // Permitted if explicit hover/cache check exists on same line or in file
-            let is_cached = line.contains("boundsRef")
-                || line.contains("isHoveredRef")
-                || line.contains("rectCache")
-                || content.contains("boundsRef.current")
-                || content.contains("rectCacheRef");
+                || line.contains(".offsetHeight")
+                || bracket_read;
 
             if calls_geometry
                 && !is_cached
@@ -404,25 +489,25 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 13. PERF-GPU-CONTAINMENT: CSS Containment in Dense Card Grids ───
-    if path_str.contains("features/arandu/components/") && path_str.ends_with(".tsx") {
-        if content.contains("<MagicCard")
-            && (content.contains(".map(") || content.contains("cards.map"))
-            && !content.contains("card-cell")
-            && !content.contains("contain-content")
-        {
-            if !whitelist.is_ignored(&path_str, "PERF-GPU-CONTAINMENT", "<MagicCard") {
-                violations.push(Violation {
-                    rule_id: "PERF-GPU-CONTAINMENT".to_string(),
-                    rule_name: "Card Grid Missing CSS Containment (.card-cell)".to_string(),
-                    severity: Severity::Warning,
-                    file_path: path_str.clone(),
-                    line_number: 1,
-                    snippet: "<MagicCard rendered in loop without card-cell wrapper".to_string(),
-                    message: "Component iterates over card collections without a '.card-cell' wrapper. Missing CSS containment triggers cascading repaints across neighbor cards during 3D tilt/hover.".to_string(),
-                    suggestion: Some("Wrap each card inside <div className=\"card-cell\"><MagicCard ... /></div>.".to_string()),
-                });
-            }
-        }
+    // One implementation: a 3D card rendered without a containment wrapper invalidates its
+    // siblings on tilt; the wrapper is the sanctioned form, whatever the file path.
+    if path_str.ends_with(".tsx")
+        && content.contains("<MagicCard")
+        && !content.contains("card-cell")
+        && !content.contains("contain-content")
+        && !content.contains("contain: content")
+        && !whitelist.is_ignored(&path_str, "PERF-GPU-CONTAINMENT", "<MagicCard")
+    {
+        violations.push(Violation {
+            rule_id: "PERF-GPU-CONTAINMENT".to_string(),
+            rule_name: "Card Grid Missing CSS Containment (.card-cell)".to_string(),
+            severity: Severity::Warning,
+            file_path: path_str.clone(),
+            line_number: 1,
+            snippet: "<MagicCard rendered without a card-cell wrapper".to_string(),
+            message: "MagicCard is rendered without a '.card-cell' (or 'contain: content') wrapper. Missing CSS containment triggers cascading repaints across neighbor cards during 3D tilt/hover.".to_string(),
+            suggestion: Some("Wrap each card inside <div className=\"card-cell\"><MagicCard ... /></div>.".to_string()),
+        });
     }
 
     // ── 14. PERF-GPU-WILL-CHANGE: Dynamic will-change vs Static Allocation ───
@@ -479,29 +564,32 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     // ── 16. FRONT-FEEDBACK-ON-ERROR: Visual Error Feedback in UI ──────────
+    // One implementation: the error that is only logged is the violation; feedback that sits in
+    // the same catch path as the log is the answer (GB-665), and a log outside every catch still
+    // falls back to what the file declares.
     if (path_str.ends_with(".tsx") || path_str.ends_with(".ts"))
         && !path_str.ends_with(".test.ts")
         && !path_str.ends_with(".test.tsx")
-        && (path_str.contains("components/")
-            || path_str.contains("features/")
-            || path_str.contains("pages/")
-            || path_str.contains("hooks/"))
     {
-        for (line_idx, line) in content.lines().enumerate() {
+        let lines: Vec<&str> = content.lines().collect();
+        let spans = catch_spans(&lines);
+        let file_feedback = has_visual_feedback(content);
+        for (line_idx, line) in lines.iter().enumerate() {
             let is_bare_console_error =
                 line.contains("console.error(") || line.contains("console.warn(");
             if is_bare_console_error {
-                // Checks whether the file or proximate context provides visual feedback
-                let has_visual_feedback = content.contains("toast.")
-                    || content.contains("setErr")
-                    || content.contains("isErr")
-                    || content.contains("notify(")
-                    || content.contains("snackbar")
-                    || content.contains("alert(");
+                let caught = spans
+                    .iter()
+                    .find(|(start, end)| *start <= line_idx && line_idx <= *end);
+                let feedback = match caught {
+                    Some((start, end)) => {
+                        has_visual_feedback(&lines[*start..=*end].join("\n"))
+                            || delegates_to_status_callback(&lines, *end)
+                    }
+                    None => file_feedback,
+                };
 
-                if !has_visual_feedback
-                    && !whitelist.is_ignored(&path_str, "FRONT-FEEDBACK-ON-ERROR", line)
-                {
+                if !feedback && !whitelist.is_ignored(&path_str, "FRONT-FEEDBACK-ON-ERROR", line) {
                     violations.push(Violation {
                         rule_id: "FRONT-FEEDBACK-ON-ERROR".to_string(),
                         rule_name: "Silent UI Error Without Visual User Feedback".to_string(),
@@ -1136,4 +1224,103 @@ pub fn audit_frontend_file(path: &Path, content: &str, whitelist: &Whitelist) ->
     }
 
     violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reported(path: &str, content: &str, id: &str) -> bool {
+        audit_frontend_file(Path::new(path), content, &Whitelist::default())
+            .iter()
+            .any(|v| v.rule_id == id)
+    }
+
+    /// The six rules that used to be evaluated twice now have one detector each. These pin the
+    /// surviving predicate: the construct fires, the sanctioned form stays silent.
+    #[test]
+    fn every_merged_rule_fires_on_the_construct_and_spares_the_sanctioned_form() {
+        let cases: [(&str, &str, &str, &str); 6] = [
+            (
+                "PERF-GPU-ZERO-REPAINT",
+                "a.css",
+                ".a { transition: box-shadow 1s; }",
+                ".a { transition: opacity 1s; }",
+            ),
+            (
+                "PERF-NO-LAYOUT-THRASH",
+                "a.tsx",
+                "const r = el.getBoundingClientRect();",
+                "const r = cachedRect.current;",
+            ),
+            (
+                "PERF-GPU-CONTAINMENT",
+                "a.tsx",
+                "<MagicCard />",
+                "<div className=\"card-cell\"><MagicCard /></div>",
+            ),
+            (
+                "PERF-GPU-WILL-CHANGE",
+                "a.css",
+                ".a { will-change: transform; }",
+                ".a:hover { will-change: transform; }",
+            ),
+            (
+                "FRONT-MODULAR-HOOKS",
+                "pages/a.tsx",
+                "const r = await fetch(url);",
+                "const r = useData();",
+            ),
+            (
+                "FRONT-FEEDBACK-ON-ERROR",
+                "a.tsx",
+                "console.error(e)",
+                "toast.error(e)",
+            ),
+        ];
+        for (id, path, bad, good) in cases {
+            assert!(reported(path, bad, id), "{id}: silent on {bad:?}");
+            assert!(!reported(path, good, id), "{id}: fires on {good:?}");
+        }
+    }
+
+    /// GB-467: bracket notation is the same forced reflow as the dot form, and a rect cached in
+    /// a ref is the sanctioned read.
+    #[test]
+    fn layout_thrash_matches_both_notations_and_spares_a_cached_rect() {
+        for read in [
+            "const r = el.getBoundingClientRect();",
+            "const r = el[\"getBoundingClientRect\"]();",
+            "const r = el[ 'getBoundingClientRect' ]()",
+            "const w = el.offsetWidth;",
+        ] {
+            assert!(reported("a.tsx", read, "PERF-NO-LAYOUT-THRASH"), "{read}");
+        }
+        assert!(!reported(
+            "a.tsx",
+            "const r = el.getBoundingClientRect();\nboundsRef.current = r;",
+            "PERF-NO-LAYOUT-THRASH"
+        ));
+    }
+
+    /// GB-665: feedback in the same catch path is the answer, so the log alone is not a finding;
+    /// a log-only catch next to a catch that does notify is still one.
+    #[test]
+    fn feedback_is_judged_inside_the_catch_path_that_logs() {
+        let together = "try {\n  save();\n} catch (err) {\n  setError(err.message);\n  console.error(err);\n}\n";
+        assert!(!reported("a.tsx", together, "FRONT-FEEDBACK-ON-ERROR"));
+        let elsewhere = "try {\n  save();\n} catch (err) {\n  toast.error(err.message);\n}\ntry {\n  load();\n} catch (err) {\n  console.warn(err);\n}\n";
+        assert!(reported("a.tsx", elsewhere, "FRONT-FEEDBACK-ON-ERROR"));
+        assert!(reported(
+            "a.tsx",
+            "console.error(e)\n",
+            "FRONT-FEEDBACK-ON-ERROR"
+        ));
+        // The two witnesses of the row: an error state in the catch, and a catch that hands over
+        // to a fallback carrying the status callback.
+        let state = "try {\n  save();\n} catch (err) {\n  console.error(err);\n  setErrorMessage(err.message);\n}\n";
+        assert!(!reported("a.tsx", state, "FRONT-FEEDBACK-ON-ERROR"));
+        let fallback = "async function extract(file: File, onStatusUpdate: Status) {\n  try {\n    return await decode(file);\n  } catch (err) {\n    console.warn('fallback', err);\n  }\n  return fallbackServerExtract(file, onStatusUpdate);\n}\n";
+        assert!(!reported("a.ts", fallback, "FRONT-FEEDBACK-ON-ERROR"));
+    }
 }

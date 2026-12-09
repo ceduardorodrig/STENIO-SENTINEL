@@ -1800,6 +1800,28 @@ const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// The object an annotated tag points to, which is never the commit it names.
 const TAG_OBJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+/// The two `refs/tags/<tag>` arguments `git ls-remote` needs: the tag and its peeled object.
+fn tag_refs(tag: &str) -> (String, String) {
+    (format!("refs/tags/{tag}"), format!("refs/tags/{tag}^{{}}"))
+}
+
+/// The argv of the `gh run list` the release preflight reads, for one commit.
+fn gh_runs_argv(commit: &str) -> Vec<String> {
+    [
+        "gh",
+        "run",
+        "list",
+        "--commit",
+        commit,
+        "--json",
+        "workflowName,status,conclusion",
+        "--limit",
+        "50",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One `[[package]]` block of a `Cargo.lock`, enough for [`lockfile_versions`].
@@ -2015,14 +2037,9 @@ fn auto_answers(a: &RelArgs) -> std::collections::BTreeMap<String, (i32, String)
         git(&["rev-parse", "--verify", "-q", &format!("refs/tags/{tag}")]),
         (1, String::new()),
     );
+    let (tag_ref, tag_peel) = tag_refs(&tag);
     m.insert(
-        git(&[
-            "ls-remote",
-            "--tags",
-            "origin",
-            &format!("refs/tags/{tag}"),
-            &format!("refs/tags/{tag}^{{}}"),
-        ]),
+        git(&["ls-remote", "--tags", "origin", &tag_ref, &tag_peel]),
         ok(""),
     );
     m.insert(
@@ -2046,21 +2063,7 @@ fn auto_answers(a: &RelArgs) -> std::collections::BTreeMap<String, (i32, String)
             .join(",");
         (0, format!("[{body}]"))
     };
-    m.insert(
-        key(&[
-            "gh",
-            "run",
-            "list",
-            "--commit",
-            SHA_A,
-            "--json",
-            "workflowName,status,conclusion",
-            "--limit",
-            "50",
-        ]
-        .map(String::from)),
-        runs(["success", "success"]),
-    );
+    m.insert(key(&gh_runs_argv(SHA_A)), runs(["success", "success"]));
     m
 }
 
@@ -2086,6 +2089,7 @@ fn auto_cases() -> Vec<(String, bool)> {
     a.skip_ci = false;
     let repo = a.repo.display().to_string();
     let tag = a.tag.clone();
+    let (tag_ref, tag_peel) = tag_refs(&tag);
     let pass = auto_preflight(&Fake(auto_answers(&a)), &a)
         .is_ok_and(|p| p.version == "4.18.0" && p.commit == SHA_A && p.runs == 2 && p.commits == 2);
     let key_of = |args: &[&str]| {
@@ -2119,13 +2123,7 @@ fn auto_cases() -> Vec<(String, bool)> {
     });
     let remote_tag = auto_verdict(&a, |m| {
         m.insert(
-            key_of(&[
-                "ls-remote",
-                "--tags",
-                "origin",
-                &format!("refs/tags/{tag}"),
-                &format!("refs/tags/{tag}^{{}}"),
-            ]),
+            key_of(&["ls-remote", "--tags", "origin", &tag_ref, &tag_peel]),
             (0, format!("{SHA_A}\trefs/tags/{tag}\n")),
         );
     });
@@ -2136,45 +2134,19 @@ fn auto_cases() -> Vec<(String, bool)> {
         );
     });
     let red = auto_verdict(&a, |m| {
-        let full = std::collections::BTreeMap::from([
+        let full = std::collections::BTreeMap::from([(
+            key(&gh_runs_argv(SHA_A)),
             (
-                key(
-                    &[
-                        "gh",
-                        "run",
-                        "list",
-                        "--commit",
-                        SHA_A,
-                        "--json",
-                        "workflowName,status,conclusion",
-                        "--limit",
-                        "50",
-                    ]
-                    .map(String::from),
-                ),
-                (
-                    0,
-                    "[{\"workflowName\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"workflowName\":\"docker\",\"status\":\"completed\",\"conclusion\":\"failure\"}]"
-                        .to_string(),
-                ),
+                0,
+                "[{\"workflowName\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"workflowName\":\"docker\",\"status\":\"completed\",\"conclusion\":\"failure\"}]"
+                    .to_string(),
             ),
-        ]);
+        )]);
         m.extend(full);
     });
     let short = auto_verdict(&a, |m| {
         m.insert(
-            key(&[
-                "gh",
-                "run",
-                "list",
-                "--commit",
-                SHA_A,
-                "--json",
-                "workflowName,status,conclusion",
-                "--limit",
-                "50",
-            ]
-            .map(String::from)),
+            key(&gh_runs_argv(SHA_A)),
             (
                 0,
                 "[{\"workflowName\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]"
@@ -2422,20 +2394,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     a13.skip_ci = false;
     let mut ci_failed = scripted(&a13, "4.18.0");
     ci_failed.insert(
-        key(
-            &[
-                "gh",
-                "run",
-                "list",
-                "--commit",
-                SHA_A,
-                "--json",
-                "workflowName,status,conclusion",
-                "--limit",
-                "50",
-            ]
-            .map(String::from),
-        ),
+        key(&gh_runs_argv(SHA_A)),
         (
             0,
             r#"[{"workflowName":"ci","status":"completed","conclusion":"success"},{"workflowName":"docker","status":"completed","conclusion":"failure"},{"workflowName":"release","status":"completed","conclusion":"success"}]"#

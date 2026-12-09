@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::backlog::{self, audit_backlog};
 use crate::baseline::Whitelist;
 use crate::build_paths;
+use crate::compose_refs;
 use crate::config::SteniocheckConfig;
 use crate::cv::audit_curriculum_vitae;
 use crate::doc::audit_documentation;
@@ -585,6 +586,26 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         report.violations.extend(found);
     }
 
+    // ── Gate/path parity of the scan itself (GATE-PATH-PARITY, GB-638) ─────
+    let should_audit_parity = is_hub_active
+        && (tag_lower.as_deref() == Some("arch") || tag_lower.is_none())
+        && only_rule.is_none_or(|s| s.eq_ignore_ascii_case(crate::gateparity::RULE_ID));
+    if should_audit_parity {
+        report
+            .violations
+            .extend(crate::gateparity::audit(&req.path));
+    }
+
+    // ── Hub ledger exports (HUB-ROW-FINAL-WITHOUT-RECEIPT, GB-637) ─────────
+    let should_audit_row_receipts = (is_hub_active || is_vault_active)
+        && (tag_lower.as_deref() == Some("agent") || tag_lower.is_none())
+        && only_rule.is_none_or(|s| s.eq_ignore_ascii_case(crate::rowreceipt::RULE_ID));
+    if should_audit_row_receipts {
+        report
+            .violations
+            .extend(crate::rowreceipt::audit(&req.path));
+    }
+
     // ── Build paths (BUILD-PATH-EXISTS, GB-193) ────────────────────────────
     // A COPY/ADD source, a compose build declaration and a relative bind mount are resolved
     // against the tree the build would read; the build is the only other place that notices a
@@ -597,6 +618,23 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         let found = build_paths::audit(&req.path);
         report.total_files_scanned += found.total_files_scanned;
         build_messages = found.messages;
+        let mut found_violations = found.violations;
+        selectors::retain_tag(&mut found_violations, tag_lower.as_deref(), &all_rules);
+        report.violations.extend(found_violations);
+    }
+
+    // ── Compose file references (COMPOSE-FILE-REF-EXISTS, GB-655) ──────────
+    // An `env_file`, a `configs`/`secrets` `file`, an `include` path and an `extends.file` are
+    // resolved against the compose file's directory; nothing reads them at review, and a deploy on
+    // another host is where a rename shows up.
+    let should_audit_compose_refs = (is_hub_active || is_homelab_active)
+        && (tag_lower.as_deref() == Some("infra") || tag_lower.is_none())
+        && only_rule.is_none_or(|s| s.eq_ignore_ascii_case(compose_refs::RULE_ID));
+    let mut compose_messages = Vec::new();
+    if should_audit_compose_refs {
+        let found = compose_refs::audit(&req.path);
+        report.total_files_scanned += found.total_files_scanned;
+        compose_messages = found.messages;
         let mut found_violations = found.violations;
         selectors::retain_tag(&mut found_violations, tag_lower.as_deref(), &all_rules);
         report.violations.extend(found_violations);
@@ -794,6 +832,11 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
             should_audit_build && !build_messages.is_empty(),
             "Build Path Subsystem (Dockerfile & Compose)",
             build_messages,
+        ),
+        (
+            should_audit_compose_refs && !compose_messages.is_empty(),
+            "Compose Reference Subsystem",
+            compose_messages,
         ),
         (
             is_vault_active && !vault_messages.is_empty(),
