@@ -248,11 +248,14 @@ fn release_engine_needs_the_release_claim() -> Fallible {
     assert!(foreign.out.contains("is held by"), "{}", foreign.out);
     assert!(!foreign.out.contains("tag-local"), "{}", foreign.out);
     let bypass = release(&other, &["--without-lease"])?;
+    // Which refusal reads depends on the host: with an owner signer enrolled only a signed
+    // grant lifts the claim, without one only an interactive terminal does. Both refuse.
     assert!(
-        bypass.out.contains("interactive terminal"),
+        bypass.out.contains("interactive terminal") || bypass.out.contains("needs --grant"),
         "{}",
         bypass.out
     );
+    assert!(!bypass.out.contains("tag-local"), "{}", bypass.out);
     // The holder passes the gate and fails later, on the tag that does not exist.
     let mine = release(&holder, &[])?;
     assert!(mine.out.contains("PASS lease"), "{}", mine.out);
@@ -459,12 +462,16 @@ fn a_spent_row_waits_for_the_owner() -> Fallible {
     let over = f.claim(&worker, "row:GB-001", "1m")?;
     assert_eq!(over.code, 1);
     assert!(over.err.contains("[attempts]"), "{}", over.err);
-    let reset = f.run(
-        &["hub", "reset-attempts", "--row", "GB-001", "--reason", "x"],
-        "",
-    )?;
-    assert_eq!(reset.code, 1);
-    assert!(reset.err.contains("owner_only"), "{}", reset.err);
+    // GB-751: an agent resets the budget with a reason, the event records via=agent, and the
+    // third reset inside 24 h is the owner's decision again.
+    let reset_args = ["hub", "reset-attempts", "--row", "GB-001", "--reason", "x"];
+    let reset = f.run(&reset_args, "")?;
+    assert_eq!(reset.code, 0, "{}", reset.err);
+    assert!(reset.out.contains("via: agent"), "{}", reset.out);
+    assert_eq!(f.run(&reset_args, "")?.code, 0);
+    let third = f.run(&reset_args, "")?;
+    assert_eq!(third.code, 1);
+    assert!(third.err.contains("owner_only"), "{}", third.err);
     Ok(())
 }
 

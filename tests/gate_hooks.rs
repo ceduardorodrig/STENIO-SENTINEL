@@ -194,10 +194,11 @@ fn every_judged_call_is_recorded_and_redacted() {
 }
 
 #[test]
-fn an_override_needs_the_owner_at_a_terminal() {
+fn an_override_of_an_ordinary_rule_is_a_record_and_the_trust_anchor_stays_a_persons() {
     let home = Home::new("owner");
     let ledger = home.0.join("hub.db");
-    let out = home.stenio(
+    // GB-753: no terminal and no typed word; the lift is recorded.
+    let lift = home.stenio(
         &[
             "gate",
             "override",
@@ -208,11 +209,38 @@ fn an_override_needs_the_owner_at_a_terminal() {
             "--reason",
             "x",
         ],
-        "GATE-POWER\n",
+        "",
         &ledger,
     );
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(home.hook(FORCE).status.code(), Some(2));
+    // A host that enforces signed grants (GB-834 shape) answers with the grant line instead, and
+    // never with the terminal refusal this row removed.
+    let said = String::from_utf8_lossy(&lift.stderr).to_string();
+    assert!(
+        lift.status.code() == Some(0) || said.contains("needs a grant the owner signed"),
+        "{lift:?}"
+    );
+    assert!(
+        !said.contains("interactive terminal") && !said.contains("agent session"),
+        "{said}"
+    );
+    // The trust anchor still needs a person at a terminal: a pipe is refused.
+    let trust = home.stenio(
+        &[
+            "gate",
+            "override",
+            "--rule",
+            "GATE-TRUST",
+            "--for",
+            "1h",
+            "--reason",
+            "x",
+            "--match",
+            "abcdef",
+        ],
+        "GATE-TRUST\n",
+        &ledger,
+    );
+    assert_eq!(trust.status.code(), Some(1), "{trust:?}");
 }
 
 #[test]

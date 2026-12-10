@@ -5,7 +5,7 @@ Description=One pass of the Stenio dispatcher
 [Service]
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
-ExecStart=%h/.local/bin/stenio dispatch once
+ExecStart=%h/.cargo/bin/stenio dispatch once
 # A refusal (disabled, stopped, no runner) is exit 1: the unit shows as failed, on purpose.
 TimeoutStartSec=infinity
 KillMode=control-group

@@ -531,18 +531,13 @@ pub fn dispatch_with_trust(
             });
         }
         "attempts_reset" => {
-            if client.role != Role::Owner {
-                return Err(HubError::refused(
-                    "owner_only",
-                    "only a client with the owner role may reset the attempts of a row",
-                    "the owner runs it from an owner client or on the server host",
-                ));
-            }
+            // An owner client resets under the grant rules; any other role resets as an agent,
+            // which records the act and is capped (GB-751).
             return ledger::reset_attempts(
                 &mut store,
                 &required(&args, "row")?,
                 &required(&args, "reason")?,
-                true,
+                client.role == Role::Owner,
             );
         }
         "merge_approve" => {
