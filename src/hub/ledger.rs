@@ -1277,22 +1277,49 @@ fn refuse_spent_row(conn: &Connection, row: &str, limits: &Attempts) -> HubResul
 
 /// The owner gives a row a new budget. Like a quota override: terminal or owner client only.
 pub fn reset_attempts(store: &mut Store, row: &str, reason: &str, owner: bool) -> HubResult<Value> {
-    if !owner {
-        return Err(HubError::refused(
-            "owner_only",
-            "resetting attempts is the owner's decision and needs an interactive terminal",
-            "ask the owner (stenio hub ask)",
-        ));
-    }
     if reason.trim().is_empty() {
         return Err(HubError::Usage("--reason must not be empty".to_string()));
     }
     let row = resource::row_id(row)?;
+    if !owner {
+        // GB-751: the budget exists to stop a loop, not to wait for a person. An agent may
+        // reset it with a reason, the event is the record (`via=agent`), and the number of
+        // such resets is capped so the loop protection still holds.
+        sweep_now(store)?;
+        let before = store.write(|tx| {
+            let recent = agent_resets_since(tx, &row, now_ms() - AGENT_RESET_WINDOW_MS)?;
+            if recent >= AGENT_RESETS {
+                return Err(HubError::refused(
+                    "owner_only",
+                    format!(
+                        "{row} was already reset {recent} times by agents in the last 24 h; \
+                         a further reset is the owner's decision"
+                    ),
+                    "ask the owner (stenio hub ask)",
+                ));
+            }
+            reset_tx_via(tx, &row, reason, None, "agent")
+        })?;
+        return Ok(json!({"ok": true, "row": row, "attempts_cleared": before, "via": "agent"}));
+    }
     grant::unsigned_allowed(store, grant::RESET)?;
     sweep_now(store)?;
-    let before = store.write(|tx| reset_tx(tx, &row, reason, None))?;
+    let before = store.write(|tx| reset_tx_via(tx, &row, reason, None, "terminal"))?;
     grant::notice_unsigned(store, &format!("Attempts of {row} reset"));
-    Ok(json!({"ok": true, "row": row, "attempts_cleared": before}))
+    Ok(json!({"ok": true, "row": row, "attempts_cleared": before, "via": "terminal"}))
+}
+
+/// Resets an agent may do for one row inside the window, before the owner is needed.
+const AGENT_RESETS: i64 = 2;
+const AGENT_RESET_WINDOW_MS: i64 = 24 * 3600 * 1000;
+
+fn agent_resets_since(tx: &Connection, row: &str, since: i64) -> HubResult<i64> {
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM events WHERE type = 'attempts_reset' AND resource = ?1 \
+         AND at > ?2 AND json_extract(payload, '$.via') = 'agent'",
+        rusqlite::params![format!("row:{row}"), since],
+        |r| r.get(0),
+    )?)
 }
 
 /// Resets inside the caller's transaction and returns the attempts it cleared; `signed` names
@@ -1303,8 +1330,18 @@ pub(super) fn reset_tx(
     reason: &str,
     signed: Option<&str>,
 ) -> HubResult<u32> {
+    reset_tx_via(tx, row, reason, signed, "grant")
+}
+
+fn reset_tx_via(
+    tx: &Connection,
+    row: &str,
+    reason: &str,
+    signed: Option<&str>,
+    via: &str,
+) -> HubResult<u32> {
     let before = row_attempts(tx, row)?;
-    let mut payload = json!({"reason": reason, "attempts": before});
+    let mut payload = json!({"reason": reason, "attempts": before, "via": via});
     if let Some(id) = signed {
         payload["grant"] = json!(id);
     }

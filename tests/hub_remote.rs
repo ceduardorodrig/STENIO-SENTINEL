@@ -446,16 +446,15 @@ fn served_guard_protects_trees_and_binds_sub_agents() -> Fallible {
 }
 
 #[test]
-fn only_an_owner_client_may_reset_attempts() -> Fallible {
+fn any_client_may_reset_attempts_and_the_agent_path_is_capped() -> Fallible {
     let f = Fixture::new("attempts")?;
-    // The terminal check comes first on a client, so neither role passes from a script.
-    for name in ["alpha", "boss"] {
-        f.refused(
-            name,
-            &["reset-attempts", "--row", "GB-001", "--reason", "x"],
-            "owner_only",
-        )?;
-    }
+    // GB-751: the server decides by role. A worker client resets as an agent (recorded, capped
+    // at two per row per day); the owner client goes through the grant rules.
+    let args = ["reset-attempts", "--row", "GB-001", "--reason", "x"];
+    f.ok("alpha", &args)?;
+    f.ok("alpha", &args)?;
+    f.refused("alpha", &args, "owner_only")?;
+    f.ok("boss", &args)?;
     Ok(())
 }
 

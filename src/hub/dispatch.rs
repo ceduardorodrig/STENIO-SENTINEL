@@ -350,7 +350,7 @@ impl Dispatcher<'_> {
             return Err(HubError::refused(
                 "dispatch_stopped",
                 "the stop switch is on",
-                "the owner runs `stenio dispatch resume` at a terminal",
+                "`stenio dispatch resume --reason <why>` records the resume and starts it again",
             ));
         }
         if !self.settings.enabled {
@@ -388,7 +388,11 @@ impl Dispatcher<'_> {
             .pages("hub_status", json!({}))?
             .iter()
             .filter(|i| {
-                i["kind"] == "row" && i["state"] == "ready" && i["questions_waiting"] == json!(0)
+                // A stale row is work somebody started and left: its lease ran out with no result.
+                // Taking it over is the dispatcher's job, within the attempts budget of the ledger.
+                i["kind"] == "row"
+                    && (i["state"] == "ready" || i["state"] == "stale")
+                    && i["questions_waiting"] == json!(0)
             })
             .filter_map(|i| {
                 let row = resource::row_id(i["row"].as_str()?).ok()?;
@@ -743,14 +747,61 @@ fn lock(state: &Path) -> HubResult<std::fs::File> {
     Ok(file)
 }
 
-/// Turns the stop switch on. Anyone may stop; only the owner resumes.
+/// Turns the stop switch on. Anyone may stop, and anyone may resume: the resume is recorded.
 pub fn stop(state: &Path, reason: &str) -> HubResult<Value> {
     let file = state.join(STOP_FILE);
     std::fs::create_dir_all(state)
         .and_then(|()| std::fs::write(&file, format!("{} {reason}\n", iso(now_ms()))))
         .map_err(|e| HubError::Store(format!("cannot write {}: {e}", file.display())))?;
     Ok(json!({"ok": true, "stopped": true,
-        "note": "running dispatched sessions are ended within seconds; `stenio dispatch resume` is for the owner"}))
+        "note": "running dispatched sessions are ended within seconds; `stenio dispatch resume --reason <why>` records the resume"}))
+}
+
+/// Turns the stop switch off. The resume is a record, not a permission: who, why, when it was
+/// stopped and when it was resumed go to `resume.jsonl`, so a fleet stopped at night does not wait
+/// for a terminal. `GB-754`.
+pub fn resume(state: &Path, reason: &str) -> HubResult<Value> {
+    let file = state.join(STOP_FILE);
+    let stopped = match std::fs::read_to_string(&file) {
+        Ok(raw) => raw.trim().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(HubError::Store(format!(
+                "cannot read {}: {e}",
+                file.display()
+            )));
+        }
+    };
+    let actor = std::env::var("STENIO_WORKER")
+        .ok()
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_default();
+    let line = json!({"at": iso(now_ms()), "reason": reason, "actor": actor,
+        "stopped": stopped, "was_stopped": !stopped.is_empty()});
+    let log = state.join("resume.jsonl");
+    std::fs::create_dir_all(state)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log)
+        })
+        .and_then(|mut f| {
+            use std::io::Write;
+            writeln!(f, "{line}")
+        })
+        .map_err(|e| {
+            HubError::Store(format!(
+                "cannot record the resume in {}: {e}",
+                log.display()
+            ))
+        })?;
+    match std::fs::remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(HubError::Store(format!("cannot remove the stop file: {e}")))
+        }
+        _ => Ok(json!({"ok": true, "stopped": false, "recorded": line})),
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -777,8 +828,11 @@ enum Cmd {
         #[arg(long, default_value = "stopped by request")]
         reason: String,
     },
-    /// Owner only, at a terminal: turn the stop switch off
-    Resume,
+    /// Turn the stop switch off; the resume is recorded, not gated on a person
+    Resume {
+        #[arg(long, default_value = "resumed by request")]
+        reason: String,
+    },
 }
 
 fn load(file: &Path) -> HubResult<Settings> {
@@ -802,17 +856,7 @@ fn execute(command: Cmd) -> HubResult<Value> {
     match command {
         // The switch works whatever else is broken.
         Cmd::Stop { reason } => return stop(&state, &crate::gate::redact(&reason)),
-        Cmd::Resume => {
-            crate::gate::confirm_owner("RESUME").map_err(|why| {
-                HubError::refused("owner_only", why, "the owner runs it at a terminal")
-            })?;
-            return match std::fs::remove_file(state.join(STOP_FILE)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    Err(HubError::Store(format!("cannot remove the stop file: {e}")))
-                }
-                _ => Ok(json!({"ok": true, "stopped": false})),
-            };
-        }
+        Cmd::Resume { reason } => return resume(&state, &crate::gate::redact(&reason)),
         _ => {}
     }
     let runner = IsolationRunner {

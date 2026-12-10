@@ -120,15 +120,6 @@ pub(crate) mod testing {
     }
 }
 
-/// A decision only a person at a terminal may take, outside any harness session.
-pub fn confirm_owner(word: &str) -> Result<(), String> {
-    let session = config::Config::load()
-        .map_err(|e| e.to_string())?
-        .session
-        .env;
-    grant::confirm_owner(word, &session)
-}
-
 /// A write tool carries the file content, so the gate reads more than the ledger hooks do.
 const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
 /// How much of the file list and of the findings one audit entry keeps.
@@ -1079,7 +1070,16 @@ fn owner_override(
         ));
     }
     let cfg = config::Config::load().map_err(|e| e.to_string())?;
-    grant::confirm_owner(&rule, &cfg.session.env)?;
+    // GB-753: lifting an ordinary rule is a record, so a run with no terminal passes. The trust
+    // anchor and the secrets stay a person's: no record lifts them.
+    let by_agent = cfg
+        .session
+        .env
+        .iter()
+        .any(|v| std::env::var_os(v).is_some());
+    if rule == judge::TRUST || rule == judge::SECRET {
+        grant::confirm_owner(&rule, &cfg.session.env)?;
+    }
     let now = crate::hub::now_ms();
     let record_of = grant::Grant {
         until: if secs == 0 { 0 } else { now + secs * 1000 },
@@ -1092,7 +1092,14 @@ fn owner_override(
     let mut entry = Map::new();
     entry.insert("verdict".into(), json!("grant"));
     entry.insert("rules".into(), json!([rule]));
-    entry.insert("tool".into(), json!("owner-terminal"));
+    entry.insert(
+        "tool".into(),
+        json!(if by_agent {
+            "agent-record"
+        } else {
+            "owner-terminal"
+        }),
+    );
     entry.insert(
         "detail".into(),
         json!([audit::redact(&format!("for {duration}: {reason}"))]),

@@ -212,10 +212,16 @@ fn a_row_closes_only_on_a_receipt_and_a_hand_move_is_found() {
         std::fs::read_to_string(queue.join("backlog.md")).expect("read"),
         active
     );
-    // The owner's flag is refused to a caller that is not at a terminal.
+    // GB-752: the flag is a record, so a caller that is not at a terminal passes it (dry run here).
     let mut forced = close.to_vec();
-    forced.push("--without-receipt");
-    assert_eq!(home.said(&forced).0, 1);
+    forced.extend(["--without-receipt", "--dry-run"]);
+    let (code, text) = home.said(&forced);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("unverified HB-140"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(queue.join("backlog.md")).expect("read"),
+        active
+    );
 
     // Watching starts, a close with a matching receipt passes and stays clean.
     let (code, text) = home.said(&["backlog", "adopt", "--path", &root, "--worker", &worker]);
