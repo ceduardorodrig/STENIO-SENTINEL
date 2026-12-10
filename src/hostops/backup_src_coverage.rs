@@ -58,13 +58,15 @@ pub const EXPLAIN: RuleExplanation = RuleExplanation {
 
 /// Fixed read-only command run on each declared host.
 ///
-/// Emits `##no-docker` when no `docker` binary is installed, `##none` when zero containers are
+/// Emits one `##src|<dir>` line per `SRC_DIRS` entry of `/etc/config-backup.conf` (the backup
+/// stores entry `D` under `<mirror>/<host>/<basename D>/`), `##no-docker` when no `docker` binary is installed, `##none` when zero containers are
 /// running, or one line per unique running compose stack:
 /// `project|working_dir|config_files|path=mtime:sha256;...`
 ///
 /// Only the three standard compose labels plus file mtime/SHA-256 are read: no environment
 /// variables, command lines, or file contents leave the host.
-pub const PROBE: &str = r#"if ! command -v docker >/dev/null 2>&1; then echo '##no-docker'; exit 0; fi
+pub const PROBE: &str = r###"if ! command -v docker >/dev/null 2>&1; then echo '##no-docker'; exit 0; fi
+if [ -r /etc/config-backup.conf ]; then bash -c '. /etc/config-backup.conf >/dev/null 2>&1; for d in "${SRC_DIRS[@]}"; do printf "##src|%s\n" "$d"; done' 2>/dev/null || true; fi
 ids=$(docker ps -q) || exit 1
 if [ -z "$ids" ]; then echo '##none'; exit 0; fi
 rows=$(printf '%s\n' "$ids" | xargs -r docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}') || exit 1
@@ -94,7 +96,7 @@ printf '%s\n' "$rows" | sort -u | while IFS='|' read -r proj wd files; do
     IFS=$OLDIFS
   fi
   printf '%s|%s|%s|%s\n' "$proj" "$wd" "$files" "$meta"
-done"#;
+done"###;
 
 /// Live metadata for one compose config file on a host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -116,6 +118,8 @@ pub struct ComposeStack {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ParsedHost {
     pub no_docker: bool,
+    /// Backup transfer roots the host itself declares.
+    pub src_dirs: Vec<String>,
     pub stacks: Vec<ComposeStack>,
     pub notes: Vec<String>,
 }
@@ -252,7 +256,12 @@ pub fn clean_abs_path(raw: &str) -> Option<String> {
 /// 1. `<host_mirror>/<abs without leading />`
 /// 2. `<host_mirror>/golden/<abs without leading />`
 /// 3. For `/home/<user>/<dir>/.../<file>` (at least 4 path components), `<host_mirror>/<dir>/.../<file>`
-pub fn mirror_candidates(host_mirror: &Path, abs_host_path: &str) -> Vec<PathBuf> {
+/// 4. For a path under a declared transfer root `D`, `<host_mirror>/<basename D>/<path below D>`
+pub fn mirror_candidates(
+    host_mirror: &Path,
+    abs_host_path: &str,
+    src_dirs: &[String],
+) -> Vec<PathBuf> {
     let Some(clean) = clean_abs_path(abs_host_path) else {
         return Vec::new();
     };
@@ -261,6 +270,19 @@ pub fn mirror_candidates(host_mirror: &Path, abs_host_path: &str) -> Vec<PathBuf
     let parts: Vec<&str> = rel.split('/').collect();
     if parts.len() >= 4 && parts[0] == "home" && !parts[1].is_empty() {
         out.push(host_mirror.join(parts[2..].join("/")));
+    }
+    for root in src_dirs {
+        let Some(below) = clean.strip_prefix(root.as_str()) else {
+            continue;
+        };
+        let Some(name) = Path::new(root).file_name() else {
+            continue;
+        };
+        if below.is_empty() {
+            out.push(host_mirror.join(name));
+        } else if let Some(rest) = below.strip_prefix('/') {
+            out.push(host_mirror.join(name).join(rest));
+        }
     }
     out
 }
@@ -319,6 +341,10 @@ pub fn parse_host_output(text: &str) -> ParsedHost {
         }
         if trimmed == "##no-docker" {
             parsed.no_docker = true;
+            continue;
+        }
+        if let Some(raw) = trimmed.strip_prefix("##src|") {
+            parsed.src_dirs.extend(clean_abs_path(raw));
             continue;
         }
         if trimmed.starts_with("##") {
@@ -397,8 +423,12 @@ fn file_mtime_secs(path: &Path) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
-fn check_config_file(host_mirror: &Path, file: &ConfigFileMeta) -> FileVerdict {
-    let found = mirror_candidates(host_mirror, &file.path)
+fn check_config_file(
+    host_mirror: &Path,
+    file: &ConfigFileMeta,
+    src_dirs: &[String],
+) -> FileVerdict {
+    let found = mirror_candidates(host_mirror, &file.path, src_dirs)
         .into_iter()
         .find(|p| p.is_file());
     let Some(mirror_file) = found else {
@@ -433,6 +463,7 @@ pub fn evaluate_stack(
     host: &str,
     stack: &ComposeStack,
     mirror_root: &Path,
+    src_dirs: &[String],
 ) -> (StackRow, Option<Violation>) {
     let host_mirror = mirror_root.join(host);
     let display_wd = if stack.working_dir.is_empty() {
@@ -455,7 +486,7 @@ pub fn evaluate_stack(
         } else {
             COMPOSE_CANDIDATES.iter().find_map(|name| {
                 let candidate_abs = format!("{}/{name}", stack.working_dir.trim_end_matches('/'));
-                mirror_candidates(&host_mirror, &candidate_abs)
+                mirror_candidates(&host_mirror, &candidate_abs, src_dirs)
                     .into_iter()
                     .find(|p| p.is_file())
             })
@@ -490,7 +521,7 @@ pub fn evaluate_stack(
     let mut missing = Vec::new();
     let mut stale = Vec::new();
     for file in &stack.config_files {
-        match check_config_file(&host_mirror, file) {
+        match check_config_file(&host_mirror, file, src_dirs) {
             FileVerdict::Covered(p) => {
                 let rel = p
                     .strip_prefix(mirror_root)
@@ -704,7 +735,7 @@ pub fn evaluate_fleet(
                         });
                         continue;
                     };
-                    let (row, violation) = evaluate_stack(host, stack, mirror);
+                    let (row, violation) = evaluate_stack(host, stack, mirror, &parsed.src_dirs);
                     match row.status {
                         CoverageStatus::Uncovered => report.uncovered += 1,
                         CoverageStatus::Stale => report.stale += 1,
@@ -1122,7 +1153,7 @@ mod tests {
     #[test]
     fn mirror_candidates_never_fall_back_to_basename_or_strip_srv() {
         let host_mirror = Path::new("/mirror/node-a");
-        let srv = mirror_candidates(host_mirror, "/srv/data/app/compose.yml");
+        let srv = mirror_candidates(host_mirror, "/srv/data/app/compose.yml", &[]);
         assert_eq!(
             srv,
             vec![
@@ -1135,12 +1166,12 @@ mod tests {
         assert!(!srv.contains(&PathBuf::from("/mirror/node-a/app/compose.yml")));
 
         // Home-rooted full paths preserve the directory hierarchy under `/home/<user>/`.
-        let home = mirror_candidates(host_mirror, "/home/ops/data/pihole/compose.yml");
+        let home = mirror_candidates(host_mirror, "/home/ops/data/pihole/compose.yml", &[]);
         assert!(home.contains(&PathBuf::from("/mirror/node-a/data/pihole/compose.yml")));
         assert!(!home.contains(&PathBuf::from("/mirror/node-a/pihole/compose.yml")));
 
         // A file directly in `/home/<user>/compose.yml` does not collapse to bare `compose.yml`.
-        let bare_home = mirror_candidates(host_mirror, "/home/ops/compose.yml");
+        let bare_home = mirror_candidates(host_mirror, "/home/ops/compose.yml", &[]);
         assert!(!bare_home.contains(&PathBuf::from("/mirror/node-a/compose.yml")));
     }
 
@@ -1187,6 +1218,27 @@ mod tests {
         assert_eq!(after.stale, 0);
         assert!(after.violations.is_empty());
         assert_eq!(after.rows[0].covered, "yes");
+        Ok(())
+    }
+
+    #[test]
+    fn declared_transfer_root_maps_to_its_basename_in_the_mirror() -> std::io::Result<()> {
+        let scratch = Scratch::under(&std::env::temp_dir())?;
+        let mirror = scratch.path().join("mirror");
+        let copy = mirror.join("node-a/data/stack/compose.yml");
+        std::fs::create_dir_all(mirror.join("node-a/data/stack"))?;
+        std::fs::write(&copy, "services: {}\n")?;
+        let sha = crate::util::sha256_file_hex(&copy).unwrap_or_default();
+        let row = format!(
+            "stack|/srv/data/stack|/srv/data/stack/compose.yml|/srv/data/stack/compose.yml=1:{sha}\n"
+        );
+        let run =
+            |probe: String| evaluate_fleet(&[("node-a".to_string(), Ok(probe))], Some(&mirror));
+
+        assert_eq!(run(format!("##src|/srv/data\n{row}")).uncovered, 0);
+        // No declared root, or a root that is only a string prefix: not covered.
+        assert_eq!(run(row.clone()).uncovered, 1);
+        assert_eq!(run(format!("##src|/srv/dat\n{row}")).uncovered, 1);
         Ok(())
     }
 
