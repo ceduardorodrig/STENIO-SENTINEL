@@ -228,7 +228,9 @@ impl Harness {
         }
         let cargo_bin = home.join(".cargo/bin");
         fs::create_dir_all(&cargo_bin).expect("create cargo bin");
-        for tool in ["cargo", "rustc", "rustfmt"] {
+        // `cargo fmt` is the external subcommand `cargo-fmt`: a CI runner has it only beside the
+        // other proxies in `~/.cargo/bin`, so the test HOME must carry it too.
+        for tool in ["cargo", "cargo-fmt", "rustc", "rustfmt"] {
             let real = find_tool(tool);
             symlink(real, cargo_bin.join(tool)).expect("symlink rust tool");
         }
