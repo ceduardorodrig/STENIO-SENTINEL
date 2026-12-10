@@ -161,10 +161,7 @@ fn argument<'v>(args: &'v Value, names: &[&str]) -> Option<&'v str> {
 
 /// The payload shapes of Claude Code, Hermes, OpenCode (through its plugin) and Antigravity.
 fn action_of(payload: &Value) -> Action {
-    let (tool, args) = match payload.get("toolCall") {
-        Some(call) => (call.get("name"), call.get("args")),
-        None => (payload.get("tool_name"), payload.get("tool_input")),
-    };
+    let (tool, args) = hooks::tool_call_parts(payload);
     let tool = tool
         .and_then(Value::as_str)
         .unwrap_or_default()

@@ -330,6 +330,23 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
     ]
 }
 
+fn parse_ip(text: &str) -> std::net::IpAddr {
+    text.parse()
+        .unwrap_or_else(|_| std::net::Ipv4Addr::LOCALHOST.into())
+}
+
+fn infra_reach_one(host: &str, port: u16, read_only: bool) -> Result<super::net::Reach, String> {
+    reach(
+        NetworkProfile::Infrastructure,
+        &[],
+        &[Internal {
+            host: parse_ip(host),
+            port,
+            read_only,
+        }],
+    )
+}
+
 fn net_cases() -> Vec<(&'static str, bool)> {
     let declared = parse("local_endpoints = [\"100.64.1.2:11434\", \"127.0.0.1:8080\"]");
     let host = host_networks(
@@ -373,37 +390,24 @@ fn net_cases() -> Vec<(&'static str, bool)> {
             .iter()
             .any(|x| x.endpoint == addr(ip, port) && x.read_only == read_only)
     };
-    let ip = |text: &str| -> std::net::IpAddr {
-        text.parse()
-            .unwrap_or_else(|_| std::net::Ipv4Addr::LOCALHOST.into())
-    };
     let collides = reach(
         NetworkProfile::Infrastructure,
         &[],
         &[
             Internal {
-                host: ip("10.1.2.20"),
+                host: parse_ip("10.1.2.20"),
                 port: 9092,
                 read_only: true,
             },
             Internal {
-                host: ip("10.1.2.21"),
+                host: parse_ip("10.1.2.21"),
                 port: 9092,
                 read_only: true,
             },
         ],
     )
     .is_err();
-    let privileged = reach(
-        NetworkProfile::Infrastructure,
-        &[],
-        &[Internal {
-            host: ip("10.1.2.22"),
-            port: 80,
-            read_only: true,
-        }],
-    )
-    .is_err();
+    let privileged = infra_reach_one("10.1.2.22", 80, true).is_err();
     // A read-only endpoint on a public address would be reached directly, in front of the relay:
     // it is refused; a writable public endpoint is explicit and stays allowed.
     let public_read_only =
@@ -411,26 +415,8 @@ fn net_cases() -> Vec<(&'static str, bool)> {
             .is_err()
             && parse("[[internal_endpoint]]\nhost = \"1.1.1.1\"\nport = 9090\nread_only = false\n")
                 .is_ok()
-            && reach(
-                NetworkProfile::Infrastructure,
-                &[],
-                &[Internal {
-                    host: ip("1.1.1.1"),
-                    port: 9090,
-                    read_only: true,
-                }],
-            )
-            .is_err()
-            && reach(
-                NetworkProfile::Infrastructure,
-                &[],
-                &[Internal {
-                    host: ip("1.1.1.1"),
-                    port: 9090,
-                    read_only: false,
-                }],
-            )
-            .is_ok();
+            && infra_reach_one("1.1.1.1", 9090, true).is_err()
+            && infra_reach_one("1.1.1.1", 9090, false).is_ok();
     // The network profile of a run: the infrastructure one needs the ledger and a row that is
     // still open in the active queue; a missing, closed or unknown row stays closed.
     let grants = (|| -> std::io::Result<bool> {

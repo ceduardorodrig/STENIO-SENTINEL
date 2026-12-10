@@ -139,3 +139,17 @@ pub fn sha256_file_hex(path: &Path) -> Option<String> {
             .collect(),
     )
 }
+
+/// A compiled pattern, built once per call site; `None` only for a broken literal.
+macro_rules! re {
+    ($pat:expr) => {{
+        static RE: ::std::sync::OnceLock<Option<::regex::Regex>> = ::std::sync::OnceLock::new();
+        RE.get_or_init(|| ::regex::Regex::new($pat).ok()).as_ref()
+    }};
+}
+pub(crate) use re;
+
+/// True when `re` compiled and matches `text`.
+pub fn regex_hit(re: Option<&regex::Regex>, text: &str) -> bool {
+    re.is_some_and(|r| r.is_match(text))
+}

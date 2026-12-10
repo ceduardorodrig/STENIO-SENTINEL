@@ -447,6 +447,23 @@ fn lasting(args: &Map<String, Value>, max: i64) -> HubResult<i64> {
 }
 
 /// The scope of a request: the parameters without the instant, and how long the effect lasts.
+fn scope_question(
+    conn: &Connection,
+    args: &Map<String, Value>,
+    allowed: &[&str],
+    p: &mut Map<String, Value>,
+) -> HubResult<()> {
+    let id = args
+        .get("question")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| HubError::Usage("missing argument 'question'".to_string()))?;
+    let (sha, _, state) = question_digest(conn, id)?;
+    ledger::require_question_state(id, &state, allowed)?;
+    p.insert("question".into(), json!(id));
+    p.insert("question_sha256".into(), json!(sha));
+    Ok(())
+}
+
 fn scope(
     conn: &Connection,
     act: &str,
@@ -460,40 +477,14 @@ fn scope(
             secs = Some(lasting(args, quota::OVERRIDE_MAX_SECS as i64)?);
         }
         ANSWER => {
-            let id = args
-                .get("question")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| HubError::Usage("missing argument 'question'".to_string()))?;
-            let (sha, _, state) = question_digest(conn, id)?;
-            if state != "waiting" {
-                return Err(HubError::refused(
-                    "answered",
-                    format!("question {id} is already {state}"),
-                    "stenio hub questions",
-                ));
-            }
-            p.insert("question".into(), json!(id));
-            p.insert("question_sha256".into(), json!(sha));
+            scope_question(conn, args, &["waiting"], &mut p)?;
             p.insert(
                 "answer".into(),
                 json!(limited(args, "answer", ANSWER_CHARS)?),
             );
         }
         DISMISS => {
-            let id = args
-                .get("question")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| HubError::Usage("missing argument 'question'".to_string()))?;
-            let (sha, _, state) = question_digest(conn, id)?;
-            if !["waiting", "defaulted", "retired"].contains(&state.as_str()) {
-                return Err(HubError::refused(
-                    "answered",
-                    format!("question {id} is already {state}"),
-                    "stenio hub questions",
-                ));
-            }
-            p.insert("question".into(), json!(id));
-            p.insert("question_sha256".into(), json!(sha));
+            scope_question(conn, args, &["waiting", "defaulted", "retired"], &mut p)?;
         }
         RESET => {
             let row = resource::row_id(given(args, "row")?)?;
@@ -1129,6 +1120,21 @@ fn scope_error(why: String) -> HubError {
     HubError::refused("scope", why, "request a new grant")
 }
 
+fn verified_question_id(tx: &Transaction<'_>, doc: &Doc) -> HubResult<i64> {
+    let id = doc
+        .params
+        .get("question")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| scope_error("no question".to_string()))?;
+    let (sha, _, _) = question_digest(tx, id)?;
+    if sha != doc.text("question_sha256") {
+        return Err(scope_error(format!(
+            "question {id} is not the one that was signed"
+        )));
+    }
+    Ok(id)
+}
+
 /// Performs a hub act, only with the parameters the owner signed.
 fn apply(
     tx: &Transaction<'_>,
@@ -1147,31 +1153,11 @@ fn apply(
             quota::override_tx(tx, doc.text("account"), until, &doc.reason, Some(&doc.id))
         }
         ANSWER => {
-            let id = doc
-                .params
-                .get("question")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| scope_error("no question".to_string()))?;
-            let (sha, _, _) = question_digest(tx, id)?;
-            if sha != doc.text("question_sha256") {
-                return Err(scope_error(format!(
-                    "question {id} is not the one that was signed"
-                )));
-            }
+            let id = verified_question_id(tx, doc)?;
             ledger::answer_tx(tx, id, doc.text("answer"), "grant", Some(&doc.id))
         }
         DISMISS => {
-            let id = doc
-                .params
-                .get("question")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| scope_error("no question".to_string()))?;
-            let (sha, _, _) = question_digest(tx, id)?;
-            if sha != doc.text("question_sha256") {
-                return Err(scope_error(format!(
-                    "question {id} is not the one that was signed"
-                )));
-            }
+            let id = verified_question_id(tx, doc)?;
             super::owner::end_question_tx(tx, id, None, &doc.reason, Some(&doc.id)).map(|_| ())
         }
         RESET => {

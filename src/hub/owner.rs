@@ -413,6 +413,38 @@ fn not_approved() -> HubError {
     )
 }
 
+fn check_approval_args(pulls: &[String], secs: u64, shape: &str) -> HubResult<()> {
+    if pulls.is_empty() || !(1..=APPROVAL_MAX_SECS).contains(&secs) {
+        return Err(HubError::Usage(format!(
+            "give at least one --pr {shape} and --for up to 168h"
+        )));
+    }
+    Ok(())
+}
+
+fn confirm_approval(
+    forge: &dyn Forge,
+    pulls: &[String],
+    secs: u64,
+    before_read: impl FnOnce() -> HubResult<()>,
+    confirm: impl FnOnce(&str) -> bool,
+) -> HubResult<Vec<Pin>> {
+    check_approval_args(pulls, secs, "owner/name#number")?;
+    before_read()?;
+    let (pins, text) = batch(forge, pulls)?;
+    if !confirm(&text) {
+        return Err(not_approved());
+    }
+    Ok(pins)
+}
+
+fn record_batch(store: &mut Store, pins: &[Pin], secs: u64, via: &str) -> HubResult<Value> {
+    let until = now_ms() + (secs as i64) * 1000;
+    let done = store.write(|tx| record_approvals(tx, pins, until, via, None))?;
+    Ok(json!({"ok": true, "approved": done, "until": iso(until),
+        "next": "an agent merges each with: stenio hub merge --repo <owner/name> --pr <n>"}))
+}
+
 /// Shows the whole batch and records one approval per head if `confirm` says yes to it.
 pub fn approve(
     store: &mut Store,
@@ -421,20 +453,14 @@ pub fn approve(
     secs: u64,
     confirm: impl FnOnce(&str) -> bool,
 ) -> HubResult<Value> {
-    if pulls.is_empty() || !(1..=APPROVAL_MAX_SECS).contains(&secs) {
-        return Err(HubError::Usage(
-            "give at least one --pr owner/name#number and --for up to 168h".to_string(),
-        ));
-    }
-    grant::unsigned_allowed(store, grant::MERGE)?;
-    let (pins, text) = batch(forge, pulls)?;
-    if !confirm(&text) {
-        return Err(not_approved());
-    }
-    let until = now_ms() + (secs as i64) * 1000;
-    let done = store.write(|tx| record_approvals(tx, &pins, until, "terminal", None))?;
-    Ok(json!({"ok": true, "approved": done, "until": iso(until),
-        "next": "an agent merges each with: stenio hub merge --repo <owner/name> --pr <n>"}))
+    let pins = confirm_approval(
+        forge,
+        pulls,
+        secs,
+        || grant::unsigned_allowed(store, grant::MERGE),
+        confirm,
+    )?;
+    record_batch(store, &pins, secs, "terminal")
 }
 
 /// The owner's workstation half: read each head (and its files) with this machine's forge, show
@@ -447,15 +473,7 @@ pub fn approve_remote(
     secs: u64,
     confirm: impl FnOnce(&str) -> bool,
 ) -> HubResult<Value> {
-    if pulls.is_empty() || !(1..=APPROVAL_MAX_SECS).contains(&secs) {
-        return Err(HubError::Usage(
-            "give at least one --pr owner/name#number and --for up to 168h".to_string(),
-        ));
-    }
-    let (pins, text) = batch(forge, pulls)?;
-    if !confirm(&text) {
-        return Err(not_approved());
-    }
+    let pins = confirm_approval(forge, pulls, secs, || Ok(()), confirm)?;
     let pins: Vec<String> = pins.iter().map(ToString::to_string).collect();
     send("merge_approve", json!({"pulls": pins, "for_secs": secs}))
 }
@@ -464,11 +482,7 @@ pub fn approve_remote(
 /// mandatory (the host cannot read the forge), and a signed grant still overrides the older
 /// terminal path when grants are enforced.
 pub fn record_from_workstation(store: &mut Store, pulls: &[String], secs: u64) -> HubResult<Value> {
-    if pulls.is_empty() || !(1..=APPROVAL_MAX_SECS).contains(&secs) {
-        return Err(HubError::Usage(
-            "give at least one --pr owner/name#number@<full head> and --for up to 168h".to_string(),
-        ));
-    }
+    check_approval_args(pulls, secs, "owner/name#number@<full head>")?;
     grant::unsigned_allowed(store, grant::MERGE)?;
     let pins = pulls
         .iter()
@@ -477,10 +491,7 @@ pub fn record_from_workstation(store: &mut Store, pulls: &[String], secs: u64) -
     if let Some(item) = pins.iter().find(|item| item.head.is_none()) {
         return Err(unreadable(format!("{item}: no head pinned")));
     }
-    let until = now_ms() + (secs as i64) * 1000;
-    let done = store.write(|tx| record_approvals(tx, &pins, until, "workstation", None))?;
-    Ok(json!({"ok": true, "approved": done, "until": iso(until),
-        "next": "an agent merges each with: stenio hub merge --repo <owner/name> --pr <n>"}))
+    record_batch(store, &pins, secs, "workstation")
 }
 
 /// Refuses an owner command that runs inside an agent session or without a terminal.
