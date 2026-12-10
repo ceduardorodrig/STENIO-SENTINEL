@@ -1107,7 +1107,7 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             send("answer", json!({"id": id, "text": text, "via": via}))
         }
         Cmd::ResetAttempts { row, reason } => {
-            owner::at_owner_terminal()?;
+            // The server decides by role: owner client under grant rules, others as an agent.
             send("attempts_reset", json!({"row": row, "reason": reason}))
         }
         Cmd::Questions { all, cursor } => send("questions", json!({"all": all, "cursor": cursor})),
@@ -1460,8 +1460,10 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             "wave-report is handled before the ledger choice".to_string(),
         )),
         Cmd::ResetAttempts { row, reason } => {
-            owner::at_owner_terminal()?;
-            ledger::reset_attempts(&mut open()?, &row, &reason, true)
+            // The owner at a terminal resets under the grant rules; anyone else resets as an
+            // agent, which records the act and is capped (GB-751).
+            let owner = owner::at_owner_terminal().is_ok();
+            ledger::reset_attempts(&mut open()?, &row, &reason, owner)
         }
         Cmd::Questions { all, cursor } => view::questions_view(&mut open()?, all, cursor),
         Cmd::Grant { command } => command.run(|op, args| {

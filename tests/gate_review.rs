@@ -529,6 +529,22 @@ fn r21_an_override_match_covers_only_its_own_command() {
     let grant = json!({"rule": "GATE-POWER", "until": now + 600_000, "reason": "t",
         "matching": "test-host", "at": now});
     std::fs::write(state.join("overrides.jsonl"), format!("{grant}\n")).expect("grant");
+    // On a host where the owner enrolled a signer, a typed override covers nothing: only a
+    // signed grant does. The binary reads that file from a fixed system path on purpose (no
+    // variable may redirect trust), so the test asserts what holds on this host.
+    let enrolled = [
+        "/etc/stenio-hub/owner-signers.toml",
+        "/etc/stenio/owner-signers.toml",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists());
+    if enrolled {
+        for command in ["ssh test-host reboot", "ssh other-host reboot"] {
+            let (code, said) = home.command_hook(command);
+            assert_eq!(code, 2, "{command}: {said}");
+        }
+        return;
+    }
     for command in [
         "ssh test-host reboot",
         "ssh test-host 'sudo reboot'",

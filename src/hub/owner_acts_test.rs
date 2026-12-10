@@ -217,8 +217,20 @@ fn report_json_and_text_cover_every_act_with_real_file_lines() -> Outcome {
     assert_eq!(never["audit_line_equivalent"], json!(false));
     assert_eq!(never["signed_grant_can_lift"], json!(false));
 
-    assert_eq!(rep.gate_primitives.len(), 3);
-    assert_eq!(rep.non_owner_terminal_sites.len(), 2);
+    assert_eq!(
+        rep.gate_primitives.len(),
+        NON_ACT_SITES
+            .iter()
+            .filter(|s| s.category == NonActCategory::GatePrimitive)
+            .count()
+    );
+    assert_eq!(
+        rep.non_owner_terminal_sites.len(),
+        NON_ACT_SITES
+            .iter()
+            .filter(|s| s.category == NonActCategory::NonOwnerTerminalCheck)
+            .count()
+    );
     Ok(())
 }
 

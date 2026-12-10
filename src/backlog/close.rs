@@ -569,7 +569,7 @@ struct CloseArgs {
     dry_run: bool,
     #[arg(
         long,
-        help = "Owner only, at a terminal: resolve rows that have no receipt (recorded as unverified)"
+        help = "Resolve rows that have no receipt; the close is recorded as unverified with the note as the only proof"
     )]
     without_receipt: bool,
     #[arg(
@@ -639,12 +639,13 @@ fn collect_items(a: &CloseArgs) -> Result<Vec<CloseItem>, String> {
 }
 
 /// GB-475: a row is resolved only on a receipt; one without it may be discarded (and is reported
-/// as unverified), or resolved by the owner at a terminal.
+/// as unverified), or resolved with `--without-receipt`, which is a record and not a permission
+/// (GB-752): the absence of a receipt is the fact that is written down, not a reason to wait for
+/// a person.
 pub fn proven(
     items: &[CloseItem],
     unverified: &[String],
     without_receipt: bool,
-    owner: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let bare: Vec<&str> = items
         .iter()
@@ -655,7 +656,7 @@ pub fn proven(
         return Ok(());
     }
     if without_receipt {
-        return owner();
+        return Ok(());
     }
     Err(format!(
         "no_receipt: {} cannot be closed as resolved without a replay receipt; nothing written. \
@@ -708,9 +709,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         eprintln!("{}", crate::hub::guard::failure_text(&e));
         return e.exit_code();
     }
-    if let Err(why) = proven(&items, &unverified, a.without_receipt, || {
-        crate::gate::confirm_owner("UNVERIFIED")
-    }) {
+    if let Err(why) = proven(&items, &unverified, a.without_receipt) {
         eprintln!("{why}");
         return 1;
     }
