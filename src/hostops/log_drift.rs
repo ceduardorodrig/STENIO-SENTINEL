@@ -333,44 +333,19 @@ pub fn judge_host(host: &str, text: &str, severity: Severity) -> HostVerdict {
 /// Probes the whole fleet, each host in its own thread so one stalled edge VM does not hide the
 /// others. Order of the report follows [`DOCKER_HOSTS`], never the thread that finished first.
 pub fn audit_fleet(hosts: &[&str], severity: Severity) -> FleetReport {
-    let results: Vec<(String, Option<Result<String, String>>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = hosts
-            .iter()
-            .map(|host| {
-                let name = (*host).to_string();
-                let worker = name.clone();
-                let handle =
-                    scope.spawn(move || super::host_run_secs(&worker, PROBE, PROBE_TIMEOUT_SECS));
-                (name, handle)
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|(name, handle)| match handle.join() {
-                Ok(out) => (name, Some(out)),
-                // A panicked worker is a host nobody read: never a silent gap.
-                Err(_) => (name, None),
-            })
-            .collect()
-    });
+    let results = super::fleet_probe(hosts, PROBE, PROBE_TIMEOUT_SECS);
     let mut report = FleetReport::default();
     for (host, out) in results {
         match out {
-            Some(Ok(text)) => {
+            Ok(text) => {
                 report.hosts_read += 1;
                 let verdict = judge_host(&host, &text, severity);
                 report.checked += verdict.checked;
                 report.violations.extend(verdict.violations);
                 report.notes.extend(verdict.notes);
             }
-            Some(Err(why)) => {
+            Err(why) => {
                 report.notes.push(format!("{host}: not observed ({why})"));
-                report.unobserved.push(host);
-            }
-            None => {
-                report
-                    .notes
-                    .push(format!("{host}: not observed (probe panicked)"));
                 report.unobserved.push(host);
             }
         }
