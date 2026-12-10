@@ -8,6 +8,7 @@ mod net;
 mod plan;
 mod probe;
 mod proxy;
+mod publish;
 mod receipt;
 mod selftest;
 
@@ -121,6 +122,7 @@ struct Prepared {
     state: PathBuf,
     branch: Option<String>,
     repo: Option<String>,
+    initial_head: Option<String>,
     hosts: Vec<String>,
     endpoints: Vec<SocketAddr>,
     /// The network profile of this run, from the queue of its row.
@@ -141,7 +143,7 @@ fn env_dir(name: &str, home: &Path, fallback: &str) -> PathBuf {
         .unwrap_or_else(|| home.join(fallback))
 }
 
-fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
+pub(super) fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -169,13 +171,18 @@ fn forge_repo(url: &str) -> Option<String> {
 
 /// A separate clone, not a linked worktree: a worktree shares the refs, configuration and hooks
 /// of the source checkout, which the agent could then rewrite.
-fn clone_task(source: &Path, work: &Path, branch: &str) -> Result<Option<String>, String> {
+fn clone_task(
+    source: &Path,
+    work: &Path,
+    branch: &str,
+) -> Result<(Option<String>, String), String> {
     let (source, work) = (source.display().to_string(), work.display().to_string());
     command_output(
         "git",
         &["clone", "--quiet", "--no-hardlinks", &source, &work],
     )?;
     command_output("git", &["-C", &work, "switch", "--quiet", "-c", branch])?;
+    let head = command_output("git", &["-C", &work, "rev-parse", "HEAD"])?;
     let url = command_output("git", &["-C", &source, "remote", "get-url", "origin"]).ok();
     let repo = url.as_deref().and_then(forge_repo);
     if let Some(repo) = &repo {
@@ -188,7 +195,7 @@ fn clone_task(source: &Path, work: &Path, branch: &str) -> Result<Option<String>
     } else {
         command_output("git", &["-C", &work, "remote", "remove", "origin"])?;
     }
-    Ok(repo)
+    Ok((repo, head))
 }
 
 /// How the sandbox sees each credential file of a harness. A credential the harness refreshes at
@@ -322,20 +329,20 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let work = task.join("work");
-    let (branch, repo) = match &args.repo {
+    let (branch, repo, initial_head) = match &args.repo {
         Some(source) => {
             let source = limits.grant(source)?;
             if source.starts_with(&tasks) {
                 return Err("a task directory is not a source: its hooks are the agent's".into());
             }
             let branch = format!("agent/{id}");
-            let repo = clone_task(&source, &work, &branch)?;
-            (Some(branch), repo)
+            let (repo, head) = clone_task(&source, &work, &branch)?;
+            (Some(branch), repo, Some(head))
         }
         None => {
             std::fs::create_dir_all(&work)
                 .map_err(|e| format!("cannot create {}: {e}", work.display()))?;
-            (None, None)
+            (None, None, None)
         }
     };
     for (n, path) in writable.iter().enumerate() {
@@ -591,6 +598,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         state,
         branch,
         repo,
+        initial_head,
         hosts,
         endpoints,
         network,
@@ -844,6 +852,7 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
     }
     let prepared = Arc::new(prepared);
     let receipts = prepared.clone();
+    let check_runner = prepared.clone();
     let context = broker::Context {
         queues: prepared.queues.clone(),
         worker: worker.clone(),
@@ -859,7 +868,17 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
                 command,
             )
         })),
+        publish_check: Some(Arc::new(move |snapshot, branch| {
+            publish::execute_check(
+                &check_runner.plan,
+                &check_runner.state.join("filter.nft"),
+                snapshot,
+                branch,
+            )
+        })),
+        published: Arc::default(),
     };
+    let publish_ctx = context.clone();
     broker::serve(
         &ipc,
         context,
@@ -878,9 +897,12 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
         prepared.network.as_str()
     );
     watch_signals();
-    let code = supervise(&prepared, args, worker.as_deref())?;
+    let mut code = supervise(&prepared, args, worker.as_deref())?;
     // A signal may have ended the child before the loop saw it.
     let stopped = STOP.load(Ordering::SeqCst);
+    if code == 0 && !stopped && prepared.repo.is_some() {
+        code = auto_publish(&prepared, &publish_ctx, &manifest);
+    }
     if let Some(cleanup) = &mut cleanup {
         cleanup.reason = if stopped {
             "run stopped"
@@ -922,6 +944,58 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
         }
     }
     Ok(code)
+}
+
+/// Publishes a clean, un-published commit left behind when a session ended normally without
+/// calling `stenio run publish` (GB-838). Worktree inspection and CI checks run inside sandboxes.
+fn auto_publish(prepared: &Prepared, ctx: &broker::Context, manifest: &Path) -> i32 {
+    let state = match publish::inspect_worktree(&prepared.plan, &prepared.state.join("filter.nft"))
+    {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("stenio run: cannot inspect worktree after session: {e}");
+            return 0;
+        }
+    };
+    if !state.clean
+        || !broker::branch_ok(&state.branch)
+        || Some(state.head.as_str()) == prepared.initial_head.as_deref()
+        || ctx.was_publish_attempted(&state.head)
+    {
+        return 0;
+    }
+    let request = json!({
+        "branch": state.branch,
+        "title": state.subject,
+        "body": "",
+        "auto": true,
+    });
+    match broker::publish(ctx, &request) {
+        Ok(out) => {
+            eprint!("{}", broker::format_notes(&out.notes));
+            let url = out.stdout.trim();
+            if !url.is_empty() {
+                eprintln!("stenio run: auto-published {}: {url}", state.branch);
+                append(
+                    manifest,
+                    json!({"event": "auto_publish", "ok": true, "branch": state.branch, "url": url}),
+                );
+            }
+            0
+        }
+        Err(refusal) => {
+            eprint!("{}", broker::format_notes(&refusal.notes));
+            eprintln!(
+                "stenio run: auto-publish of {} refused: {}",
+                state.branch, refusal.reason
+            );
+            append(
+                manifest,
+                json!({"event": "auto_publish", "ok": false, "branch": state.branch, "reason": refusal.reason}),
+            );
+            1
+        }
+    }
 }
 
 /// Releases every claim the run's worker still holds when the supervisor ends. The sandbox is
@@ -1016,7 +1090,7 @@ fn inner(argv: &[String]) -> Result<i32, String> {
 struct PublishArgs {
     #[arg(long)]
     branch: String,
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     title: String,
     #[arg(long, default_value = "")]
     body: String,
@@ -1028,6 +1102,8 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Some("netns") => net::enter(argv.get(1..).unwrap_or_default()),
         Some("receipt-tree") => receipt::tree_inner(argv.get(1..).unwrap_or_default()),
         Some("receipt-inner") => receipt::inner(argv.get(1..).unwrap_or_default()),
+        Some("publish-check") => publish::check_inner(argv.get(1..).unwrap_or_default()),
+        Some("publish-state") => publish::state_inner(),
         Some("probe") => probe::run(argv.get(1..).unwrap_or_default()),
         Some("publish") => {
             let all =
