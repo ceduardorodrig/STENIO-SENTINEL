@@ -49,10 +49,11 @@ fn every_grant_act_in_source_has_a_row() -> Outcome {
     let grant_src = std::fs::read_to_string(repo_root().join("src/hub/grant.rs"))?;
     let found = verify_grant_acts(&grant_src)
         .map_err(|errs| format!("grant act drift:\n{}", errs.join("\n")))?;
+    // The count is the catalog's own length (rule 12.3: a declared count is derived, never typed).
     assert_eq!(
         found.len(),
-        11,
-        "expected 11 grant acts in src/hub/grant.rs"
+        ACTS.iter().filter(|a| a.grant_const.is_some()).count(),
+        "the grant acts found in src/hub/grant.rs and the catalog differ"
     );
 
     let (never_line, never_rules) = scan_never_grantable(&grant_src)?;

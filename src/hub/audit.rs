@@ -343,7 +343,8 @@ pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubRe
         problems.extend(compare_results(conn, &replay)?);
         problems.extend(compare_questions(conn, &replay)?);
         problems.extend(compare_meta(conn, &events, &replay)?);
-        problems.extend(grant::audit(conn, &trust)?);
+        let (grant_problems, batches) = grant::audit_with_batches(conn, &trust)?;
+        problems.extend(grant_problems);
         let mut rows = Vec::new();
         if let Some(run) = run {
             for row in ledger::run_rows(conn, run)? {
@@ -374,6 +375,9 @@ pub fn audit(store: &mut Store, run: Option<&str>, require_final: bool) -> HubRe
             "first_bad_seq": broken.as_ref().map(|b| b.0),
             "chain_problem": broken.map(|b| b.1),
             "problems": problems, "problem_count": total});
+        if !batches.is_empty() {
+            out["batches"] = json!(batches);
+        }
         if let Some(run) = run {
             out["run"] = json!(run);
             out["rows"] = json!(rows);

@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use crate::hub::signers::Trust;
 use crate::hub::{config, hooks};
+pub use grant::is_trust_anchor;
 use judge::{Finding, Judge, MERGE, PUBLISH, UNREAD};
 pub use selftest::self_test_cases;
 

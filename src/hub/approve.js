@@ -41,7 +41,25 @@ async function approve() {
     });
     const text = await answer.text();
     if (answer.ok) {
-      result.textContent = "Approved.";
+      try {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed.results)) {
+          const failed = parsed.results
+            .filter((r) => !r.ok)
+            .map((r) => r.act + ": " + (r.error || r.code));
+          result.textContent =
+            "Approved batch: " +
+            parsed.applied +
+            " applied, " +
+            parsed.failed +
+            " failed." +
+            (failed.length ? " Failures: " + failed.join("; ") : "");
+        } else {
+          result.textContent = "Approved.";
+        }
+      } catch (_) {
+        result.textContent = "Approved.";
+      }
     } else {
       result.textContent = "Refused: " + text;
       go.disabled = false;
@@ -52,6 +70,46 @@ async function approve() {
   }
 }
 
+async function revokeItem(button) {
+  const itemId = button.dataset.item;
+  if (!itemId) return;
+  button.disabled = true;
+  try {
+    const answer = await fetch(
+      location.pathname.replace(/\/+$/, "") + "/revoke/" + encodeURIComponent(itemId),
+      { method: "POST" }
+    );
+    const text = await answer.text();
+    if (!answer.ok) {
+      result.textContent = "Could not revoke item: " + text;
+      button.disabled = false;
+      return;
+    }
+    const parsed = JSON.parse(text);
+    const li = button.closest("li");
+    if (li) li.remove();
+    const digestEl = document.getElementById("batch-digest");
+    if (digestEl && parsed.batch_sha256) {
+      digestEl.textContent = parsed.batch_sha256;
+    }
+    if (parsed.challenge) {
+      data.challenge = parsed.challenge;
+    }
+    if (parsed.remaining === 0 && go) {
+      go.disabled = true;
+      result.textContent = "All items revoked; batch rejected.";
+    } else {
+      result.textContent = "Item revoked. Batch digest updated.";
+    }
+  } catch (error) {
+    result.textContent = "Could not revoke item: " + error.message;
+    button.disabled = false;
+  }
+}
+
 if (go) {
   go.addEventListener("click", approve);
+}
+for (const btn of document.querySelectorAll("button.revoke")) {
+  btn.addEventListener("click", () => revokeItem(btn));
 }

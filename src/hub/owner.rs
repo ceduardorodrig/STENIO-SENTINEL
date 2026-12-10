@@ -216,8 +216,15 @@ pub fn approvals(conn: &Connection, repo: &str, now: i64) -> HubResult<Vec<Value
                     .as_str()
                     .is_some_and(|r| r.eq_ignore_ascii_case(repo));
             live.then(|| {
-                json!({"seq": e.seq, "pr": said["pr"], "head": said["head"],
-                    "until": said["until"]})
+                let mut item = json!({"seq": e.seq, "pr": said["pr"], "head": said["head"],
+                    "until": said["until"]});
+                if let Some(tree) = said["tree"].as_str() {
+                    item["tree"] = json!(tree);
+                }
+                if let Some(batch) = said["batch"].as_str() {
+                    item["batch"] = json!(batch);
+                }
+                item
             })
         })
         .collect())
@@ -342,12 +349,33 @@ pub(super) fn record_approvals(
     via: &str,
     signed: Option<&str>,
 ) -> HubResult<Vec<Value>> {
+    record_approvals_pinned(tx, pins, until, via, signed, None, None)
+}
+
+/// Records approvals with optional batch id and pinned git tree hash (GB-712/717).
+pub(super) fn record_approvals_pinned(
+    tx: &Connection,
+    pins: &[Pin],
+    until: i64,
+    via: &str,
+    signed: Option<&str>,
+    batch: Option<&str>,
+    tree: Option<&str>,
+) -> HubResult<Vec<Value>> {
     let mut done = Vec::new();
     for item in pins {
         let Some(head) = &item.head else {
             return Err(HubError::Usage(format!("{item}: no head pinned")));
         };
         let resource = format!("repo:{}", item.repo.to_ascii_lowercase());
+        let mut payload = json!({"repo": item.repo, "pr": item.pr, "head": head,
+            "until": iso(until), "until_ms": until, "via": via, "grant": signed});
+        if let Some(batch_id) = batch {
+            payload["batch"] = json!(batch_id);
+        }
+        if let Some(tree_sha) = tree {
+            payload["tree"] = json!(tree_sha);
+        }
         let seq = append(
             tx,
             NewEvent {
@@ -355,11 +383,12 @@ pub(super) fn record_approvals(
                 run: None,
                 kind: APPROVAL,
                 resource: &resource,
-                payload: json!({"repo": item.repo, "pr": item.pr, "head": head,
-                    "until": iso(until), "until_ms": until, "via": via, "grant": signed}),
+                payload,
             },
         )?;
-        done.push(json!({"repo": item.repo, "pr": item.pr, "head": head, "seq": seq}));
+        done.push(
+            json!({"repo": item.repo, "pr": item.pr, "head": head, "tree": tree, "seq": seq}),
+        );
     }
     Ok(done)
 }

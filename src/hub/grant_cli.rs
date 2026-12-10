@@ -13,13 +13,16 @@ const GUIDE: &str = include_str!("owner-grants.md");
 #[derive(Args, Debug)]
 pub struct RequestArgs {
     /// quota.override, question.answer, question.dismiss, row.reset_attempts, gate.override,
-    /// gate.session, release.without_lease, merge.approve, backlog.adopt,
+    /// gate.session, release.without_lease, merge.approve, patch.apply, backlog.adopt,
     /// backlog.close_unverified or dispatch.resume
     #[arg(long)]
-    act: String,
+    act: Option<String>,
+    /// JSON file describing a batch of acts to sign with one signature (`-`: stdin)
+    #[arg(long)]
+    batch: Option<PathBuf>,
     /// Why, shown to the owner as text written by an agent
     #[arg(long)]
-    reason: String,
+    reason: Option<String>,
     #[arg(long, help = "Worker id from `hub join` (or $STENIO_HUB_WORKER)")]
     worker: Option<String>,
     #[arg(long, help = "quota.override: the account")]
@@ -29,6 +32,11 @@ pub struct RequestArgs {
         help = "merge.approve: owner/name#number@<full head>, repeatable"
     )]
     pulls: Vec<String>,
+    #[arg(
+        long,
+        help = "merge.approve: 40-char hex tree hash produced by patch.apply"
+    )]
+    tree: Option<String>,
     #[arg(
         long = "for",
         help = "quota.override (24h at most), gate.override (1h), merge.approve (168h): such as 30m"
@@ -61,6 +69,14 @@ pub struct RequestArgs {
     tag: Option<String>,
     #[arg(long, help = "release.without_lease: the full commit of the tag")]
     commit: Option<String>,
+    #[arg(long, help = "patch.apply: target git repository path")]
+    repo: Option<String>,
+    #[arg(long, help = "patch.apply: 40-char hex base commit")]
+    base: Option<String>,
+    #[arg(long, help = "patch.apply: 64-char hex patch SHA-256")]
+    patch_sha256: Option<String>,
+    #[arg(long, help = "patch.apply: path to the unified patch file")]
+    patch_path: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -98,13 +114,90 @@ fn usage(what: String) -> HubError {
     HubError::Usage(what)
 }
 
+fn normalize_batch_item(raw: Value) -> HubResult<Value> {
+    let mut obj = raw
+        .as_object()
+        .cloned()
+        .ok_or_else(|| usage("each batch item must be a JSON object".to_string()))?;
+    if !obj.contains_key("for_secs")
+        && let Some(dur) = obj.get("for").and_then(Value::as_str)
+    {
+        let secs = super::cli::parse_ttl(dur)?;
+        obj.insert("for_secs".into(), json!(secs));
+    }
+    if !obj.contains_key("pulls")
+        && let Some(pr) = obj.remove("pr")
+    {
+        let list = match pr {
+            Value::String(s) => vec![Value::String(s)],
+            Value::Array(arr) => arr,
+            _ => {
+                return Err(usage(
+                    "'pr' must be a string or array of strings".to_string(),
+                ));
+            }
+        };
+        obj.insert("pulls".into(), Value::Array(list));
+    }
+    let act = obj.get("act").and_then(Value::as_str).unwrap_or_default();
+    let needs_host = [
+        super::grant::GATE,
+        super::grant::GATE_SESSION,
+        super::grant::ADOPT,
+        super::grant::RESUME,
+    ]
+    .contains(&act);
+    if needs_host && !obj.contains_key("host") {
+        obj.insert("host".into(), json!(crate::gate::this_host()));
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Parses a `--batch <file.json>` specification into `(reason, normalized_items)`.
+pub fn parse_batch_json(text: &str, cli_reason: Option<String>) -> HubResult<(String, Vec<Value>)> {
+    let parsed: Value =
+        serde_json::from_str(text).map_err(|e| usage(format!("invalid batch JSON: {e}")))?;
+    let (file_reason, raw_items) = match parsed {
+        Value::Array(items) => (None, items),
+        Value::Object(mut map) => {
+            let r = map
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let items = map
+                .remove("items")
+                .and_then(|v| v.as_array().cloned())
+                .ok_or_else(|| {
+                    usage("batch JSON object must contain an 'items' array".to_string())
+                })?;
+            (r, items)
+        }
+        _ => {
+            return Err(usage(
+                "batch JSON must be an array of acts or an object with 'items'".to_string(),
+            ));
+        }
+    };
+    let reason = cli_reason
+        .or(file_reason)
+        .ok_or_else(|| usage("give --reason or include 'reason' in the batch file".to_string()))?;
+    let items = raw_items
+        .into_iter()
+        .map(normalize_batch_item)
+        .collect::<HubResult<Vec<_>>>()?;
+    Ok((reason, items))
+}
+
 impl GrantCmd {
     /// Runs the command; `send` performs one ledger operation.
-    pub fn run(self, send: impl Fn(&str, Value) -> HubResult<Value>) -> HubResult<Value> {
+    pub fn run(self, mut send: impl FnMut(&str, Value) -> HubResult<Value>) -> HubResult<Value> {
         match self {
             GrantCmd::Request(request) => {
                 let RequestArgs {
                     act,
+                    batch,
                     reason,
                     worker,
                     account,
@@ -122,9 +215,32 @@ impl GrantCmd {
                     tag,
                     commit,
                     pulls,
+                    tree,
+                    repo,
+                    base,
+                    patch_sha256,
+                    patch_path,
                 } = *request;
                 let worker = config::worker_or_env(worker.as_deref())
                     .ok_or_else(|| usage("give --worker".to_string()))?;
+                if let Some(batch_file) = batch {
+                    if act.is_some() {
+                        return Err(usage("use either --act or --batch, not both".to_string()));
+                    }
+                    let text = if batch_file.as_os_str() == "-" {
+                        std::io::read_to_string(std::io::stdin())
+                    } else {
+                        std::fs::read_to_string(&batch_file)
+                    }
+                    .map_err(|e| usage(format!("cannot read {}: {e}", batch_file.display())))?;
+                    let (batch_reason, items) = parse_batch_json(&text, reason)?;
+                    return send(
+                        "grant_request",
+                        json!({"worker": worker, "reason": batch_reason, "items": items}),
+                    );
+                }
+                let act = act.ok_or_else(|| usage("give --act or --batch".to_string()))?;
+                let reason = reason.ok_or_else(|| usage("give --reason".to_string()))?;
                 let for_secs = duration.as_deref().map(super::cli::parse_ttl).transpose()?;
                 let host = host.or_else(|| {
                     [
@@ -136,6 +252,7 @@ impl GrantCmd {
                     .contains(&act.as_str())
                     .then(crate::gate::this_host)
                 });
+                let patch_path_str = patch_path.map(|p| p.display().to_string());
                 send(
                     "grant_request",
                     json!({"worker": worker, "act": act, "reason": reason, "account": account,
@@ -143,7 +260,9 @@ impl GrantCmd {
                         "row": row, "rule": rule, "match": matching, "host": host,
                         "session": session, "queue": queue, "path": path,
                         "release": release, "tag": tag, "commit": commit,
-                        "pulls": (!pulls.is_empty()).then_some(pulls)}),
+                        "pulls": (!pulls.is_empty()).then_some(pulls), "tree": tree,
+                        "repo": repo, "base": base, "patch_sha256": patch_sha256,
+                        "patch_path": patch_path_str}),
                 )
             }
             GrantCmd::Status { id } => send("grant_status", json!({"id": id})),

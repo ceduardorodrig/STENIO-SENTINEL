@@ -85,6 +85,7 @@ and be writable by root only.
     stenio hub grant request --worker <id> --act backlog.close_unverified --row <ID> --reason <why>
     stenio hub grant request --worker <id> --act dispatch.resume --reason <why>
     stenio hub grant request --worker <id> --act release.without_lease --release <name> --tag <tag> --commit <sha> --reason <why>
+    stenio hub grant request --worker <id> --batch <file.json> [--reason <why>]
     stenio hub grant status [<grant id>]
     stenio hub grant install <grant id>           (an approved gate.override, on its host)
     stenio release-engine ... --without-lease --grant <grant id>

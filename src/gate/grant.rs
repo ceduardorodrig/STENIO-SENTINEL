@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use crate::hub::grant::{Doc, GATE, GATE_MAX_SECS, GATE_SESSION, NEVER_GRANTABLE};
+use crate::hub::grant::{self, BATCH, Doc, GATE, GATE_MAX_SECS, GATE_SESSION, NEVER_GRANTABLE};
 use crate::hub::signers::{Loaded, Proof, Trust, When};
 use crate::hub::{HubError, HubResult, now_ms};
 
@@ -153,6 +153,8 @@ pub fn required(trust: &Trust, state: &Path, now: i64) -> bool {
 struct Signed {
     doc: String,
     proof: Proof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_doc: Option<String>,
 }
 
 fn signed_file(state: &Path) -> PathBuf {
@@ -164,8 +166,29 @@ fn verify(trust: &Trust, signed: &Signed, now: i64) -> Result<Doc, String> {
     let Loaded::Found(signers) = trust.load() else {
         return Err("this host has no usable owner signer file".to_string());
     };
-    signers.verify(signed.doc.as_bytes(), &signed.proof, When::Now(now))?;
     let doc = Doc::parse(&signed.doc)?;
+    match &signed.batch_doc {
+        Some(batch_bytes) => {
+            signers.verify(batch_bytes.as_bytes(), &signed.proof, When::Now(now))?;
+            let batch_doc = Doc::parse(batch_bytes)?;
+            let item_sha = grant::digest(&signed.doc);
+            let covered = batch_doc.act == BATCH
+                && doc.batch.as_deref() == Some(batch_doc.id.as_str())
+                && batch_doc
+                    .batch_items()
+                    .iter()
+                    .any(|e| e.id == doc.id && e.doc_sha256 == item_sha);
+            if !covered {
+                return Err(format!(
+                    "grant {} is not covered by signed batch {}",
+                    doc.id, batch_doc.id
+                ));
+            }
+        }
+        None => {
+            signers.verify(signed.doc.as_bytes(), &signed.proof, When::Now(now))?;
+        }
+    }
     if doc.act != GATE && doc.act != GATE_SESSION {
         return Err(format!(
             "it is a grant for {}, not a gate override",
@@ -241,9 +264,12 @@ pub fn prepare(trust: &Trust, state: &Path, bundle: &Value) -> HubResult<Prepare
             "install it on the host it names, with that host's signer file",
         )
     };
-    let signed: Signed =
-        serde_json::from_value(json!({"doc": bundle["doc"], "proof": bundle["proof"]}))
-            .map_err(|e| refused(e.to_string()))?;
+    let signed: Signed = serde_json::from_value(json!({
+        "doc": bundle["doc"],
+        "proof": bundle["proof"],
+        "batch_doc": bundle.get("batch_doc").cloned().unwrap_or(Value::Null),
+    }))
+    .map_err(|e| refused(e.to_string()))?;
     let doc = verify(trust, &signed, now_ms()).map_err(refused)?;
     Ok(Prepared {
         state: state.to_path_buf(),
