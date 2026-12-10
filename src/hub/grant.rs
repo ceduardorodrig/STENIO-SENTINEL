@@ -20,6 +20,8 @@ use super::{HubError, HubResult, iso, ledger, notify, now_ms, quota, resource};
 
 /// How long the owner has to sign a request.
 const APPROVE_MS: i64 = 30 * 60 * 1000;
+/// How far ahead of expiry a pending grant is re-announced once through `[notify]` (GB-735).
+pub const REMIND_BEFORE_MS: i64 = 10 * 60 * 1000;
 const PENDING_PER_WORKER: i64 = 3;
 const PENDING_TOTAL: i64 = 10;
 /// Requests of one worker that nobody approved in a day.
@@ -52,7 +54,8 @@ const BATCH_ITEMS_MAX: usize = 20;
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS grants(
   id TEXT PRIMARY KEY, act TEXT NOT NULL, same TEXT NOT NULL, worker TEXT NOT NULL,
   doc TEXT NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL,
-  approve_before INTEGER NOT NULL, proof TEXT, signer TEXT, decided INTEGER, batch TEXT);
+  approve_before INTEGER NOT NULL, proof TEXT, signer TEXT, decided INTEGER, batch TEXT,
+  reminded INTEGER);
 CREATE TABLE IF NOT EXISTS grant_patches(
   id TEXT PRIMARY KEY, body BLOB NOT NULL)";
 
@@ -362,7 +365,7 @@ pub(super) fn table_exists(conn: &Connection) -> HubResult<bool> {
         .is_some())
 }
 
-pub(super) fn has_batch_column(conn: &Connection) -> HubResult<bool> {
+fn has_column(conn: &Connection, column: &str) -> HubResult<bool> {
     if !table_exists(conn)? {
         return Ok(false);
     }
@@ -370,15 +373,114 @@ pub(super) fn has_batch_column(conn: &Connection) -> HubResult<bool> {
     let cols = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(cols.iter().any(|c| c == "batch"))
+    Ok(cols.iter().any(|c| c == column))
+}
+
+pub(super) fn has_batch_column(conn: &Connection) -> HubResult<bool> {
+    has_column(conn, "batch")
 }
 
 fn ensure_table(conn: &Connection) -> HubResult<()> {
     conn.execute_batch(TABLE)?;
-    if !has_batch_column(conn)? {
+    if !has_column(conn, "batch")? {
         conn.execute("ALTER TABLE grants ADD COLUMN batch TEXT", [])?;
     }
+    if !has_column(conn, "reminded")? {
+        conn.execute("ALTER TABLE grants ADD COLUMN reminded INTEGER", [])?;
+    }
     Ok(())
+}
+
+/// Expiry instant (ms) and state of one grant, or `None` when absent or grants are unused.
+pub(super) fn expiry_of(conn: &Connection, id: &str) -> HubResult<Option<(i64, String)>> {
+    if !table_exists(conn)? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT approve_before, state FROM grants WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn notify_grant(signers: &Signers, id: &str, parsed: &Doc, title: &str, prefix: &str) {
+    if let Some(target) = &signers.notify {
+        let page = url(signers, id);
+        notify::send(
+            target,
+            title,
+            &format!(
+                "{prefix}{}. Asked by {}. Expires {}. Grant {id}",
+                parsed.summary(),
+                parsed.requested_by,
+                parsed.approve_before
+            ),
+            page.as_deref(),
+        );
+    }
+}
+
+/// Re-announces every pending top-level grant within [`REMIND_BEFORE_MS`] of expiry, at most once
+/// per grant, through the configured `[notify]` channel (GB-735).
+pub fn remind_pending(store: &mut Store) -> HubResult<usize> {
+    remind_pending_at(store, now_ms())
+}
+
+pub fn remind_pending_at(store: &mut Store, now: i64) -> HubResult<usize> {
+    let Loaded::Found(signers) = store.trust.load() else {
+        return Ok(0);
+    };
+    if signers.notify.is_none() {
+        return Ok(0);
+    }
+    let due: Vec<(String, String)> = store.write(|tx| {
+        if !table_exists(tx)? {
+            return Ok(Vec::new());
+        }
+        ensure_table(tx)?;
+        expire(tx, now)?;
+        let cutoff = now.saturating_add(REMIND_BEFORE_MS);
+        let mut stmt = tx.prepare(
+            "SELECT id, doc FROM grants \
+             WHERE state = 'pending' AND reminded IS NULL \
+               AND approve_before > ?1 AND approve_before <= ?2 \
+               AND (batch IS NULL OR act = 'batch') \
+             ORDER BY approve_before ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![now, cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut claimed = Vec::new();
+        for (id, doc) in rows {
+            let changed = tx.execute(
+                "UPDATE grants SET reminded = ?1 \
+                 WHERE id = ?2 AND state = 'pending' AND reminded IS NULL",
+                params![now, id],
+            )?;
+            if changed == 1 {
+                claimed.push((id, doc));
+            }
+        }
+        Ok(claimed)
+    })?;
+    let mut sent = 0;
+    for (id, doc) in due {
+        let Ok(parsed) = Doc::parse(&doc) else {
+            continue;
+        };
+        let title = if parsed.act == BATCH {
+            "Stenio: batch approval expiring soon"
+        } else {
+            "Stenio: approval expiring soon"
+        };
+        notify_grant(&signers, &id, &parsed, title, "Reminder: ");
+        sent += 1;
+    }
+    Ok(sent)
 }
 
 /// SHA-256 of the question as asked, so a signature cannot be moved to another wording.
@@ -824,18 +926,8 @@ pub fn request_at(store: &mut Store, args: &Map<String, Value>, now: i64) -> Hub
     })?;
     let parsed = Doc::parse(&doc).map_err(HubError::Store)?;
     let page = url(&signers, &id);
-    if !merged && let Some(target) = &signers.notify {
-        notify::send(
-            target,
-            "Stenio: approval requested",
-            &format!(
-                "{}. Asked by {}. Expires {}. Grant {id}",
-                parsed.summary(),
-                parsed.requested_by,
-                parsed.approve_before
-            ),
-            page.as_deref(),
-        );
+    if !merged {
+        notify_grant(&signers, &id, &parsed, "Stenio: approval requested", "");
     }
     Ok(
         json!({"ok": true, "grant": id, "merged": merged, "state": "pending",
@@ -1030,19 +1122,13 @@ pub fn request_batch_at(
 
     let parsed = Doc::parse(&batch_doc_bytes).map_err(HubError::Store)?;
     let page = url(&signers, &batch_id);
-    if let Some(target) = &signers.notify {
-        notify::send(
-            target,
-            "Stenio: batch approval requested",
-            &format!(
-                "{}. Asked by {}. Expires {}. Grant {batch_id}",
-                parsed.summary(),
-                parsed.requested_by,
-                parsed.approve_before
-            ),
-            page.as_deref(),
-        );
-    }
+    notify_grant(
+        &signers,
+        &batch_id,
+        &parsed,
+        "Stenio: batch approval requested",
+        "",
+    );
     Ok(json!({
         "ok": true,
         "grant": batch_id,
@@ -2176,6 +2262,7 @@ fn consume(store: &mut Store, id: &str) -> HubResult<Value> {
 fn status(store: &mut Store, id: Option<&str>) -> HubResult<Value> {
     let required = required(store)?;
     let signers = armed(store).ok();
+    let _ = remind_pending(store);
     let items = store.write(|tx| {
         if !table_exists(tx)? {
             return Ok(Vec::new());

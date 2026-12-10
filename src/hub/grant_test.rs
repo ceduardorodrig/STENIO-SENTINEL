@@ -695,6 +695,7 @@ fn g12_the_audit_verifies_every_signed_act_again() -> Outcome {
             recommendation: None,
             deadline_secs: Some(60),
             fallback: Some("stay blocked".to_string()),
+            ..Default::default()
         },
     )?;
     store.write(|tx| super::owner::apply_defaults(tx, now_ms() + 2 * MINUTE).map(|_| ()))?;
@@ -1222,5 +1223,99 @@ fn g1_a_forced_pseudo_terminal_is_refused_once_enforced() -> Outcome {
         in_a_pseudo_terminal(&f.dir)?,
         "true owner_grant_required owner_grant_required owner_grant_required false true"
     );
+    Ok(())
+}
+
+/// GB-735: a pending approval is re-announced once before expiry, never twice, and never after
+/// signature or expiry. Includes a mutation proof that the `reminded` marker is the live guard.
+#[test]
+fn gb735_pending_grant_reminds_once_before_expiry_never_twice_and_none_after_signature() -> Outcome
+{
+    let f = Fixture::new()?;
+    let mut store = f.store()?;
+    let (url, seen) = ntfy()?;
+    f.enroll(false, &format!("[notify]\nurl = \"{url}\""))?;
+    let notices = || seen.lock().map(|s| s.clone()).unwrap_or_default();
+    let t0 = now_ms();
+
+    // 1. Single pending grant: initial notice at t0, zero reminders before window, one inside
+    //    window, never two, and zero after expiry.
+    let (g1, _) = f.request(
+        &mut store,
+        json!({"act": QUOTA, "account": "acct-remind-1", "for_secs": 60}),
+        t0,
+    )?;
+    assert_eq!(notices().len(), 1, "initial request notice");
+    assert_eq!(grant::remind_pending_at(&mut store, t0 + 5 * MINUTE)?, 0);
+    assert_eq!(notices().len(), 1, "too early for reminder");
+
+    // 9 minutes left (inside REMIND_BEFORE_MS = 10 min): sends exactly one reminder.
+    assert_eq!(grant::remind_pending_at(&mut store, t0 + 21 * MINUTE)?, 1);
+    assert_eq!(notices().len(), 2, "one reminder sent before expiry");
+    let reminder = notices().last().cloned().unwrap_or_default();
+    assert!(
+        reminder.contains("expiring soon")
+            && reminder.contains(&g1)
+            && reminder.contains(&format!("view, Review, {ORIGIN}/approve/{g1}")),
+        "reminder must carry title, grant id, and review link: {reminder}"
+    );
+
+    // Calling again before expiry never sends a second reminder.
+    assert_eq!(grant::remind_pending_at(&mut store, t0 + 25 * MINUTE)?, 0);
+    assert_eq!(notices().len(), 2, "never two reminders");
+
+    // Mutation proof: clearing the `reminded` guard lets the reminder fire again, proving the
+    // persisted guard is what prevents a duplicate notice.
+    store.write(|tx| {
+        tx.execute("UPDATE grants SET reminded = NULL WHERE id = ?1", [&g1])?;
+        Ok(())
+    })?;
+    assert_eq!(grant::remind_pending_at(&mut store, t0 + 26 * MINUTE)?, 1);
+    assert_eq!(notices().len(), 3, "guard removed -> reminder fires again");
+
+    // Past expiry: never reminds an expired grant.
+    assert_eq!(grant::remind_pending_at(&mut store, t0 + 31 * MINUTE)?, 0);
+    assert_eq!(notices().len(), 3, "no reminder after expiry");
+
+    // 2. Signed grant: once signed before the window, no reminder is ever sent.
+    let (g2, doc2) = f.request(
+        &mut store,
+        json!({"act": QUOTA, "account": "acct-remind-2", "for_secs": 3600}),
+        t0,
+    )?;
+    assert_eq!(notices().len(), 4, "initial notice for g2");
+    let proof2 = ssh_sign(&ssh_key(1), SSH_NAMESPACE, &doc2)?;
+    grant::submit_at(&mut store, &g2, &proof2, t0 + 5 * MINUTE)?;
+    assert_eq!(notices().len(), 5, "grant used notice for g2");
+    assert_eq!(grant::remind_pending_at(&mut store, t0 + 21 * MINUTE)?, 0);
+    assert_eq!(notices().len(), 5, "no reminder after signature");
+
+    // 3. Batch grant: one reminder for the batch itself, never for child items, never twice.
+    let batch_reply = grant::request_batch_at(
+        &mut store,
+        &args(json!({
+            "worker": f.worker,
+            "reason": "batch remind test",
+            "items": [
+                {"act": QUOTA, "account": "acct-b1", "for_secs": 60, "reason": "b1"},
+                {"act": QUOTA, "account": "acct-b2", "for_secs": 60, "reason": "b2"}
+            ]
+        })),
+        t0,
+    )?;
+    let batch_id = batch_reply["batch"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(notices().len(), 6, "initial batch notice");
+    assert_eq!(grant::remind_pending_at(&mut store, t0 + 21 * MINUTE)?, 1);
+    assert_eq!(notices().len(), 7, "one reminder for the whole batch");
+    let batch_rem = notices().last().cloned().unwrap_or_default();
+    assert!(
+        batch_rem.contains("batch approval expiring soon") && batch_rem.contains(&batch_id),
+        "batch reminder names batch: {batch_rem}"
+    );
+    assert_eq!(grant::remind_pending_at(&mut store, t0 + 25 * MINUTE)?, 0);
+    assert_eq!(notices().len(), 7, "never two batch reminders");
     Ok(())
 }

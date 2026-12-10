@@ -889,6 +889,26 @@ async fn operate(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     }
 }
 
+/// Re-announces pending grants once shortly before expiry while the server runs (GB-735).
+fn spawn_reminder_loop(db: PathBuf, trust: Trust) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let db = db.clone();
+            let trust = trust.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut store) = Store::open_trusting(&db, trust) {
+                    let _ = grant::remind_pending(&mut store);
+                }
+            })
+            .await;
+        }
+    });
+}
+
 /// Serves the ledger at `db` until the process is stopped, verifying owner grants against a
 /// signer file the caller names.
 pub fn serve_with_trust(
@@ -912,6 +932,8 @@ pub fn serve_with_trust(
     }
     // The approval page answers only when the signer file declares it.
     let page = approve::Page::new(db.clone(), allowed.clone(), trust.clone());
+    let reminder_db = db.clone();
+    let reminder_trust = trust.clone();
     let server = Arc::new(Server {
         db,
         clients,
@@ -938,6 +960,7 @@ pub fn serve_with_trust(
             "stenio hub serve: listening on {bound}, {} client(s)",
             known.len()
         );
+        spawn_reminder_loop(reminder_db, reminder_trust);
         axum::serve(listener, app).await.map_err(failed)
     })
 }

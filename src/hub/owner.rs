@@ -7,6 +7,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
 
 use super::merge::Forge;
@@ -25,10 +26,13 @@ pub const HOLDING: &str = "('waiting', 'defaulted', 'retired')";
 const TERMS: &str = "CREATE TABLE IF NOT EXISTS question_terms(
   question INTEGER PRIMARY KEY, deadline INTEGER NOT NULL, fallback TEXT NOT NULL)";
 
-fn has_terms(conn: &Connection) -> HubResult<bool> {
+const EXPIRIES: &str = "CREATE TABLE IF NOT EXISTS question_expiries(
+  question INTEGER PRIMARY KEY, approve_before INTEGER, grant_id TEXT)";
+
+fn has_table(conn: &Connection, name: &str) -> HubResult<bool> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'question_terms'",
-        [],
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
         |r| r.get::<_, i64>(0),
     )? > 0)
 }
@@ -43,10 +47,103 @@ pub fn set_terms(conn: &Connection, id: i64, deadline: i64, fallback: &str) -> H
     Ok(())
 }
 
+/// Stores the approval expiry and/or linked grant id carried by a question (GB-735).
+pub fn set_expiry(
+    conn: &Connection,
+    id: i64,
+    approve_before: Option<i64>,
+    grant_id: Option<&str>,
+) -> HubResult<()> {
+    conn.execute_batch(EXPIRIES)?;
+    conn.execute(
+        "INSERT INTO question_expiries(question, approve_before, grant_id) VALUES(?1, ?2, ?3)",
+        params![id, approve_before, grant_id],
+    )?;
+    Ok(())
+}
+
+/// Loads recorded question expiries (`approve_before`, `grant_id`) and deadlines in bulk.
+#[allow(clippy::type_complexity)]
+pub fn load_question_meta(
+    conn: &Connection,
+) -> HubResult<(
+    BTreeMap<i64, (Option<i64>, Option<String>)>,
+    BTreeMap<i64, i64>,
+)> {
+    let mut expiries = BTreeMap::new();
+    if has_table(conn, "question_expiries")? {
+        let mut stmt =
+            conn.prepare("SELECT question, approve_before, grant_id FROM question_expiries")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })? {
+            let (q, ab, gid) = row?;
+            expiries.insert(q, (ab, gid));
+        }
+    }
+    let mut deadlines = BTreeMap::new();
+    if has_table(conn, "question_terms")? {
+        let mut stmt = conn.prepare("SELECT question, deadline FROM question_terms")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (q, dl) = row?;
+            deadlines.insert(q, dl);
+        }
+    }
+    Ok((expiries, deadlines))
+}
+
+/// Extracts a grant id from an `/approve/<id>` link or a `grant <32-hex>` mention in a
+/// question's text (GB-735).
+pub fn extract_grant_id(text: &str) -> Option<String> {
+    let marker = "/approve/";
+    for (pos, _) in text.match_indices(marker) {
+        let rest = &text[pos + marker.len()..];
+        let id: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for (pos, _) in lower.match_indices("grant ") {
+        let rest = &text[pos + "grant ".len()..];
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if token.len() == 32 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Whether a waiting question's approval window, linked grant, or deadline has expired (GB-735).
+pub fn question_is_stale(
+    state: &str,
+    approve_before: Option<i64>,
+    grant_state: Option<&str>,
+    deadline: Option<i64>,
+    now: i64,
+) -> bool {
+    if state != "waiting" {
+        return false;
+    }
+    grant_state == Some("expired")
+        || approve_before.is_some_and(|ts| ts <= now)
+        || deadline.is_some_and(|ts| ts <= now)
+}
+
 /// Gives every waiting question whose deadline passed its declared default. The state says
 /// `defaulted`, never `answered`: nobody decided anything.
 pub fn apply_defaults(conn: &Connection, now: i64) -> HubResult<usize> {
-    if !has_terms(conn)? {
+    if !has_table(conn, "question_terms")? {
         return Ok(0);
     }
     let mut stmt = conn.prepare(

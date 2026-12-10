@@ -123,7 +123,9 @@ fn ledger_tools() -> Vec<Value> {
             json!({"worker": worker(), "row": text("Row id"), "text": text("The question"),
                 "options": list("Possible answers"), "recommendation": text("Recommended answer"),
                 "deadline": text("When 'default' applies, e.g. 24h"),
-                "default": text("Safe assumption after the deadline; a defaulted question is nobody's decision")}),
+                "default": text("Safe assumption after the deadline; a defaulted question is nobody's decision"),
+                "approve_before": text("When an approval link in this question expires (RFC 3339)"),
+                "grant": text("Grant id carried by this question")}),
         ),
         tool(
             "hub_merge",
@@ -377,6 +379,11 @@ fn call(name: &str, args: &Arguments<'_>, root: &Path, db: Option<&Path>) -> Hub
                     .map(|d| super::cli::parse_ttl(&d))
                     .transpose()?,
                 fallback: args.text("default")?,
+                approve_before_ms: args
+                    .text("approve_before")?
+                    .map(|t| super::cli::parse_instant(&t))
+                    .transpose()?,
+                grant_id: args.text("grant")?,
             },
         ),
         "stenio_quota" => {
