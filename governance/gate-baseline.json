@@ -1,8 +1,9 @@
 {
-  "errors": 7,
+  "errors": 0,
   "scope": "rust",
-  "why": "Debt the engine already carries in its own tree, pinned so it cannot grow. Lower this number when a fix lands; never raise it without saying why in the commit that does. All 7 are trust anchors by is_trust_anchor (src/gate/grant.rs:33), so GATE-TRUST refuses an agent write and no grant lifts it: 3 in src/hub/grant.rs, 1 in src/gate/mod.rs, 1 in src/gate/judge.rs, 1 in src/hub/owner.rs, 1 in src/isolate/selftest.rs. They are the owner path GB-799.",
+  "why": "Zero debt on the engine's own tree, pinned so it cannot grow. Never raise this number without saying why in the commit that does.",
   "history": [
+    "2026-12-10: 7 -> 0. Extracted shared helpers for the remaining ARCH-DRY-DUPLICATION findings across src/util.rs, src/gate/judge.rs, src/shell.rs, src/hub/hooks.rs, src/gate/mod.rs, src/hub/ledger.rs, src/hub/grant.rs, src/hub/owner.rs, and src/isolate/selftest.rs. These were trust anchors (GB-799): the change lands only with the owner's signed merge approval.",
     "2026-12-10: 8 -> 7. Extracting `notify_grant` in src/hub/grant.rs for GB-735 removed the duplicated notify::send block between request_at and request_batch_at.",
     "2026-12-08: 9 -> 8. src/hub/wave_report.rs:613 handed its shared fixture setup to `seeded`. The finding at src/hub/owner.rs:390 is not agent-payable as first believed: owner.rs is in the trust-anchor list, so it joined GB-799.",
     "2026-12-07: 67 errors, all ARCH-DRY-DUPLICATION, invisible because CI never ran the gate on this repository. 45 removed by extraction (#160, #162, #163, #161), 13 left, then 9 after those landed."

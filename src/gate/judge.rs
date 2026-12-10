@@ -1,13 +1,13 @@
 //! The judgement of one command text or file action against the declared list. Pure: it reads
 //! only the scripts and SQL files the command names. It never runs anything.
 
-use regex::Regex;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use crate::util::{re, regex_hit as hit};
 
 use super::parse::{self, LITERAL_DOLLAR, SUBST, Simple};
 use super::paths;
@@ -166,17 +166,6 @@ fn takes_next(arg: &str, valued: &[&str]) -> bool {
         }
     }
     false
-}
-
-macro_rules! re {
-    ($pat:expr) => {{
-        static RE: OnceLock<Option<Regex>> = OnceLock::new();
-        RE.get_or_init(|| Regex::new($pat).ok()).as_ref()
-    }};
-}
-
-fn hit(re: Option<&Regex>, text: &str) -> bool {
-    re.is_some_and(|r| r.is_match(text))
 }
 
 fn base(word: &str) -> &str {

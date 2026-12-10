@@ -21,14 +21,13 @@
 //! shebang. Comments and heredoc bodies are skipped, backslash continuations are joined.
 
 use ignore::WalkBuilder;
-use regex::Regex;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use crate::engine::Violation;
 use crate::rule::Severity;
+use crate::util::{re, regex_hit as hit};
 
 pub const STDIN_ID: &str = "HOOK-STDIN-UNBOUNDED";
 pub const PIPE_ID: &str = "INFRA-BASH-PIPEFAIL-QUIET-MATCH";
@@ -86,18 +85,6 @@ fn is_shell(path: &Path) -> bool {
             first.starts_with("#!") && (first.contains("bash") || first.ends_with("/sh"))
         }
     }
-}
-
-/// A compiled pattern, built once; `None` only for a broken literal (the self-test would be red).
-macro_rules! re {
-    ($pat:expr) => {{
-        static RE: OnceLock<Option<Regex>> = OnceLock::new();
-        RE.get_or_init(|| Regex::new($pat).ok()).as_ref()
-    }};
-}
-
-fn hit(re: Option<&Regex>, text: &str) -> bool {
-    re.is_some_and(|r| r.is_match(text))
 }
 
 /// One logical line: continuations joined, comments and heredoc bodies dropped.

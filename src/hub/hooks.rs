@@ -429,12 +429,17 @@ fn patched_files(patch: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The files a write tool is about to change, for the payload shapes of the wired harnesses.
-pub(crate) fn edited_files(payload: &Value) -> Vec<PathBuf> {
-    let (tool, args) = match payload.get("toolCall") {
+/// Extracts the tool name and argument object across the payload shapes of the wired harnesses.
+pub(crate) fn tool_call_parts(payload: &Value) -> (Option<&Value>, Option<&Value>) {
+    match payload.get("toolCall") {
         Some(call) => (call.get("name"), call.get("args")),
         None => (payload.get("tool_name"), payload.get("tool_input")),
-    };
+    }
+}
+
+/// The files a write tool is about to change, for the payload shapes of the wired harnesses.
+pub(crate) fn edited_files(payload: &Value) -> Vec<PathBuf> {
+    let (tool, args) = tool_call_parts(payload);
     let Some(tool) = tool.and_then(Value::as_str).map(str::to_ascii_lowercase) else {
         return Vec::new();
     };

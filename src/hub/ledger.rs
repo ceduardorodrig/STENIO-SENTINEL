@@ -2010,6 +2010,18 @@ pub fn answer(store: &mut Store, id: i64, text: &str, via: &str) -> HubResult<Va
     Ok(json!({"ok": true, "question": id, "state": "answered"}))
 }
 
+/// Refuses a question transition when its current state is not in `allowed`.
+pub(super) fn require_question_state(id: i64, state: &str, allowed: &[&str]) -> HubResult<()> {
+    if allowed.contains(&state) {
+        return Ok(());
+    }
+    Err(HubError::refused(
+        "answered",
+        format!("question {id} is already {state}"),
+        "stenio hub questions",
+    ))
+}
+
 /// Records an answer inside the caller's transaction; `signed` names the grant that carries it.
 pub(super) fn answer_tx(
     tx: &Connection,
@@ -2032,13 +2044,7 @@ pub(super) fn answer_tx(
             "stenio hub questions",
         ));
     };
-    if state != "waiting" {
-        return Err(HubError::refused(
-            "answered",
-            format!("question {id} is already {state}"),
-            "stenio hub questions",
-        ));
-    }
+    require_question_state(id, &state, &["waiting"])?;
     tx.execute(
         "UPDATE questions SET state = 'answered', answer = ?1, answered_via = ?2, \
          answered = ?3 WHERE id = ?4",
