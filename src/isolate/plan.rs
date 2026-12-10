@@ -400,6 +400,7 @@ pub enum Net {
     Host,
 }
 
+#[derive(Clone)]
 pub struct Plan {
     pub home: PathBuf,
     pub exe: PathBuf,

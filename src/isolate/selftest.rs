@@ -243,6 +243,8 @@ fn broker_cases() -> Vec<(&'static str, bool)> {
         state: PathBuf::from("/srv/state"),
         network: NetworkProfile::Code,
         receipts: None,
+        publish_check: None,
+        published: std::sync::Arc::default(),
     };
     let ok = |a: &[&str]| vet(&strings(a), &ctx).is_ok();
     let infra = Context {
@@ -706,6 +708,8 @@ fn tree_cases() -> Vec<(&'static str, bool)> {
         state: root.clone(),
         network: NetworkProfile::Code,
         receipts: None,
+        publish_check: None,
+        published: std::sync::Arc::default(),
     };
     let outside = std::os::unix::fs::symlink("/", root.join("out")).map(|()| {
         let claim = format!("tree:{}", root.join("out").display());
