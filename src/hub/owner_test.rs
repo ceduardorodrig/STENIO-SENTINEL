@@ -389,3 +389,137 @@ fn a_join_that_named_another_session_is_bound_to_the_one_that_ran_it() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(old_dir);
 }
+
+/// GB-735: question expiry parsing, stale classification, `status_at` reporting, and mutation
+/// proof across boundary instants and terminal states.
+#[test]
+fn gb735_question_expiry_stale_and_mutation_proof() {
+    assert_eq!(
+        extract_grant_id("Sign https://hub.ts.net/approve/abcdef0123456789 before merge."),
+        Some("abcdef0123456789".to_string())
+    );
+    assert_eq!(
+        extract_grant_id("[Approve](https://hub.ts.net/approve/g_42-a)"),
+        Some("g_42-a".to_string())
+    );
+    assert_eq!(
+        extract_grant_id("approval is yours: grant 8eb4fd6a1ff3c303d01fa8662d6470a5 is pending"),
+        Some("8eb4fd6a1ff3c303d01fa8662d6470a5".to_string())
+    );
+    assert_eq!(extract_grant_id("grant access to the host"), None);
+    assert_eq!(
+        extract_grant_id("See https://hub.ts.net/approve/ for list"),
+        None
+    );
+    assert_eq!(extract_grant_id("No grant link here"), None);
+
+    // Pure boundary + mutation proof: past/at now -> stale; now + 1 -> not stale; non-waiting
+    // terminal states are never overridden to stale.
+    let now = 1_765_400_000_000i64;
+    assert!(question_is_stale("waiting", Some(now), None, None, now));
+    assert!(!question_is_stale(
+        "waiting",
+        Some(now + 1),
+        None,
+        None,
+        now
+    ));
+    assert!(question_is_stale(
+        "waiting",
+        Some(now + 60_000),
+        Some("expired"),
+        None,
+        now
+    ));
+    for done in ["answered", "dismissed", "retired", "defaulted"] {
+        assert!(
+            !question_is_stale(
+                done,
+                Some(now - 60_000),
+                Some("expired"),
+                Some(now - 1),
+                now
+            ),
+            "{done} must never flip to stale"
+        );
+    }
+
+    let (mut store, worker, dir) = fresh("gb735-stale");
+    let past = now - 5 * 60 * 1000;
+    let future = now + 20 * 60 * 1000;
+    let expired_gid = "deadbeef000011112222333344445555";
+    let fresh_gid = "cafebabe000011112222333344445555";
+
+    ledger::ask(
+        &mut store,
+        &Question {
+            worker: worker.clone(),
+            row: Some("GB-735".to_string()),
+            text: format!("Approve merge: https://hub.example/approve/{expired_gid}"),
+            approve_before_ms: Some(past),
+            ..Default::default()
+        },
+    )
+    .expect("ask stale");
+
+    ledger::ask(
+        &mut store,
+        &Question {
+            worker: worker.clone(),
+            row: Some("GB-736".to_string()),
+            text: format!("Approve merge: https://hub.example/approve/{fresh_gid}"),
+            approve_before_ms: Some(future),
+            ..Default::default()
+        },
+    )
+    .expect("ask fresh");
+
+    ledger::ask(
+        &mut store,
+        &Question {
+            worker,
+            row: Some("GB-737".to_string()),
+            text: "Use default fallback?".to_string(),
+            deadline_secs: Some(3600),
+            fallback: Some("keep current".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("ask deadline");
+
+    let cfg = Config::embedded().expect("cfg");
+    let report = view::status_at(&mut store, &cfg, None, 0, now).expect("status");
+    assert_eq!(report["counts"]["questions_stale"], json!(1), "{report}");
+    assert_eq!(report["counts"]["question"], json!(2), "{report}");
+
+    let items = report["items"].as_array().expect("items");
+    let stale_q = items
+        .iter()
+        .find(|i| i["row"] == json!("GB-735"))
+        .expect("stale question");
+    assert_eq!(stale_q["state"], json!("stale"), "{stale_q}");
+    assert_eq!(stale_q["grant"], json!(expired_gid), "{stale_q}");
+    assert_eq!(stale_q["approve_before"], json!(iso(past)), "{stale_q}");
+
+    let fresh_q = items
+        .iter()
+        .find(|i| i["row"] == json!("GB-736"))
+        .expect("fresh question");
+    assert_eq!(fresh_q["state"], json!("waiting"), "{fresh_q}");
+    assert_eq!(fresh_q["grant"], json!(fresh_gid), "{fresh_q}");
+    assert_eq!(fresh_q["approve_before"], json!(iso(future)), "{fresh_q}");
+
+    let deadline_q = items
+        .iter()
+        .find(|i| i["row"] == json!("GB-737"))
+        .expect("deadline question");
+    assert_eq!(deadline_q["state"], json!("waiting"), "{deadline_q}");
+    assert!(
+        deadline_q["deadline"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')),
+        "fresh deadline question prints its deadline: {deadline_q}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -123,32 +123,89 @@ pub fn is_final(state: &str) -> bool {
 }
 
 pub fn questions(conn: &Connection, only_waiting: bool) -> HubResult<Vec<Value>> {
+    questions_at(conn, only_waiting, now_ms())
+}
+
+/// Lists questions as of `now`: waiting questions whose `approve_before`, linked grant, or
+/// deadline has passed are reported with `state = "stale"` and their expiry/grant id (GB-735).
+pub fn questions_at(conn: &Connection, only_waiting: bool, now: i64) -> HubResult<Vec<Value>> {
     let filter = if only_waiting {
         "WHERE state = 'waiting'"
     } else {
         ""
     };
+    let (expiries, deadlines) = super::owner::load_question_meta(conn)?;
     let mut stmt = conn.prepare(&format!(
         "SELECT id, run, row, worker, text, options, recommendation, state, answer, asked \
          FROM questions {filter} ORDER BY id"
     ))?;
-    let rows = stmt.query_map([], |r| {
-        let options: String = r.get(5)?;
-        Ok(json!({
+    let raw = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(raw.len());
+    for (id, run, row, worker, text, options, recommendation, state, answer, asked) in raw {
+        let (recorded_ab, recorded_grant) = expiries.get(&id).cloned().unwrap_or((None, None));
+        let deadline = deadlines.get(&id).copied();
+        let grant_id = recorded_grant.or_else(|| super::owner::extract_grant_id(&text));
+        let grant_row = match grant_id.as_deref() {
+            Some(gid) => super::grant::expiry_of(conn, gid)?,
+            None => None,
+        };
+        let approve_before = match (recorded_ab, grant_row.as_ref().map(|(ab, _)| *ab)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let grant_state = grant_row.as_ref().map(|(_, s)| s.as_str());
+        let effective_state = if super::owner::question_is_stale(
+            &state,
+            approve_before,
+            grant_state,
+            deadline,
+            now,
+        ) {
+            "stale"
+        } else {
+            state.as_str()
+        };
+        let mut item = json!({
             "kind": "question",
-            "id": r.get::<_, i64>(0)?,
-            "run": r.get::<_, Option<String>>(1)?,
-            "row": r.get::<_, Option<String>>(2)?,
-            "worker": r.get::<_, String>(3)?,
-            "text": r.get::<_, String>(4)?,
+            "id": id,
+            "run": run,
+            "row": row,
+            "worker": worker,
+            "text": text,
             "options": serde_json::from_str::<Value>(&options).unwrap_or(Value::Null),
-            "recommendation": r.get::<_, Option<String>>(6)?,
-            "state": r.get::<_, String>(7)?,
-            "answer": r.get::<_, Option<String>>(8)?,
-            "asked": iso(r.get(9)?),
-        }))
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            "recommendation": recommendation,
+            "state": effective_state,
+            "answer": answer,
+            "asked": iso(asked),
+        });
+        if let Some(ts) = approve_before {
+            item["approve_before"] = json!(iso(ts));
+        }
+        if let Some(ref gid) = grant_id {
+            item["grant"] = json!(gid);
+        }
+        if let Some(ts) = deadline {
+            item["deadline"] = json!(iso(ts));
+        }
+        out.push(item);
+    }
+    Ok(out)
 }
 
 fn run_items(conn: &Connection, run: &str) -> HubResult<Vec<Value>> {
@@ -165,7 +222,19 @@ pub fn status(
     run: Option<&str>,
     cursor: usize,
 ) -> HubResult<Value> {
+    status_at(store, cfg, run, cursor, now_ms())
+}
+
+/// Same as [`status`], evaluated at an explicit instant `now` (ms) for deterministic tests.
+pub fn status_at(
+    store: &mut Store,
+    cfg: &Config,
+    run: Option<&str>,
+    cursor: usize,
+    now: i64,
+) -> HubResult<Value> {
     ledger::sweep_now(store)?;
+    let _ = super::grant::remind_pending_at(store, now);
     store.read(|conn| {
         let runs = ledger::open_runs(conn)?;
         let wanted: Vec<String> = match run {
@@ -203,7 +272,7 @@ pub fn status(
         for run in &wanted {
             items.extend(run_items(conn, run)?);
         }
-        items.extend(questions(conn, true)?);
+        items.extend(questions_at(conn, true, now)?);
         // A hand-back nobody finished reviewing is work waiting, not work done: it is reported
         // once it is older than the window, with the receipt that would close it named.
         items.extend(ledger::unclosed_reviews(
@@ -221,6 +290,7 @@ pub fn status(
         for item in &items {
             let key = match item["kind"].as_str() {
                 Some("row") => format!("rows_{}", item["state"].as_str().unwrap_or("?")),
+                Some("question") if item["state"] == "stale" => "questions_stale".to_string(),
                 Some(kind) => kind.to_string(),
                 None => continue,
             };

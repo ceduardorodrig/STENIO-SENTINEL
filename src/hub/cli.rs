@@ -375,6 +375,13 @@ enum Cmd {
             help = "The safe assumption after the deadline; a defaulted question is nobody's decision"
         )]
         fallback: Option<String>,
+        #[arg(
+            long = "approve-before",
+            help = "When an approval link in this question expires (RFC 3339 or epoch seconds)"
+        )]
+        approve_before: Option<String>,
+        #[arg(long, help = "Grant id carried by this question")]
+        grant: Option<String>,
     },
     /// Retire your own question, or a stale one of a silent worker (audited; decides nothing)
     Retire {
@@ -627,7 +634,7 @@ pub fn parse_ttl(raw: &str) -> HubResult<u64> {
         .ok_or_else(|| HubError::Usage(format!("invalid duration '{raw}'")))
 }
 
-fn parse_instant(raw: &str) -> HubResult<i64> {
+pub(super) fn parse_instant(raw: &str) -> HubResult<i64> {
     raw.parse::<i64>()
         .ok()
         .map(|secs| secs.saturating_mul(1000))
@@ -1097,10 +1104,13 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
             recommend,
             deadline,
             fallback,
+            approve_before,
+            grant,
         } => send(
             "hub_ask",
             json!({"worker": who.id()?, "row": row, "text": text, "options": options,
-                "recommendation": recommend, "deadline": deadline, "default": fallback}),
+                "recommendation": recommend, "deadline": deadline, "default": fallback,
+                "approve_before": approve_before, "grant": grant}),
         ),
         Cmd::Answer { id, text, via } => {
             owner::at_owner_terminal()?;
@@ -1404,10 +1414,14 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
             recommend,
             deadline,
             fallback,
+            approve_before,
+            grant,
         } => {
             let request = ledger::Question {
                 deadline_secs: deadline.as_deref().map(parse_ttl).transpose()?,
                 fallback,
+                approve_before_ms: approve_before.as_deref().map(parse_instant).transpose()?,
+                grant_id: grant,
                 worker: who.id()?,
                 row,
                 text,

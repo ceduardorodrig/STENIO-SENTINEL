@@ -1900,6 +1900,10 @@ pub struct Question {
     /// Seconds until `fallback` is assumed; given together with it or not at all.
     pub deadline_secs: Option<u64>,
     pub fallback: Option<String>,
+    /// Instant (ms) after which a linked approval window expires (GB-735).
+    pub approve_before_ms: Option<i64>,
+    /// Grant id carried by this question, if any (GB-735).
+    pub grant_id: Option<String>,
 }
 
 pub fn ask(store: &mut Store, request: &Question) -> HubResult<Value> {
@@ -1946,7 +1950,31 @@ pub fn ask(store: &mut Store, request: &Question) -> HubResult<Value> {
         if let Some((deadline, fallback)) = terms {
             super::owner::set_terms(tx, id, deadline, fallback)?;
         }
+        let grant_id = request
+            .grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| super::owner::extract_grant_id(&request.text));
+        let approve_before = match (request.approve_before_ms, grant_id.as_deref()) {
+            (Some(ts), _) => Some(ts),
+            (None, Some(gid)) => grant::expiry_of(tx, gid)?.map(|(ab, _)| ab),
+            (None, None) => None,
+        };
+        if approve_before.is_some() || grant_id.is_some() {
+            super::owner::set_expiry(tx, id, approve_before, grant_id.as_deref())?;
+        }
         let name = row.as_ref().map(|r| format!("row:{r}")).unwrap_or_default();
+        let mut payload = json!({"id": id, "text": request.text, "options": request.options,
+            "recommendation": request.recommendation,
+            "deadline": terms.map(|t| super::iso(t.0)), "default": request.fallback});
+        if let Some(ts) = approve_before {
+            payload["approve_before"] = json!(super::iso(ts));
+        }
+        if let Some(ref gid) = grant_id {
+            payload["grant"] = json!(gid);
+        }
         append(
             tx,
             NewEvent {
@@ -1954,14 +1982,19 @@ pub fn ask(store: &mut Store, request: &Question) -> HubResult<Value> {
                 run: run.as_deref(),
                 kind: "question",
                 resource: &name,
-                payload: json!({"id": id, "text": request.text, "options": request.options,
-                    "recommendation": request.recommendation,
-                    "deadline": terms.map(|t| super::iso(t.0)), "default": request.fallback}),
+                payload,
             },
         )?;
         touch(tx, &who.id)?;
-        Ok(json!({"ok": true, "question": id,
-            "next": "hand the row back as needs-owner and take other work"}))
+        let mut reply = json!({"ok": true, "question": id,
+            "next": "hand the row back as needs-owner and take other work"});
+        if let Some(ts) = approve_before {
+            reply["approve_before"] = json!(super::iso(ts));
+        }
+        if let Some(ref gid) = grant_id {
+            reply["grant"] = json!(gid);
+        }
+        Ok(reply)
     })
 }
 
