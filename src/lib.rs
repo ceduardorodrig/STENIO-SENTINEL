@@ -78,7 +78,7 @@ mod pre_release;
 mod reconcile;
 mod registry;
 mod release_bump;
-mod release_engine;
+pub mod release_engine;
 mod release_file_gate;
 mod release_order;
 pub mod remote;
