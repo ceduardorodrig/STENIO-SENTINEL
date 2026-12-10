@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{Dispatcher, Harness, IsolationRunner, Runner, Session, Settings, proven, stop};
+use super::{
+    Dispatcher, Harness, IsolationRunner, Runner, Session, Settings, proven, resume, stop,
+};
 use crate::hub::store::Store;
 use crate::hub::{ledger, mcp, now_ms};
 
@@ -54,6 +56,8 @@ struct Case {
     question: bool,
     /// Fleet slots already held by somebody else.
     taken: u32,
+    /// Somebody claimed the row, then vanished: its lease expired with no result.
+    abandoned: bool,
 }
 
 fn base() -> Case {
@@ -67,6 +71,7 @@ fn base() -> Case {
         script: "exit 0",
         timeout: 30,
         question: false,
+        abandoned: false,
         taken: 0,
     }
 }
@@ -129,6 +134,20 @@ fn run(label: &str, case: &Case) -> Result<Seen, String> {
             crate::hub::quota::put(&mut store, "acme", "self-test", &[window])
                 .map_err(|e| e.to_string())?;
         }
+    }
+    if case.abandoned {
+        let status = call("hub_status", json!({}))?;
+        let run = status["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["row"] == "GB-001"))
+            .and_then(|i| i["run"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        call(
+            "hub_claim",
+            json!({"worker": other, "run": run, "ttl_secs": 1, "resources": ["row:GB-001"]}),
+        )?;
+        std::thread::sleep(Duration::from_millis(1500));
     }
     for _ in 0..case.taken {
         call(
@@ -243,7 +262,7 @@ fn settings_refused(extra: &str, command: &str) -> bool {
 pub fn cases() -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     type Check = fn(&Seen) -> bool;
-    let table: [(&str, fn(&mut Case), Check); 13] = [
+    let table: Vec<(&str, fn(&mut Case), Check)> = vec![
         (
             "a good setup starts one session through the runner, records it and frees the slot",
             |_| {},
@@ -293,6 +312,11 @@ pub fn cases() -> Vec<(String, bool)> {
                 c.unknown_ok = true;
             },
             |s| s.outcome == "exited",
+        ),
+        (
+            "an abandoned row (lease expired, no result) is taken over",
+            |c| c.abandoned = true,
+            |s| s.outcome == "exited" && s.argv.contains("GB-001") && s.held == 0,
         ),
         (
             "a row with a waiting question is not started",
@@ -391,7 +415,30 @@ pub fn cases() -> Vec<(String, bool)> {
             && settings_refused("slots = 9", "['a', '{prompt}']")
             && settings_refused("timeout_secs = 0", "['a', '{prompt}']"),
     ));
+    out.push((
+        "dispatch: resume is a record, not a gate".to_string(),
+        resume_case(),
+    ));
     out
+}
+
+/// `resume` clears the stop file with no terminal and leaves one line naming reason and stop time.
+fn resume_case() -> bool {
+    let dir = Scratch(std::env::temp_dir().join(format!(
+        "stenio-dispatch-resume-{}-{}",
+        std::process::id(),
+        now_ms()
+    )));
+    let state = dir.0.join("state");
+    let stopped = stop(&state, "night").is_ok() && state.join("stop").exists();
+    let done = resume(&state, "morning check");
+    let log = std::fs::read_to_string(state.join("resume.jsonl")).unwrap_or_default();
+    stopped
+        && done.is_ok_and(|v| v["stopped"] == false)
+        && !state.join("stop").exists()
+        && log.contains("morning check")
+        && log.contains("night")
+        && log.contains("\"was_stopped\":true")
 }
 
 #[cfg(test)]

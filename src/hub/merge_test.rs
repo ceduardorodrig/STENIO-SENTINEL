@@ -538,6 +538,16 @@ pub fn cases() -> Vec<(String, bool)> {
             "merged",
         ),
         (
+            "publishes under the owner-qualified release claim",
+            &["repo:o/r", "release:o/r"],
+            |f| {
+                f.ci =
+                    "on: [push, pull_request]\njobs:\n  d:\n    steps:\n      - run: ./deploy.sh\n"
+                        .to_string()
+            },
+            "merged",
+        ),
+        (
             "workflow unreadable",
             REPO,
             |f| f.ci = "on: [".to_string(),
@@ -597,6 +607,13 @@ pub fn cases() -> Vec<(String, bool)> {
         Ok((passed, notes)) => format!("ok {passed:?} {notes:?}"),
         Err(e) => e.to_string(),
     };
+    let hint = super::release_claim_hint("Owner/Repo", "w1");
+    out.push((
+        "hub merge: the publishes refusal names both accepted claim spellings".to_string(),
+        hint.contains("release:repo")
+            && hint.contains("release:owner/repo")
+            && hint.contains("--worker w1 release:repo"),
+    ));
     let mut superseded = good();
     rerun(
         &mut superseded,

@@ -773,9 +773,13 @@ pub fn context(store: &mut Store, worker: &str, repo: &str) -> HubResult<Value> 
                 format!("stenio hub claim --worker {worker} {claim}"),
             ));
         };
+        // The claim may name the project (`release:app`) or the repository (`release:owner/app`);
+        // workers copy the repository form from `repo:owner/app`, so both count.
         let release = held.iter().any(|(r, _)| {
-            r.eq_ignore_ascii_case(&format!("release:{name}"))
-                || r.eq_ignore_ascii_case(&format!("deploy:{name}"))
+            [name.as_str(), repo].iter().any(|n| {
+                r.eq_ignore_ascii_case(&format!("release:{n}"))
+                    || r.eq_ignore_ascii_case(&format!("deploy:{n}"))
+            })
         });
         let mut stmt = c.prepare(&asked)?;
         let approvals = super::owner::approvals(c, repo, now)?;
@@ -1037,6 +1041,17 @@ fn grant_suggestion(
 
 /// A refusal that a signed owner grant can lift carries the exact request, and requests it when
 /// the caller asked (`--request-grant`). The merge still does not happen until the owner signs.
+/// The claims that let a publishing merge through, spelled the way the guard compares them
+/// (GB-714): a worker that reads this refusal can claim the right name on the first try.
+fn release_claim_hint(repo: &str, worker: &str) -> String {
+    let repo = repo.to_ascii_lowercase();
+    let short = repo.rsplit('/').next().unwrap_or(&repo).to_string();
+    format!(
+        "a claim named release:{short} or release:{repo} (or deploy:), for example \
+         `stenio hub claim --worker {worker} release:{short}`"
+    )
+}
+
 fn with_grant(
     ledger: &mut Ledger,
     mut error: HubError,
@@ -1155,9 +1170,10 @@ pub fn run(
         let error = refuse(
             "publishes",
             format!(
-                "merging into {} publishes or deploys, or that cannot be ruled out ({}); it needs the release: or deploy: claim of this repository",
+                "merging into {} publishes or deploys, or that cannot be ruled out ({}); it needs {}",
                 seen.pull.base,
-                seen.ships.join("; ")
+                seen.ships.join("; "),
+                release_claim_hint(repo, worker)
             ),
         );
         return Err(with_grant(
