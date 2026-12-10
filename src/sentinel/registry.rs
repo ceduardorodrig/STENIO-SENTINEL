@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "locations.toml";
-const ENV: &str = "STENIO_LOCATIONS";
+pub const ENV: &str = "STENIO_LOCATIONS";
 const DEFAULT_MAX_AGE_MINUTES: u64 = 30;
 
 #[derive(Debug, Default, Deserialize)]
@@ -16,6 +16,8 @@ pub struct Registry {
     pub max_age_minutes: Option<u64>,
     /// Disk or memory use above this is a finding; without it the use is not judged.
     pub max_used_percent: Option<u8>,
+    /// Root of the per-host config backup mirror (optional; overrides default discovery).
+    pub config_mirror: Option<PathBuf>,
     pub receipt_dirs: Vec<PathBuf>,
     #[serde(rename = "receipt")]
     pub receipts: Vec<Receipt>,

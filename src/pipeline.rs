@@ -517,6 +517,44 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         report.violations.extend(live.violations);
     }
 
+    // ── Live backup source coverage (BACKUP-SRC-COVERAGE, GB-566) ─────────
+    // Discovers running compose projects on every declared host (locations.toml / sources.toml)
+    // and compares full compose paths against `<mirror>/<host>/`. Uncovered or stale stacks are
+    // ERRORs in the homelab scope; uninspectable hosts and unreadable mirrors are blind spots.
+    // A tree declaring no hosts stays offline unless `--only BACKUP-SRC-COVERAGE` was requested.
+    let backup_cov_only =
+        only_rule.filter(|r| r.eq_ignore_ascii_case(hostops::backup_src_coverage::RULE_ID));
+    let should_audit_backup_cov = backup_cov_only.is_some()
+        || (is_homelab_active
+            && tag_lower.is_none()
+            && only_rule.is_none()
+            && !req.fast
+            && !in_sandbox);
+    if should_audit_backup_cov {
+        let discovery = hostops::backup_src_coverage::discover(
+            &req.path,
+            &[],
+            None,
+            None,
+            None,
+            backup_cov_only.is_some(),
+        )?;
+        if !discovery.hosts.is_empty() {
+            let live = hostops::backup_src_coverage::audit_fleet(
+                &discovery.hosts,
+                discovery.mirror.as_deref(),
+            );
+            report.total_files_scanned += live.hosts_observed;
+            doc_messages.extend(live.notes);
+            report.violations.extend(live.violations);
+        } else if backup_cov_only.is_some() {
+            return Err(format!(
+                "{}: no declared hosts found in locations.toml or sources.toml",
+                hostops::backup_src_coverage::RULE_ID
+            ));
+        }
+    }
+
     // ── Agent hook fixtures (AGENT-HOOK-FIXTURES-IN-PIPELINE, GB-275) ──────
     let should_audit_hook_fixtures = (is_vault_active || is_homelab_active)
         && (tag_lower.is_none() || tag_lower.as_deref() == Some("agent"))

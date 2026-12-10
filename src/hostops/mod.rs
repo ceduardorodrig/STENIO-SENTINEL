@@ -16,6 +16,7 @@ use crate::rule::Severity;
 
 mod alert_independence; // GB-213
 mod autopilot_last; // GB-175
+pub mod backup_src_coverage; // GB-566
 mod backup_verify; // GB-051
 mod boots; // GB-155
 mod build_age; // GB-238
@@ -73,6 +74,7 @@ const LINTS: &[(&str, Lint)] = &[
 pub static EXPLANATIONS: &[RuleExplanation] = &[
     alert_independence::EXPLAIN,  // GB-213
     autopilot_last::EXPLAIN,      // GB-175
+    backup_src_coverage::EXPLAIN, // GB-566
     backup_verify::EXPLAIN,       // GB-051
     boots::EXPLAIN,               // GB-155
     build_age::EXPLAIN,           // GB-238
@@ -116,6 +118,11 @@ pub fn run_cli(argv: &[String]) -> i32 {
         }
         "lint" => lint_cli(rest),
         "autopilot-last" => autopilot_last::run_cli(rest), // GB-175
+        "backup-src-coverage" => {
+            let mut argv = vec!["stenio hostops backup-src-coverage".to_string()];
+            argv.extend_from_slice(rest);
+            backup_src_coverage::run_cli(&argv)
+        } // GB-566
         "boots" => boots::run_cli(rest),                   // GB-155
         "build-age" => build_age::run_cli(rest),           // GB-238
         "collector-budget" => collector_budget::run_cli(rest), // GB-202
@@ -139,6 +146,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     let mut all = Vec::new();
     all.extend(alert_independence::self_test_cases()); // GB-213
     all.extend(autopilot_last::self_test_cases()); // GB-175
+    all.extend(backup_src_coverage::self_test_cases()); // GB-566
     all.extend(backup_verify::self_test_cases()); // GB-051
     all.extend(boots::self_test_cases()); // GB-155
     all.extend(build_age::self_test_cases()); // GB-238
@@ -476,6 +484,33 @@ fn host_run_secs(host: &str, command: &str, timeout_secs: u64) -> Result<String,
         crate::remote::RemoteOutcome::Success(s) => Ok(s),
         other => Err(format!("{other:?}")),
     }
+}
+
+/// Probes every host in parallel (one thread per host, preserving input order) so one stalled VM
+/// does not hide the others. A panicked worker becomes an `Err`, never a silent gap.
+fn fleet_probe<S: AsRef<str>>(
+    hosts: &[S],
+    command: &str,
+    timeout_secs: u64,
+) -> Vec<(String, Result<String, String>)> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = hosts
+            .iter()
+            .map(|host| {
+                let name = host.as_ref().to_string();
+                let worker = name.clone();
+                let handle = scope.spawn(move || host_run_secs(&worker, command, timeout_secs));
+                (name, handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(name, handle)| match handle.join() {
+                Ok(out) => (name, out),
+                Err(_) => (name, Err("probe panicked".to_string())),
+            })
+            .collect()
+    })
 }
 
 /// Prints the verdict of a probe: exit 0 without findings, 1 with findings.
