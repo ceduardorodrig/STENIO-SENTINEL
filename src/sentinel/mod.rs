@@ -12,7 +12,7 @@ pub mod explain;
 mod facts;
 pub mod mcp;
 mod probe;
-mod registry;
+pub mod registry;
 mod scrub;
 mod selftest;
 mod snapshot;
