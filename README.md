@@ -602,6 +602,7 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 | `HARNESS-UNATTENDED-APPROVALS` | `hostops harness-approvals [--dir DIR] [--project DIR] [--harness NAME] [--probe CMD] [--json]`, `--only HARNESS-UNATTENDED-APPROVALS`, `--gate`, and `--scope homelab` |
 | `HOST-AGENT-CLUTTER-OUTSIDE-SCRATCH` | `hostops agent-clutter [--config FILE] [--scratch-root DIR] [--scan-root DIR]... [--home DIR] [--declared-repo DIR]... [--btrfs-excluded DIR]... [--accepted FILE] [--json]` and `hostops agent-clutter accept <PATH>` (report-only, exits 0) |
 | `BACKUP-SRC-COVERAGE` | `--scope homelab` (ERROR for uncovered/stale stacks, blind spot for uninspectable hosts) and `stenio backups` |
+| `HOST-CONTAINER-HEALTHCHECK-LOOP` | `hostops container-health [--host H\|all] [--input FILE] [--json]`, `--only HOST-CONTAINER-HEALTHCHECK-LOOP`, and `--scope homelab` (report-only warning) |
 
 ---
 

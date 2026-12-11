@@ -567,6 +567,28 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
         }
     }
 
+    // ── Live container healthcheck loops (HOST-CONTAINER-HEALTHCHECK-LOOP, GB-847) ──
+    // Report-only: observes docker inspect health logs and autoheal restart logs on declared
+    // fleet hosts, emitting warnings without modifying any container or host.
+    let container_health_only =
+        only_rule.filter(|r| r.eq_ignore_ascii_case(hostops::container_health::RULE_ID));
+    let should_audit_container_health = container_health_only.is_some()
+        || (is_homelab_active
+            && tag_lower.is_none()
+            && only_rule.is_none()
+            && !req.fast
+            && !in_sandbox);
+    if should_audit_container_health
+        && let Some(live) = hostops::container_health::audit_for_pipeline(
+            &req.path,
+            container_health_only.is_some(),
+        )?
+    {
+        report.total_files_scanned += live.hosts_read;
+        doc_messages.extend(live.notes);
+        report.violations.extend(live.violations);
+    }
+
     // ── Agent hook fixtures (AGENT-HOOK-FIXTURES-IN-PIPELINE, GB-275) ──────
     let should_audit_hook_fixtures = (is_vault_active || is_homelab_active)
         && (tag_lower.is_none() || tag_lower.as_deref() == Some("agent"))
