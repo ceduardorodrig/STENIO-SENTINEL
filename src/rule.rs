@@ -82,6 +82,9 @@ pub struct Rule {
     /// `Some`: the capture `target` of a match must be in this declared list (GB-399). An empty
     /// list means nothing is declared, so the rule judges nothing.
     pub declared_targets: Option<Vec<String>>,
+    /// Emit at most one violation per file (at the first matching line).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub once_per_file: bool,
 }
 
 impl Rule {
@@ -111,6 +114,7 @@ impl Rule {
             requires_pattern: None,
             severity_without_requires: None,
             declared_targets: None,
+            once_per_file: false,
         }
     }
 
@@ -203,6 +207,11 @@ impl Rule {
         self.severity_without_requires = None;
         self
     }
+    /// Emits at most one violation per file (at the first matching line).
+    pub fn once_per_file(mut self) -> Self {
+        self.once_per_file = true;
+        self
+    }
 }
 
 /// `security.banned_python_packages` when the key is absent.
@@ -222,16 +231,19 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
     let mut rules = Vec::new();
 
     // ── 0. Rust Sovereignty: Total Prohibition of Python Files ─────────────
-    rules.push(Rule::new(
-        "ARCH-NO-PYTHON",
-        "arch",
-        Severity::Error,
-        "Prohibited Python File",
-        "The repository has migrated 100% to native Rust (ADR-036). No .py files may be created or maintained.",
-        r".+",
-        &["py"],
-        Some("Remove the .py file and rewrite the functionality in native Rust inside app/server/src/."),
-    ));
+    rules.push(
+        Rule::new(
+            "ARCH-NO-PYTHON",
+            "arch",
+            Severity::Error,
+            "Prohibited Python File",
+            "The repository has migrated 100% to native Rust (ADR-036). No .py files may be created or maintained.",
+            r".+",
+            &["py"],
+            Some("Remove the .py file and rewrite the functionality in native Rust inside app/server/src/."),
+        )
+        .once_per_file(),
+    );
 
     // ── 1. Dynamic Banning of Python Packages (from steniocheck.toml) ───────
     let banned_pkgs = config
@@ -820,15 +832,16 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
 
     // ── 42. GB-577..613 batch: five deterministic shapes the fleet kept finding by hand ──
 
-    // GB-607: a documented command substitution cut by the output redaction layer names a path
-    // that no longer exists on disk, so a verifier reads the fix as unapplied.
+    // GB-607 / GB-849: a documented command substitution cut by the output redaction layer names a
+    // path token carrying an ellipsis; standalone placeholders like `$(docker compose ps -q ...)`
+    // or prose `$(...)` are not truncated paths.
     rules.push(Rule::new(
         "DOC-TRUNCATED-SUBSHELL",
         "doc",
         Severity::Error,
         "Truncated Command Substitution in a Document",
         "A command substitution carrying an ellipsis is a path the redaction layer cut: the documented command is not the one on disk.",
-        r"\$\([^)\n]*\.\.\.",
+        r#"\$\([^)\n]*(?:[^\s()'"`><|;&]*/[^\s()'"`><|;&]*\.\.\.|[^\s()'"`><|;&]*\.\.\.[^\s()'"`><|;&]*/)"#,
         &["md"],
         Some("Write the full path inside $(...), read the file with --raw when the output is redacted, and re-verify that it resolves."),
     ));
@@ -1029,15 +1042,17 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
     outside_item.path_includes = vec!["backlog".to_string()];
     rules.push(outside_item);
     // ── 42. Documentation: A Parity Canary The Deny Lists Block ────────────
-    // GB-731: three notes named ge.globo.com as the resolver-parity canary while both deny
-    // lists carried it, so the documented check answered 0.0.0.0 and proved nothing.
+    // GB-731 / GB-849: three notes named ge.globo.com as the resolver-parity canary while both
+    // deny lists carried it, so the documented check answered 0.0.0.0 and proved nothing.
+    // The regex preselects candidate lines; `is_blocked_canary_designation` requires an actual
+    // designation context and rejects prohibitions and incident narrations.
     rules.push(Rule::new(
         "DOC-CANARY-BLOCKED",
         "doc",
         Severity::Error,
         "Documented Canary Is On The Deny Lists",
         "A document names a domain as a resolver-parity canary while the Pi-hole/AdGuard deny lists carry it, so the documented check answers 0.0.0.0 and proves nothing. GB-731 measured ge.globo.com in three notes.",
-        r"(?i)(?:\bcanary\b[^\n]{0,120}\b[a-z0-9.-]*globo\.com\b|globo\.com[^\n]{0,120}\bcanary\b)",
+        r"(?i)(?:\bcanary[a-z0-9_]*\b[^\n]{0,120}\b[a-z0-9.-]*globo\.com\b|globo\.com[^\n]{0,120}\bcanary[a-z0-9_]*\b)",
         &["md"],
         Some("Pick a canary domain neither deny list carries, and prove it with `dig` on every resolver before documenting it."),
     ));
@@ -1263,6 +1278,7 @@ pub fn get_rules_from_config(config: &SteniocheckConfig) -> Vec<Rule> {
                 requires_pattern: None,
                 severity_without_requires: None,
                 declared_targets: None,
+                once_per_file: false,
             };
             rules.push(rule);
         }
@@ -1369,6 +1385,49 @@ fn declares_doctype(folder: &Path) -> bool {
         }
     }
     false
+}
+
+/// True when `line` designates a blocked domain (`globo.com`) as a resolver-parity canary
+/// rather than prohibiting the domain or narrating a past incident (GB-849).
+///
+/// Requires a positive designation context (a live DNS/probe command querying the domain, a
+/// key/value/table assignment, an imperative instruction, or a present-tense copula) and
+/// rejects prohibitions, negations of the domain/canary, and incident narrations.
+pub fn is_blocked_canary_designation(line: &str) -> bool {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    struct CanaryMatchers {
+        reject: Option<Regex>,
+        designate: Vec<Regex>,
+    }
+
+    static MATCHERS: OnceLock<CanaryMatchers> = OnceLock::new();
+    let m = MATCHERS.get_or_init(|| {
+        let reject = Regex::new(
+            r#"(?i)(?:\b(?:do\s+not|don't|never|avoid|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|no\s+longer|stop\s+using|prohibit(?:s|ed)?|forbid(?:s|den)?|ban(?:s|ned)?|disallow(?:s|ed)?|excluded?|não|nao|nunca|evite)\b|\bnot\s+(?:a\s+|an\s+|the\s+)?(?:valid\s+|good\s+|safe\s+|usable\s+)?(?:[*`"'_]*[a-z0-9.-]*globo\.com|canary)\b|\b(?:is|are|was|were|stays?|remains?)\s+(?:still\s+)?(?:blocked|denied|refused)\b|\b(?:blocked|denied|refused)\s+by\b|\b(?:deny|block)[\s-]?lists?\b|\b(?:old|former|previous|retired|broken|blocked|invalid|bad|dead|removed|replaced)\s+(?:[a-z-]+\s+){0,2}canary\b|\b(?:was|were|used\s+to|previously|formerly|historically|named|measured|reported|flagged|caught|found|returned|answered|replaced|removed|dropped|migrated|switched|changed|incident|postmortem|evidence|rationale|history|changelog|regression|false\s+positive)\b|\b(?:GB|HB|SB|MB)-\d+\b)"#,
+        )
+        .ok();
+        let designate = [
+            // (A) Live DNS/probe command querying the blocked domain before any `#` comment.
+            r#"(?i)\b(?:dig|drill|nslookup|kdig|dog|doggo|host|resolvectl|curl|ping)\b[^#\n]*\b[a-z0-9.-]*globo\.com\b"#,
+            // (B) Key/value, assignment, or markdown table cell designating the domain.
+            r#"(?i)\bcanary[a-z0-9_]*(?:\s+(?:domain|host|fqdn|target))?[*`"'_]*\s*(?::|=|\||->|→)\s*[*`"'_\s]*(?:https?://)?[a-z0-9.-]*globo\.com\b"#,
+            // (C) Imperative designation verb naming the blocked domain.
+            r#"(?i)\b(?:use|set|pick|choose|query|probe|test|check|verify)\s+(?:the\s+|a\s+)?(?:(?:resolver[- ]parity|parity|dns)\s+)?(?:canary(?:\s+domain)?\s+(?:to|as|=)\s+)?[*`"'_]*(?:https?://)?[a-z0-9.-]*globo\.com\b"#,
+            // (D) Present-tense copula designating the blocked domain as the canary.
+            r#"(?i)(?:\bcanary(?:\s+domain)?\s+is\s+[*`"'_]*[a-z0-9.-]*globo\.com\b|\b[a-z0-9.-]*globo\.com[*`"'_]*\s+is\s+(?:the|our|a)\s+(?:[a-z-]+\s+){0,2}canary\b)"#,
+        ]
+        .into_iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect();
+        CanaryMatchers { reject, designate }
+    });
+
+    if m.reject.as_ref().is_some_and(|re| re.is_match(line)) {
+        return false;
+    }
+    m.designate.iter().any(|re| re.is_match(line))
 }
 
 #[cfg(test)]
