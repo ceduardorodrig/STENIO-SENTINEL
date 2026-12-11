@@ -21,6 +21,7 @@ mod backup_verify; // GB-051
 mod boots; // GB-155
 mod build_age; // GB-238
 mod collector_budget; // GB-202
+pub mod container_health; // GB-847
 mod dead_target; // GB-629
 mod direct_scanout_cm; // GB-277
 mod domains; // GB-259
@@ -80,6 +81,7 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
     boots::EXPLAIN,               // GB-155
     build_age::EXPLAIN,           // GB-238
     collector_budget::EXPLAIN,    // GB-202
+    container_health::EXPLAIN,    // GB-847
     dead_target::EXPLAIN,         // GB-629
     direct_scanout_cm::EXPLAIN,   // GB-277
     domains::EXPLAIN,             // GB-259
@@ -128,6 +130,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         "boots" => boots::run_cli(rest),                   // GB-155
         "build-age" => build_age::run_cli(rest),           // GB-238
         "collector-budget" => collector_budget::run_cli(rest), // GB-202
+        "container-health" => container_health::run_cli(rest), // GB-847
         "domains" => domains::run_cli(rest),               // GB-259
         "false-alive" => false_alive::run_cli(rest),       // GB-231
         "harness-approvals" => harness_approvals::run_cli(rest), // GB-356
@@ -154,6 +157,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     all.extend(boots::self_test_cases()); // GB-155
     all.extend(build_age::self_test_cases()); // GB-238
     all.extend(collector_budget::self_test_cases()); // GB-202
+    all.extend(container_health::self_test_cases()); // GB-847
     all.extend(dead_target::self_test_cases()); // GB-629
     all.extend(direct_scanout_cm::self_test_cases()); // GB-277
     all.extend(domains::self_test_cases()); // GB-259
@@ -531,6 +535,59 @@ fn fleet_probe<S: AsRef<str>>(
     })
 }
 
+/// Aggregated outcome of a parallel read-only fleet probe across a list of hosts.
+#[derive(Debug, Default)]
+pub struct FleetSummary {
+    pub checked: usize,
+    pub hosts_read: usize,
+    pub violations: Vec<Violation>,
+    pub notes: Vec<String>,
+    pub unobserved: Vec<String>,
+}
+
+/// Probes every host in parallel, feeds each reachable host's output to `judge`, records
+/// unreachable hosts as `not observed`, and appends the fleet summary line.
+pub(super) fn run_fleet_audit<S: AsRef<str>>(
+    rule_id: &str,
+    issue_noun: &str,
+    hosts: &[S],
+    command: &str,
+    timeout_secs: u64,
+    mut judge: impl FnMut(&str, &str) -> (usize, Vec<Violation>, Vec<String>),
+) -> FleetSummary {
+    let mut summary = FleetSummary {
+        checked: 0,
+        hosts_read: 0,
+        violations: Vec::new(),
+        notes: Vec::new(),
+        unobserved: Vec::new(),
+    };
+    for (host, outcome) in fleet_probe(hosts, command, timeout_secs) {
+        match outcome {
+            Ok(text) => {
+                summary.hosts_read += 1;
+                let (checked, violations, notes) = judge(&host, &text);
+                summary.checked += checked;
+                summary.violations.extend(violations);
+                summary.notes.extend(notes);
+            }
+            Err(why) => {
+                summary.notes.push(format!("{host}: not observed ({why})"));
+                summary.unobserved.push(host);
+            }
+        }
+    }
+    summary.notes.push(format!(
+        "{rule_id}: {} container(s) checked on {}/{} host(s), {} {issue_noun}, {} host(s) not observed",
+        summary.checked,
+        summary.hosts_read,
+        hosts.len(),
+        summary.violations.len(),
+        summary.unobserved.len()
+    ));
+    summary
+}
+
 /// Prints the verdict of a probe: exit 0 without findings, 1 with findings.
 fn verdict(rule: &str, subject: &str, checked: usize, findings: &[String]) -> i32 {
     for f in findings {
@@ -545,6 +602,15 @@ fn verdict(rule: &str, subject: &str, checked: usize, findings: &[String]) -> i3
         );
     }
     i32::from(!findings.is_empty())
+}
+
+/// Exit code for a fleet probe: 2 when no host was reachable, 1 on findings, 0 when clean.
+fn fleet_exit(rule: &str, hosts_read: usize, has_findings: bool) -> i32 {
+    if hosts_read == 0 {
+        eprintln!("UNOBSERVED {rule}: no host could be read");
+        return 2;
+    }
+    i32::from(has_findings)
 }
 
 fn unreadable(rule: &str, why: impl std::fmt::Display) -> i32 {

@@ -86,14 +86,7 @@ pub struct HostVerdict {
 }
 
 /// Outcome of the whole fleet.
-#[derive(Debug, Default)]
-pub struct FleetReport {
-    pub checked: usize,
-    pub hosts_read: usize,
-    pub violations: Vec<Violation>,
-    pub notes: Vec<String>,
-    pub unobserved: Vec<String>,
-}
+pub type FleetReport = super::FleetSummary;
 
 fn opt_field(raw: &str) -> Option<String> {
     let text = raw.trim();
@@ -333,32 +326,17 @@ pub fn judge_host(host: &str, text: &str, severity: Severity) -> HostVerdict {
 /// Probes the whole fleet, each host in its own thread so one stalled edge VM does not hide the
 /// others. Order of the report follows [`DOCKER_HOSTS`], never the thread that finished first.
 pub fn audit_fleet(hosts: &[&str], severity: Severity) -> FleetReport {
-    let results = super::fleet_probe(hosts, PROBE, PROBE_TIMEOUT_SECS);
-    let mut report = FleetReport::default();
-    for (host, out) in results {
-        match out {
-            Ok(text) => {
-                report.hosts_read += 1;
-                let verdict = judge_host(&host, &text, severity);
-                report.checked += verdict.checked;
-                report.violations.extend(verdict.violations);
-                report.notes.extend(verdict.notes);
-            }
-            Err(why) => {
-                report.notes.push(format!("{host}: not observed ({why})"));
-                report.unobserved.push(host);
-            }
-        }
-    }
-    report.notes.push(format!(
-        "LOG-ROTATION-DRIFT: {} container(s) checked on {}/{} host(s), {} drift(s), {} host(s) not observed",
-        report.checked,
-        report.hosts_read,
-        hosts.len(),
-        report.violations.len(),
-        report.unobserved.len()
-    ));
-    report
+    super::run_fleet_audit(
+        RULE_ID,
+        "drift(s)",
+        hosts,
+        PROBE,
+        PROBE_TIMEOUT_SECS,
+        |host, text| {
+            let v = judge_host(host, text, severity);
+            (v.checked, v.violations, v.notes)
+        },
+    )
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
@@ -383,11 +361,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     for note in &report.notes {
         println!("{note}");
     }
-    if report.hosts_read == 0 {
-        eprintln!("UNOBSERVED {RULE_ID}: no host could be read");
-        return 2;
-    }
-    i32::from(!report.violations.is_empty())
+    super::fleet_exit(RULE_ID, report.hosts_read, !report.violations.is_empty())
 }
 
 /// Fixture rows for `--self-test`; no ssh leaves the process.
