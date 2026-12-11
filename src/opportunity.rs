@@ -27,7 +27,7 @@ const FIELDS: [&str; 5] = [
     "Status:",
 ];
 /// Marks a vault root, and the queue written without `--queue`.
-const BACKLOG_REL: &str = "governance/backlog.md";
+pub(crate) const BACKLOG_REL: &str = "governance/backlog.md";
 const DEFAULT_QUEUE: &str = "GB";
 const DEFAULT_REF: &str = "governance/stenio-troubleshooting.md";
 

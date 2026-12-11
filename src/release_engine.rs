@@ -101,6 +101,11 @@ struct RelArgs {
     source_tree: Option<PathBuf>,
     #[arg(
         long,
+        help = "Vault root the scope-vault/scope-homelab steps scan (default: the vault found from the cwd, else $STENIO_VAULT); a resolved root without governance/backlog.md FAILS both steps"
+    )]
+    vault: Option<PathBuf>,
+    #[arg(
+        long,
         help = "Do not wait for the GitHub runs (offline or already green)"
     )]
     skip_ci: bool,
@@ -1598,12 +1603,42 @@ fn check_installed_guardian(r: &dyn Runner, a: &RelArgs, commit: &str) -> Line {
     }
 }
 
+/// The scan's own count line, so a red scope step says how much is red.
+fn scan_summary(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("Summary:"))
+        .unwrap_or("the scan printed no summary line")
+}
+
+/// The vault root the vault steps read, absolute so the report names one tree.
+fn release_vault(a: &RelArgs) -> PathBuf {
+    let root = crate::opportunity::vault_root(a.vault.as_deref());
+    std::path::absolute(&root).unwrap_or(root)
+}
+
 fn check_scope(r: &dyn Runner, a: &RelArgs, scope: &str, vault: &Path) -> Line {
     let name: &'static str = if scope == "vault" {
         "scope-vault"
     } else {
         "scope-homelab"
     };
+    // GB-843: never scan a tree that is not the vault. A release started from a release clone
+    // resolved the clone as the vault root and reported its 0 errors while the real vault had
+    // hundreds. A resolved root without the queue is a blind spot: refuse and name that root
+    // instead of scanning it.
+    if !vault.join(crate::opportunity::BACKLOG_REL).is_file() {
+        return fail(
+            name,
+            format!(
+                "--scope {scope} blind spot: resolved vault root {} holds no {}; pass --vault <root> or set STENIO_VAULT to the real vault root",
+                vault.display(),
+                crate::opportunity::BACKLOG_REL
+            ),
+        );
+    }
     let dir = match install_dir(a) {
         Ok(d) => d,
         Err(e) => return fail(name, e),
@@ -1616,8 +1651,19 @@ fn check_scope(r: &dyn Runner, a: &RelArgs, scope: &str, vault: &Path) -> Line {
         vault.display().to_string(),
     ];
     match r.run(None, &argv, Duration::from_secs(300)) {
-        Ok(o) if out_ok(&o) => pass(name, format!("--scope {scope}: 0 errors")),
-        Ok(o) => fail(name, format!("--scope {scope} exited {}", o.code)),
+        Ok(o) if out_ok(&o) => pass(
+            name,
+            format!("--scope {scope}: 0 errors (scanned {})", vault.display()),
+        ),
+        Ok(o) => fail(
+            name,
+            format!(
+                "--scope {scope} exited {}: {} (scanned {}); no baseline exists, so existing findings keep this step and the release exit code red; it runs after install and rollout and undoes neither",
+                o.code,
+                scan_summary(&o.stdout),
+                vault.display()
+            ),
+        ),
         Err(e) => fail(name, e),
     }
 }
@@ -1722,7 +1768,7 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
     out.extend(rollout_lines(r, a, &version, sound));
     out.push(check_rollback(r, a, &version, &old, retag_ran));
     out.push(check_self_test(r, a));
-    let vault = crate::opportunity::vault_root(None);
+    let vault = release_vault(a);
     out.push(check_hook_fixtures(r, &vault));
     out.push(check_scope(r, a, "vault", &vault));
     out.push(check_scope(r, a, "homelab", &vault));
@@ -1810,8 +1856,8 @@ fn plan(a: &RelArgs) -> Vec<(&'static str, String)> {
         ("rollback-kept", format!("test -f <install-dir>/stenio.prev-<previous> && ssh {} docker image inspect stenio-sentinel:prev-<previous> (FAIL if either is missing)", a.host)),
         ("self-test", "~/.cargo/bin/stenio --self-test".to_string()),
         ("hook-fixtures", format!("bash <vault>/{} (last-but-one line N/N cases, last line MUTATION OK)", crate::hook_fixtures::SCRIPT_REL)),
-        ("scope-vault", "~/.cargo/bin/stenio --scope vault".to_string()),
-        ("scope-homelab", "~/.cargo/bin/stenio --scope homelab".to_string()),
+        ("scope-vault", "~/.cargo/bin/stenio --scope vault --path <vault> (resolved vault root; FAIL when it holds no governance/backlog.md)".to_string()),
+        ("scope-homelab", "~/.cargo/bin/stenio --scope homelab --path <vault> (same vault root, same queue check)".to_string()),
         ("installed-guardian", format!("(cd {} && <install-dir>/stenio --guardian) (verifies the installed binary against {} from outside the build checkout)", outside_dir(&a.repo).display(), source_tree(a).display())),
     ]
 }
@@ -2044,6 +2090,17 @@ fn fixture_tree(old: &str, new: &str) -> (RelArgs, PathBuf) {
     let _ = std::fs::create_dir_all(repo.join("target/release"));
     let _ = std::fs::create_dir_all(&install);
     let _ = std::fs::create_dir_all(&source);
+    // GB-843: the scope steps must scan a vault, never the test process's cwd. Every fixture
+    // therefore carries its own vault root (queue and hook-fixtures script included), passed
+    // the same way the operator passes --vault; a fixture that empties it turns the steps red.
+    let vault = root.join("vault");
+    let _ = std::fs::create_dir_all(vault.join("governance"));
+    let _ = std::fs::write(
+        vault.join(crate::opportunity::BACKLOG_REL),
+        "| **GB-0** | fixture queue |\n",
+    );
+    let _ = std::fs::create_dir_all(vault.join("scripts/agent-hooks"));
+    let _ = std::fs::write(vault.join(crate::hook_fixtures::SCRIPT_REL), "#!/bin/sh\n");
     let a = RelArgs {
         tag: "v4.18.0".to_string(),
         auto: false,
@@ -2061,6 +2118,7 @@ fn fixture_tree(old: &str, new: &str) -> (RelArgs, PathBuf) {
         install_dir: Some(install.clone()),
         rollout: None,
         source_tree: Some(source),
+        vault: Some(vault),
         skip_ci: true,
         dry_run: false,
         worker: None,
@@ -2100,7 +2158,7 @@ fn scripted(
         .as_ref()
         .map(|d| d.join("stenio").display().to_string())
         .unwrap_or_default();
-    let vault = crate::opportunity::vault_root(None).display().to_string();
+    let vault = release_vault(a).display().to_string();
     let mut m = std::collections::BTreeMap::new();
     let ok = |s: &str| (0, format!("{s}\n"));
     let ssh =
@@ -2494,6 +2552,7 @@ fn auto_cases() -> Vec<(String, bool)> {
 pub fn self_test_cases() -> Vec<(String, bool)> {
     let (a, tree) = fixture_tree("4.17.0", "4.18.0");
     let good = run_steps(&Fake(scripted(&a, "4.18.0")), &a);
+    let scanned = tree.join("vault").display().to_string();
     let rollback = a
         .install_dir
         .as_ref()
@@ -2687,6 +2746,55 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
             && l.detail.contains("ARCH-DRY-DUPLICATION")
     }) && !gate_run.iter().any(|l| l.name == "build");
     let _ = std::fs::remove_dir_all(&tree14);
+    // GB-843: a release started outside the vault (the release clone holds no queue) resolved
+    // the clone as the scan root and reported its 0 errors as the vault's. With a queue-less
+    // resolved root both scope steps must turn red and name that root. The scripted map holds
+    // no scan answers for it, so reaching the scan at all would surface as a different detail
+    // and fail the case: the refusal must happen before the scan.
+    let (mut a15, tree15) = fixture_tree("4.17.0", "4.18.0");
+    let queue_less = tree15.join("release-clone");
+    let _ = std::fs::create_dir_all(&queue_less);
+    a15.vault = Some(queue_less.clone());
+    let blind = run_steps(&Fake(scripted(&a15, "4.18.0")), &a15);
+    let missing_root = queue_less.display().to_string();
+    let blind_scopes_red = ["scope-vault", "scope-homelab"].iter().all(|name| {
+        blind.iter().any(|l| {
+            l.name == *name
+                && l.status == Status::Fail
+                && l.detail.contains("blind spot")
+                && l.detail.contains(missing_root.as_str())
+                && l.detail.contains(crate::opportunity::BACKLOG_REL)
+        })
+    });
+    let _ = std::fs::remove_dir_all(&tree15);
+    // GB-843: the real vault has findings. A red scan must say how many and in which tree.
+    let (a16, tree16) = fixture_tree("4.17.0", "4.18.0");
+    let red_root = release_vault(&a16).display().to_string();
+    let mut red_answers = scripted(&a16, "4.18.0");
+    let red_bin = a16
+        .install_dir
+        .as_ref()
+        .map(|d| d.join("stenio").display().to_string())
+        .unwrap_or_default();
+    for scope in ["vault", "homelab"] {
+        red_answers.insert(
+            key(&[&red_bin, "--scope", scope, "--path", &red_root].map(String::from)),
+            (
+                1,
+                "[ERROR] X\n\nSummary: 706 error(s), 758 warning(s)\n".to_string(),
+            ),
+        );
+    }
+    let red_scan = run_steps(&Fake(red_answers), &a16);
+    let red_scopes_counted = ["scope-vault", "scope-homelab"].iter().all(|name| {
+        red_scan.iter().any(|l| {
+            l.name == *name
+                && l.status == Status::Fail
+                && l.detail.contains("706 error(s)")
+                && l.detail.contains(red_root.as_str())
+        })
+    });
+    let _ = std::fs::remove_dir_all(&tree16);
     // GB-079 + GB-841: the two vault scopes and the final installed-guardian check close the
     // release, in this order.
     let planned: Vec<&str> = plan(&a).iter().map(|(n, _)| *n).collect();
@@ -2854,6 +2962,26 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         (
             "release-engine plan keeps the vault scopes last, in order".to_string(),
             scopes_last,
+        ),
+        (
+            "release-engine scope steps outside the vault fail naming the queue-less root (GB-843)"
+                .to_string(),
+            blind_scopes_red,
+        ),
+        (
+            "release-engine scope report prints the scanned vault path (GB-843)".to_string(),
+            ["scope-vault", "scope-homelab"].iter().all(|name| {
+                good.iter().any(|l| {
+                    l.name == *name
+                        && l.status == Status::Pass
+                        && l.detail.contains(scanned.as_str())
+                })
+            }),
+        ),
+        (
+            "release-engine red scope step reports the finding count and the tree (GB-843)"
+                .to_string(),
+            red_scopes_counted,
         ),
         (
             "release-engine run order matches the dry-run plan".to_string(),
