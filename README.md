@@ -595,6 +595,7 @@ Static lints run in `--scope homelab` (as warnings, except `SOCKET-NO-AFTER-NETW
 | `BLOCKLIST-DOMAIN-VERIFY` | `hostops domains --file LIST` |
 | `OPS-STATIC-PARITY-BUILD-AGE` | infrastructure audit and `hostops build-age --dir FE` |
 | `HERMES-RELEASE-TAG-DRIFT` | `hostops hermes-release-tag [--bin PATH]` |
+| `HARNESS-UNATTENDED-APPROVALS` | `hostops harness-approvals [--dir DIR] [--project DIR] [--harness NAME] [--probe CMD] [--json]`, `--only HARNESS-UNATTENDED-APPROVALS`, `--gate`, and `--scope homelab` |
 | `BACKUP-SRC-COVERAGE` | `--scope homelab` (ERROR for uncovered/stale stacks, blind spot for uninspectable hosts) and `stenio backups` |
 
 ---

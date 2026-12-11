@@ -480,10 +480,22 @@ pub fn run_prepared(req: &Request, prepared: Prepared) -> Result<Outcome, String
 
     // ── Host and operations lints (`stenio hostops`) ───────────────────────
     let hostops_only = only_rule.filter(|r| hostops::is_lint_rule(r));
-    if hostops_only.is_some() || (is_homelab_active && tag_lower.is_none() && only_rule.is_none()) {
+    let ran_hostops =
+        hostops_only.is_some() || (is_homelab_active && tag_lower.is_none() && only_rule.is_none());
+    if ran_hostops {
         let (messages, found) = hostops::audit(&req.path, hostops_only);
         doc_messages.extend(messages);
         report.violations.extend(found);
+    }
+    // Harness unattended approval configs (`HARNESS-UNATTENDED-APPROVALS`, GB-356) also run in
+    // `--gate` and `--tag agent|harness` so a loosened project config cannot slip past delivery.
+    let should_audit_harness_approvals = !ran_hostops
+        && only_rule.is_none()
+        && (req.gate || matches!(tag_lower.as_deref(), Some("agent" | "harness")));
+    if should_audit_harness_approvals {
+        report
+            .violations
+            .extend(hostops::harness_approvals::audit_tree(&req.path));
     }
 
     // ── Live Docker log rotation (LOG-ROTATION-DRIFT, GB-550) ─────────────
