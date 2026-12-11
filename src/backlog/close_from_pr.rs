@@ -196,8 +196,8 @@ pub fn cited(body: &str) -> Vec<String> {
 
 /// Whether the ledger proves `id`: an authoritative replay receipt that still matches its tree.
 /// A proven row answers with the proof its archive row carries: who reviewed, and what.
-fn receipt_state(batch: &receipt::Batch, id: &str) -> Result<Option<String>, String> {
-    match receipt::refuse_invalid_in(batch, &[id.to_string()]) {
+fn receipt_state(batch: &receipt::Batch, root: &Path, id: &str) -> Result<Option<String>, String> {
+    match receipt::refuse_invalid_in(batch, Some(root), &[id.to_string()]) {
         Ok(Some(gate)) if gate.unverified.is_empty() => Ok(gate.proofs.get(id).cloned()),
         Ok(Some(_)) => Err(format!(
             "no authoritative replay receipt in the ledger for {id}: the pull request asks for \
@@ -256,7 +256,8 @@ fn split(cited: &[String], root: &Path) -> (Vec<String>, BTreeMap<String, String
     // One batch for the run: every cited row is judged against the same tree, read once.
     let batch = receipt::Batch::new();
     for id in cited {
-        let state = receipt_state(&batch, id).and_then(|proof| where_open(root, id).map(|_| proof));
+        let state =
+            receipt_state(&batch, root, id).and_then(|proof| where_open(root, id).map(|_| proof));
         match state {
             Ok(proof) => {
                 if let Some(proof) = proof {

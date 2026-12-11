@@ -382,11 +382,11 @@ fn is_git_tree(dir: &Path) -> HubResult<bool> {
 /// deletion. Ignored files (build output) are left out, and so is any file inside an artifact
 /// directory: it is counted in `excluded`, never hashed. `scope` is a list of Git pathspecs.
 fn git_snapshot(dir: &Path, scope: &[String]) -> HubResult<Snapshot> {
-    refuse_hidden(dir)?;
-    let commit = String::from_utf8_lossy(&git(dir, &["rev-parse", "HEAD"])?)
+    let top = toplevel(dir)?;
+    refuse_hidden(&top)?;
+    let commit = String::from_utf8_lossy(&git(&top, &["rev-parse", "HEAD"])?)
         .trim()
         .to_string();
-    let top = toplevel(dir)?;
     let mut listed: Vec<(Vec<u8>, bool)> = Vec::new();
     for (args, untracked) in [
         (&["ls-files", "--cached", "-z"][..], false),
@@ -885,12 +885,23 @@ fn listing(paths: &[String]) -> String {
 /// change (staged or not, a deletion included) and every untracked file Git does not ignore.
 /// Artifact directories and the engine's queue files are not delivered work, and a Markdown
 /// document whose only difference is its `pending:` index line is not a change.
+///
+/// Git's index stat cache is never trusted alone (GB-441): after `git diff`, every remaining
+/// tracked entry in `commit` is verified against the working tree's actual bytes/target/mode so a
+/// same-size edit with a preserved timestamp or `core.ignoreStat=true` still produces a change.
 fn changed_paths(dir: &Path, commit: &str, scope: &[String]) -> HubResult<Vec<String>> {
-    refuse_hidden(dir)?;
     let top = toplevel(dir)?;
+    refuse_hidden(&top)?;
     let mut raw: Vec<String> = Vec::new();
     for args in [
-        &["diff", "--name-only", "-z", commit][..],
+        &[
+            "-c",
+            "core.ignoreStat=false",
+            "diff",
+            "--name-only",
+            "-z",
+            commit,
+        ][..],
         &["ls-files", "--others", "--exclude-standard", "-z"][..],
     ] {
         let found = git(&top, &pathspec(args, scope))?;
@@ -901,6 +912,7 @@ fn changed_paths(dir: &Path, commit: &str, scope: &[String]) -> HubResult<Vec<St
                 .map(|name| String::from_utf8_lossy(name).to_string()),
         );
     }
+    raw.extend(drifted_tracked_paths(&top, commit, scope, &raw)?);
     let mut changed = Vec::new();
     for name in raw {
         if artifact(name.as_bytes()).is_some() || queue_file(name.as_bytes()) {
@@ -914,6 +926,168 @@ fn changed_paths(dir: &Path, commit: &str, scope: &[String]) -> HubResult<Vec<St
     changed.sort();
     changed.dedup();
     Ok(changed)
+}
+
+/// Checks every tracked path in `commit` (within `scope`, skipping paths already in `known`,
+/// artifact directories, and queue files) directly against the working tree without relying on
+/// Git's stat cache (GB-441). Catches same-size edits with restored mtime/ctime or
+/// `core.ignoreStat=true` that `git diff` misses.
+fn drifted_tracked_paths(
+    top: &Path,
+    commit: &str,
+    scope: &[String],
+    known: &[String],
+) -> HubResult<Vec<String>> {
+    use std::collections::HashSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    let seen: HashSet<&str> = known.iter().map(String::as_str).collect();
+    let listed = git(
+        top,
+        &pathspec(&["ls-tree", "-r", "-z", "--full-tree", commit], scope),
+    )?;
+    let mut drifted = Vec::new();
+    let mut batch: Vec<(String, String)> = Vec::new();
+    for record in listed.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let header = String::from_utf8_lossy(&record[..tab]);
+        let mut parts = header.split_whitespace();
+        let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let name_bytes = &record[tab + 1..];
+        if artifact(name_bytes).is_some() || queue_file(name_bytes) {
+            continue;
+        }
+        let name = String::from_utf8_lossy(name_bytes).to_string();
+        if seen.contains(name.as_str()) {
+            continue;
+        }
+        let full = top.join(OsStr::from_bytes(name_bytes));
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                drifted.push(name);
+                continue;
+            }
+            Err(e) => {
+                return Err(HubError::Usage(format!(
+                    "cannot read {}: {e}",
+                    full.display()
+                )));
+            }
+        };
+        match mode {
+            "120000" => {
+                if !meta.file_type().is_symlink() {
+                    drifted.push(name);
+                    continue;
+                }
+                let target = std::fs::read_link(&full)
+                    .map_err(|e| HubError::Usage(format!("cannot read {}: {e}", full.display())))?;
+                let committed = git(top, &["cat-file", "blob", oid])?;
+                if target.as_os_str().as_encoded_bytes() != committed.as_slice() {
+                    drifted.push(name);
+                }
+            }
+            "160000" => {
+                if !meta.is_dir() {
+                    drifted.push(name);
+                    continue;
+                }
+                let head = git(&full, &["rev-parse", "HEAD"])
+                    .ok()
+                    .map(|raw| String::from_utf8_lossy(&raw).trim().to_string());
+                if head.as_deref() != Some(oid) {
+                    drifted.push(name);
+                }
+            }
+            "100644" | "100755" => {
+                if !meta.is_file() {
+                    drifted.push(name);
+                    continue;
+                }
+                let exec = meta.permissions().mode() & 0o111 != 0;
+                if (mode == "100755") != exec {
+                    drifted.push(name);
+                    continue;
+                }
+                if name.contains(['\n', '\r', '"', '\\']) || name.starts_with(' ') {
+                    let raw = git(top, &["hash-object", "--", &name])?;
+                    if String::from_utf8_lossy(&raw).trim() != oid {
+                        drifted.push(name);
+                    }
+                } else {
+                    batch.push((name, oid.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if batch.is_empty() {
+        return Ok(drifted);
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(top)
+        .args(["hash-object", "--stdin-paths"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| HubError::Usage(format!("cannot run git hash-object: {e}")))?;
+    let mut input = child.stdin.take();
+    let (write_res, out) = std::thread::scope(|scope_guard| {
+        let paths: Vec<&str> = batch.iter().map(|(p, _)| p.as_str()).collect();
+        let writer = scope_guard.spawn(move || -> std::io::Result<()> {
+            if let Some(mut stdin) = input.take() {
+                for path in paths {
+                    stdin.write_all(path.as_bytes())?;
+                    stdin.write_all(b"\n")?;
+                }
+            }
+            Ok(())
+        });
+        let out = child.wait_with_output();
+        (writer.join(), out)
+    });
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(HubError::Usage(format!("cannot feed git hash-object: {e}")));
+        }
+        Err(_) => {
+            return Err(HubError::Usage(
+                "git hash-object writer thread panicked".to_string(),
+            ));
+        }
+    }
+    let out = out.map_err(|e| HubError::Usage(format!("cannot wait for git hash-object: {e}")))?;
+    if !out.status.success() {
+        return Err(HubError::Usage(format!(
+            "git hash-object failed in {}: {}",
+            top.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let actual: Vec<&str> = stdout.lines().map(str::trim).collect();
+    if actual.len() != batch.len() {
+        return Err(HubError::Usage(format!(
+            "git hash-object returned {} hash(es) for {} path(s)",
+            actual.len(),
+            batch.len()
+        )));
+    }
+    for ((name, expected), got) in batch.into_iter().zip(actual) {
+        if got != expected {
+            drifted.push(name);
+        }
+    }
+    Ok(drifted)
 }
 
 /// Whether a document differs from its committed version only in the `pending:` index line the
@@ -1322,6 +1496,317 @@ pub struct Anchor {
     pub paths: Vec<String>,
     /// Where the command runs (GB-682): a repository root whose script the tree does not hold.
     pub cwd: Option<PathBuf>,
+    /// Vault or repository root that holds the backlog queue (GB-441).
+    pub queue_root: Option<PathBuf>,
+}
+
+/// What a backlog row explicitly binds its replay receipt to (GB-441): the repository it must
+/// prove (`receipt_repo=<owner/name>` or `Repo <owner/name>`) and the exact command that proves
+/// it (`receipt_cmd=` / `receipt_cmd:`). A row declaring neither is judged by its tree alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowBinding {
+    /// Canonical lowercase `owner/name` repository slug the row declares.
+    pub repo: Option<String>,
+    /// Exact argv the row declares as its proof command.
+    pub command: Option<Vec<String>>,
+}
+
+/// True when `slug` is a plain `owner/name` repository slug with non-empty owner and name.
+fn valid_repo_slug(slug: &str) -> bool {
+    let s = slug.trim();
+    super::merge::plain(s)
+        && s.matches('/').count() == 1
+        && s.split_once('/')
+            .is_some_and(|(owner, name)| !owner.is_empty() && !name.is_empty())
+}
+
+/// Normalises a Git remote URL (GitHub or generic HTTPS/SSH/SCP) to a lowercase `owner/name` slug.
+pub fn parse_repo_slug(url: &str) -> Option<String> {
+    if let Some(gh) = crate::backlog::covers::parse_github_slug(url) {
+        return Some(gh.to_ascii_lowercase());
+    }
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let rest = if let Some(after) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+    {
+        after.split_once('/').map(|(_, path)| path)?
+    } else if let Some((left, path)) = trimmed.split_once(':') {
+        if left.contains('@') && !left.contains('/') {
+            path
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    valid_repo_slug(rest).then(|| rest.to_ascii_lowercase())
+}
+
+/// Canonical lowercase `owner/name` slug of the Git checkout holding `dir`, read from `origin`.
+pub fn tree_repo(dir: &Path) -> Option<String> {
+    if !is_git_tree(dir).unwrap_or(false) {
+        return None;
+    }
+    let top = toplevel(dir).ok()?;
+    let raw = git(&top, &["config", "--get", "remote.origin.url"]).ok()?;
+    parse_repo_slug(&String::from_utf8_lossy(&raw))
+}
+
+/// True when `byte_index` in `text` is preceded by start-of-string or a non-identifier character.
+fn word_start(text: &str, byte_index: usize) -> bool {
+    match text[..byte_index].chars().next_back() {
+        None => true,
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+    }
+}
+
+/// Finds the slice immediately after `<marker>` followed by optional spaces and `:` or `=`.
+fn find_kv_marker<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(marker) {
+        let abs = offset + pos;
+        let end = abs + marker.len();
+        if word_start(text, abs) {
+            let after = text[end..].trim_start();
+            if let Some(rest) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')) {
+                return Some(rest);
+            }
+        }
+        offset = end;
+    }
+    None
+}
+
+/// Reads the first whitespace/punctuation-delimited repository token from `rest`.
+fn extract_repo_token(rest: &str) -> &str {
+    rest.trim_start()
+        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ')' | ']' | ',' | ';'))
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\''))
+        .trim_end_matches('.')
+}
+
+/// Extracts a `Repo <owner/name>` handover declaration from a row cell without matching lowercase
+/// `repo:` claim prose (e.g. `holding repo:o/r`).
+fn find_handover_repo(text: &str) -> Option<String> {
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find("Repo") {
+        let abs = offset + pos;
+        let end = abs + 4;
+        if word_start(text, abs) {
+            let after = &text[end..];
+            let sep = after
+                .strip_prefix(':')
+                .or_else(|| after.strip_prefix('='))
+                .or_else(|| after.strip_prefix(' '));
+            if let Some(rest) = sep {
+                let raw = extract_repo_token(rest);
+                if valid_repo_slug(raw) {
+                    return Some(raw.to_ascii_lowercase());
+                }
+            }
+        }
+        offset = end;
+    }
+    None
+}
+
+/// Splits a declared command string into argv words, supporting single and double quotes.
+/// Fails closed on empty commands or unclosed quotes.
+fn split_command(raw: &str) -> HubResult<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        return Err(invalid_binding("receipt_cmd has a trailing escape"));
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    current.push(c);
+                    in_word = true;
+                }
+            },
+            Some(_) => {}
+        }
+    }
+    if quote.is_some() {
+        return Err(invalid_binding("receipt_cmd has an unclosed quote"));
+    }
+    if in_word {
+        words.push(current);
+    }
+    if words.is_empty() {
+        return Err(invalid_binding("receipt_cmd must name a non-empty command"));
+    }
+    Ok(words)
+}
+
+fn invalid_binding(detail: impl Into<String>) -> HubError {
+    HubError::refused(
+        "invalid_receipt_binding",
+        detail,
+        "fix `receipt_repo=<owner/name>` or `receipt_cmd=` in the backlog row",
+    )
+}
+
+/// Extracts the raw command text after `receipt_cmd=` or `receipt_cmd:`.
+fn extract_command_literal(rest: &str) -> HubResult<String> {
+    let trimmed = rest.trim_start();
+    if let Some(after) = trimmed.strip_prefix('`') {
+        let Some(end) = after.find('`') else {
+            return Err(invalid_binding("receipt_cmd has an unclosed backtick"));
+        };
+        return Ok(after[..end].to_string());
+    }
+    if let Some(after) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = after.chars();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                return Ok(out);
+            }
+            if c == '\\' {
+                let Some(next) = chars.next() else {
+                    return Err(invalid_binding("receipt_cmd has a trailing escape"));
+                };
+                out.push(next);
+            } else {
+                out.push(c);
+            }
+        }
+        return Err(invalid_binding("receipt_cmd has an unclosed double quote"));
+    }
+    if let Some(after) = trimmed.strip_prefix('\'') {
+        let Some(end) = after.find('\'') else {
+            return Err(invalid_binding("receipt_cmd has an unclosed single quote"));
+        };
+        return Ok(after[..end].to_string());
+    }
+    let token = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | ','))
+        .next()
+        .unwrap_or("");
+    Ok(token.to_string())
+}
+
+/// Parses a backlog row's declared repository and proof command bindings (GB-441).
+/// Fails closed if `receipt_repo` or `receipt_cmd` is present but malformed.
+pub fn parse_binding(line: &str) -> HubResult<RowBinding> {
+    let cell = crate::backlog::queue_index::item_cell(line);
+    let text = cell.as_deref().unwrap_or(line);
+    let repo = if let Some(rest) = find_kv_marker(text, "receipt_repo") {
+        let raw = extract_repo_token(rest);
+        if !valid_repo_slug(raw) {
+            return Err(invalid_binding(format!(
+                "receipt_repo '{raw}' is not a valid owner/name repository slug"
+            )));
+        }
+        Some(raw.to_ascii_lowercase())
+    } else {
+        find_handover_repo(text)
+    };
+    let command = if let Some(rest) = find_kv_marker(text, "receipt_cmd") {
+        let literal = extract_command_literal(rest)?;
+        Some(split_command(&literal)?)
+    } else {
+        None
+    };
+    Ok(RowBinding { repo, command })
+}
+
+/// Resolves the queue root for reading a row's bindings: explicit `--path`, else discovered from
+/// cwd, else walking up from the receipt tree.
+fn resolve_queue_root(root: Option<&Path>, tree: Option<&Path>) -> Option<PathBuf> {
+    if let Some(given) = root {
+        return super::config::discover_root(Some(given));
+    }
+    super::config::discover_root(None)
+        .or_else(|| tree.and_then(|dir| super::config::discover_root(Some(dir))))
+}
+
+/// Discovers the repository and command bindings declared on `row`, if its queue is visible.
+pub fn discover_binding(
+    row: &str,
+    root: Option<&Path>,
+    tree: Option<&Path>,
+) -> HubResult<RowBinding> {
+    let id = resource::row_id(row.trim().trim_start_matches("row:"))?;
+    let Some(queue_root) = resolve_queue_root(root, tree) else {
+        return Ok(RowBinding::default());
+    };
+    let Some((_, line)) = crate::backlog::queue_index::find_row(&queue_root, &id) else {
+        return Ok(RowBinding::default());
+    };
+    parse_binding(&line)
+}
+
+/// Enforces a row's declared repository and command bindings (GB-441).
+fn check_binding(
+    row: &str,
+    binding: &RowBinding,
+    actual_repo: Option<&str>,
+    actual_command: &[String],
+) -> HubResult<()> {
+    if let Some(expected) = binding.repo.as_deref()
+        && !actual_repo.is_some_and(|got| got.eq_ignore_ascii_case(expected))
+    {
+        let got = actual_repo.unwrap_or("none");
+        return Err(HubError::refused(
+            "wrong_repo",
+            format!("{row} requires repository {expected}, but the receipt is for {got}"),
+            format!("record the receipt on a checkout of {expected}"),
+        )
+        .with("expected_repo", expected)
+        .with("actual_repo", got));
+    }
+    if let Some(expected) = binding.command.as_deref()
+        && actual_command != expected
+    {
+        let expected_line = expected.join(" ");
+        let actual_line = actual_command.join(" ");
+        return Err(HubError::refused(
+            "wrong_command",
+            format!("{row} requires declared command `{expected_line}`, not `{actual_line}`"),
+            format!("run `stenio hub receipt --row {row} --tree <dir> -- {expected_line}`"),
+        )
+        .with("expected_command", json!(expected))
+        .with("actual_command", json!(actual_command)));
+    }
+    Ok(())
 }
 
 /// One tree receipt: the tree it proves, the command, the Goldfish stage and the anchor.
@@ -1340,7 +1825,13 @@ pub struct Proof<'a> {
 pub fn run(book: &mut Ledger<'_>, worker: &str, row: &str, proof: &Proof<'_>) -> HubResult<Value> {
     let name = row_name(row)?;
     book.check_holder(worker, &name)?;
-    let spec = proof.spec.map(Path::to_path_buf).or_else(|| row_spec(row));
+    let binding = discover_binding(row, proof.anchor.queue_root.as_deref(), Some(proof.dir))?;
+    let actual_repo = tree_repo(proof.dir);
+    check_binding(row, &binding, actual_repo.as_deref(), proof.command)?;
+    let spec = proof
+        .spec
+        .map(Path::to_path_buf)
+        .or_else(|| row_spec(row, proof.anchor.queue_root.as_deref()));
     let payload = measured(proof, spec.as_deref())?;
     finish(book, worker, &name, payload)
 }
@@ -1369,9 +1860,12 @@ pub fn run_rows(
     if names.is_empty() {
         return Err(HubError::Usage("--rows needs at least one row".to_string()));
     }
+    let actual_repo = tree_repo(proof.dir);
     let wanted = json!(proof.command);
-    for name in &names {
+    for (row, name) in rows.iter().zip(&names) {
         book.check_holder(worker, name)?;
+        let binding = discover_binding(row, proof.anchor.queue_root.as_deref(), Some(proof.dir))?;
+        check_binding(row, &binding, actual_repo.as_deref(), proof.command)?;
         if let Some(previous) = book.latest(name)?
             && previous["command"] != wanted
         {
@@ -1391,7 +1885,7 @@ pub fn run_rows(
     }
     let shared = match proof.spec {
         Some(path) => Some(path.to_path_buf()),
-        None => shared_spec(rows)?,
+        None => shared_spec(rows, proof.anchor.queue_root.as_deref())?,
     };
     let payload = measured(proof, shared.as_deref())?;
     let ok = passed(&payload);
@@ -1411,10 +1905,10 @@ pub fn run_rows(
 
 /// The one spec the listed rows are pinned to. Two rows pinned to different specs cannot share a
 /// receipt: its `spec_sha256` would name one row's spec for the other.
-fn shared_spec(rows: &[String]) -> HubResult<Option<PathBuf>> {
+fn shared_spec(rows: &[String], root: Option<&Path>) -> HubResult<Option<PathBuf>> {
     let mut found: Vec<PathBuf> = Vec::new();
     for row in rows {
-        if let Some(spec) = row_spec(row)
+        if let Some(spec) = row_spec(row, root)
             && !found.contains(&spec)
         {
             found.push(spec);
@@ -1461,8 +1955,8 @@ fn passed(payload: &Value) -> bool {
 }
 
 /// The spec one row is pinned to, when the row declares `requires_spec`.
-fn row_spec(row: &str) -> Option<PathBuf> {
-    super::spec::discover(row, None)
+fn row_spec(row: &str, root: Option<&Path>) -> Option<PathBuf> {
+    super::spec::discover(row, root)
         .ok()
         .flatten()
         .map(|found| found.spec_path)
@@ -1601,6 +2095,7 @@ pub fn reuse(
     row: &str,
     dir: &Path,
     cited: &str,
+    root: Option<&Path>,
 ) -> HubResult<Value> {
     let name = row_name(row)?;
     book.check_holder(worker, &name)?;
@@ -1621,7 +2116,10 @@ pub fn reuse(
     let dir = dir
         .canonicalize()
         .map_err(|e| HubError::Usage(format!("--tree {}: {e}", dir.display())))?;
-    let payload = reuse_payload(&receipt, &cited_row, &dir)?;
+    let binding = discover_binding(row, root, Some(&dir))?;
+    let actual_repo = tree_repo(&dir);
+    check_binding(row, &binding, actual_repo.as_deref(), &command_of(&receipt))?;
+    let payload = reuse_payload(&receipt, &cited_row, &dir, actual_repo.as_deref())?;
     let ok = passed(&payload);
     book.put(worker, &name, &payload)?;
     let mut answer = payload;
@@ -1636,7 +2134,12 @@ pub fn reuse(
 /// The payload a reused receipt carries: the cited proof, re-judged against `dir` before it is
 /// filed. A failed or unauthoritative citation is refused; a citation that does not describe the
 /// tree standing at `dir` is refused as stale. The class travels with the proof unchanged.
-fn reuse_payload(cited: &Value, cited_row: &str, dir: &Path) -> HubResult<Value> {
+fn reuse_payload(
+    cited: &Value,
+    cited_row: &str,
+    dir: &Path,
+    actual_repo: Option<&str>,
+) -> HubResult<Value> {
     if cited["stage"] == json!(PR_DIFF) {
         return Err(HubError::refused(
             "cited_missing",
@@ -1682,18 +2185,23 @@ fn reuse_payload(cited: &Value, cited_row: &str, dir: &Path) -> HubResult<Value>
     }
     let mut payload = cited.clone();
     payload["clone"] = json!(dir.display().to_string());
+    if let Some(repo) = actual_repo {
+        payload["repo"] = json!(repo);
+    }
     payload["shared_with"] = json!(cited_row);
     payload["class"] = json!(class_of(cited).as_str());
     Ok(payload)
 }
 
 /// A receipt whose command ran in a sandbox: the same holder rule, the measurement done by
-/// `execute` where the tree's own configuration cannot reach the host.
+/// `execute` where the tree's own configuration cannot reach the host. `repo` is the supervisor's
+/// trusted repository slug for the task clone, never read from the agent's `.git/config`.
 pub fn run_with(
     worker: &str,
     row: &str,
     dir: &Path,
     command: &[String],
+    repo: Option<&str>,
     execute: impl FnOnce() -> Result<Value, String>,
 ) -> HubResult<Value> {
     let name = row_name(row)?;
@@ -1707,13 +2215,25 @@ pub fn run_with(
         }
     };
     book.check_holder(worker, &name)?;
+    let binding = discover_binding(row, None, Some(dir))?;
+    check_binding(row, &binding, repo, command)?;
     super::hygiene::check(&json!({"command": command}))?;
     let mut payload = execute().map_err(HubError::Usage)?;
     check_shape(&payload)?;
-    // The supervisor names the tree and the command; the sandbox only reports the results.
+    // The supervisor names the tree, repository and command; the sandbox only reports the results.
     payload["clone"] = json!(dir.display().to_string());
     payload["command"] = json!(command);
     payload["sandboxed"] = json!(true);
+    if let Some(map) = payload.as_object_mut() {
+        match repo {
+            Some(slug) => {
+                map.insert("repo".to_string(), json!(slug.to_ascii_lowercase()));
+            }
+            None => {
+                map.remove("repo");
+            }
+        }
+    }
     finish(&mut book, worker, &name, payload)
 }
 
@@ -1919,13 +2439,19 @@ fn measure_with(dir: &Path, cwd: &Path, command: &[String], scope: &[String]) ->
     // exclusion report moves with it, but the delivered tree it proved is unchanged.
     let authoritative =
         before.vcs == after.vcs && before.commit == after.commit && before.tree == after.tree;
-    Ok(json!({
+    let mut payload = json!({
         "clone": dir.display().to_string(), "cwd": cwd.display().to_string(),
         "vcs": after.vcs, "commit": after.commit,
         "tree_hash": after.tree, "hash_before": before.tree, "command": command, "exit": exit,
         "output_sha256": hex(&output.finalize()), "authoritative": authoritative,
         "excluded": after.excluded.to_json(),
-    }))
+    });
+    if after.vcs == VCS_GIT
+        && let Some(repo) = tree_repo(dir)
+    {
+        payload["repo"] = json!(repo);
+    }
+    Ok(payload)
 }
 
 pub(super) fn latest(conn: &Connection, name: &str) -> HubResult<Option<Value>> {
@@ -2100,12 +2626,29 @@ fn refuse_hidden(dir: &Path) -> HubResult<()> {
 }
 
 /// Whether the newest receipt still proves its tree.
-pub(super) fn judge(receipt: &Value) -> HubResult<()> {
+#[cfg(test)]
+fn judge(receipt: &Value) -> HubResult<()> {
     judge_in(&Batch::new(), receipt)
+}
+
+/// Whether the newest receipt of `row` still proves its tree and honours the row's bindings.
+pub(super) fn judge_row(row: &str, receipt: &Value) -> HubResult<()> {
+    judge_row_in(&Batch::new(), Some(row), None, receipt)
 }
 
 /// The same judgement, reading each tree once for the whole run ([`Batch`]).
 pub(super) fn judge_in(batch: &Batch, receipt: &Value) -> HubResult<()> {
+    judge_row_in(batch, None, None, receipt)
+}
+
+/// Judges a receipt against both its tree and, when `row` is given, the repository and command
+/// bindings declared on that backlog row (GB-441).
+fn judge_row_in(
+    batch: &Batch,
+    row: Option<&str>,
+    root: Option<&Path>,
+    receipt: &Value,
+) -> HubResult<()> {
     check_shape(receipt)?;
     let text = |key: &str| receipt[key].as_str().unwrap_or_default().to_string();
     let again = "run `stenio hub receipt` again on the final tree";
@@ -2129,6 +2672,46 @@ pub(super) fn judge_in(batch: &Batch, receipt: &Value) -> HubResult<()> {
     let scope = scope_of(receipt);
     // Git is not run on the host in a task directory: its configuration is the agent's.
     let sandboxed = receipt["sandboxed"] == json!(true);
+    let recorded_repo = receipt["repo"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let live_repo = if !sandboxed && vcs == VCS_GIT {
+        tree_repo(dir)
+    } else {
+        None
+    };
+    if !sandboxed
+        && let Some(expected) = recorded_repo
+        && !live_repo
+            .as_deref()
+            .is_some_and(|got| got.eq_ignore_ascii_case(expected))
+    {
+        let got = live_repo.as_deref().unwrap_or("none");
+        return Err(HubError::refused(
+            "wrong_repo",
+            format!(
+                "the receipt was recorded for repository {expected}, but {} now points to {got}",
+                dir.display()
+            ),
+            again,
+        )
+        .with("expected_repo", expected)
+        .with("actual_repo", got));
+    }
+    if let Some(row) = row {
+        let binding = discover_binding(row, root, Some(dir))?;
+        let effective_repo = if sandboxed {
+            recorded_repo
+        } else {
+            recorded_repo.filter(|recorded| {
+                live_repo
+                    .as_deref()
+                    .is_some_and(|got| got.eq_ignore_ascii_case(recorded))
+            })
+        };
+        check_binding(row, &binding, effective_repo, &command_of(receipt))?;
+    }
     if !sandboxed && vcs == VCS_GIT && receipt["anchored"] == json!(true) {
         return judge_anchored(dir, receipt, &scope, again);
     }
@@ -2214,7 +2797,7 @@ fn judge_anchored(dir: &Path, receipt: &Value, scope: &[String], again: &str) ->
 }
 
 /// `stenio hub closable --row R`: the newest receipt of the row, still valid.
-pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
+pub fn closable(book: &mut Ledger<'_>, row: &str, root: Option<&Path>) -> HubResult<Value> {
     let name = row_name(row)?;
     let Some(receipt) = book.latest(&name)? else {
         return Err(HubError::refused(
@@ -2223,11 +2806,13 @@ pub fn closable(book: &mut Ledger<'_>, row: &str) -> HubResult<Value> {
             "stenio hub receipt --row <ID> --tree <dir> -- <command>",
         ));
     };
-    judge(&receipt)?;
-    Ok(
-        json!({"ok": true, "row": name, "vcs": receipt["vcs"], "commit": receipt["commit"],
-        "tree_hash": receipt["tree_hash"], "command": receipt["command"]}),
-    )
+    judge_row_in(&Batch::new(), Some(row), root, &receipt)?;
+    let mut out = json!({"ok": true, "row": name, "vcs": receipt["vcs"], "commit": receipt["commit"],
+        "tree_hash": receipt["tree_hash"], "command": receipt["command"]});
+    if receipt["repo"].is_string() {
+        out["repo"] = receipt["repo"].clone();
+    }
+    Ok(out)
 }
 
 /// What one row's newest receipt says: the receipt itself when it still proves the row, `None`
@@ -2239,12 +2824,19 @@ pub type Verdict = HubResult<Option<Value>>;
 ///
 /// One ledger read per row, in the order the ids were given, so a caller that closes many rows can
 /// leave one row open instead of refusing the batch.
-pub fn judge_rows(ids: &[String]) -> HubResult<Option<Vec<(String, Verdict)>>> {
-    judge_rows_in(&Batch::new(), ids)
+pub fn judge_rows(
+    root: Option<&Path>,
+    ids: &[String],
+) -> HubResult<Option<Vec<(String, Verdict)>>> {
+    judge_rows_in(&Batch::new(), root, ids)
 }
 
 /// The same per-row verdicts, reading each tree once for every row of one close ([`Batch`]).
-pub fn judge_rows_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<(String, Verdict)>>> {
+pub fn judge_rows_in(
+    batch: &Batch,
+    root: Option<&Path>,
+    ids: &[String],
+) -> HubResult<Option<Vec<(String, Verdict)>>> {
     let server = remote::declared()?;
     let mut store = None;
     let mut book = match &server {
@@ -2261,7 +2853,7 @@ pub fn judge_rows_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Vec<(Str
     for id in ids {
         let name = row_name(id)?;
         let verdict = match book.latest(&name)? {
-            Some(receipt) => judge_in(batch, &receipt)
+            Some(receipt) => judge_row_in(batch, Some(id), root, &receipt)
                 .map(|()| Some(receipt))
                 .map_err(|e| e.with("row", name.clone())),
             None => Ok(None),
@@ -2285,13 +2877,17 @@ pub struct Gate {
 
 /// For `backlog close`: a row that has a receipt in the ledger closes only while it is valid.
 /// Returns what the ledger could not prove, or `None` on a machine without a ledger.
-pub fn refuse_invalid(ids: &[String]) -> HubResult<Option<Gate>> {
-    refuse_invalid_in(&Batch::new(), ids)
+pub fn refuse_invalid(root: Option<&Path>, ids: &[String]) -> HubResult<Option<Gate>> {
+    refuse_invalid_in(&Batch::new(), root, ids)
 }
 
 /// The same gate, reading each tree once for every row of one close ([`Batch`]).
-pub fn refuse_invalid_in(batch: &Batch, ids: &[String]) -> HubResult<Option<Gate>> {
-    let Some(verdicts) = judge_rows_in(batch, ids)? else {
+pub fn refuse_invalid_in(
+    batch: &Batch,
+    root: Option<&Path>,
+    ids: &[String],
+) -> HubResult<Option<Gate>> {
+    let Some(verdicts) = judge_rows_in(batch, root, ids)? else {
         return Ok(None);
     };
     let mut gate = Gate::default();
@@ -3095,6 +3691,7 @@ mod tests {
             "GB-2",
             &work,
             "GB-1",
+            None,
         )
         .expect("reuse");
 
@@ -3138,6 +3735,7 @@ mod tests {
             "GB-2",
             &other,
             "GB-1",
+            None,
         )
         .expect_err("another tree");
         assert_eq!(refused.code(), "stale_reuse");
@@ -3167,6 +3765,7 @@ mod tests {
             "GB-2",
             &dir,
             "GB-1",
+            None,
         )
         .expect_err("a failed citation");
         assert_eq!(refused.code(), "cited_failed");
@@ -3203,6 +3802,360 @@ mod tests {
             .expect("stored");
         assert!(check_shape(&stored).is_ok());
         assert!(stored.get("shared_with").is_none(), "{stored}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_repo_slug_and_row_bindings_handle_valid_and_malformed_declarations() {
+        assert_eq!(
+            parse_repo_slug("https://github.com/ceduardorodrig/STENIO-SENTINEL.git").as_deref(),
+            Some("ceduardorodrig/stenio-sentinel")
+        );
+        assert_eq!(
+            parse_repo_slug("git@github.com:ceduardorodrig/STENIO-SENTINEL.git").as_deref(),
+            Some("ceduardorodrig/stenio-sentinel")
+        );
+        assert_eq!(
+            parse_repo_slug("ssh://git@codeberg.org/Owner/Repo.git").as_deref(),
+            Some("owner/repo")
+        );
+        assert_eq!(parse_repo_slug("/local/bare/repo.git"), None);
+
+        // Handover `Repo owner/name` matches real GB-441 rows; lowercase `repo:` prose does not.
+        let handover = "| **GB-441** | Handover: Ready. Repo ceduardorodrig/STENIO-SENTINEL, own clone. | [d](d.md) | 🔴 | open | e | — |";
+        let b = parse_binding(handover).expect("handover binding");
+        assert_eq!(b.repo.as_deref(), Some("ceduardorodrig/stenio-sentinel"));
+        assert_eq!(b.command, None);
+
+        let prose = "| **GB-523** | timed out while holding repo:ceduardorodrig/stenio-sentinel (fence 523) | [d](d.md) | 🟡 | open | e | — |";
+        assert_eq!(
+            parse_binding(prose).expect("prose binding"),
+            RowBinding::default()
+        );
+
+        // Explicit `receipt_repo` and `receipt_cmd` in backtick, double-quoted, and single-quoted forms.
+        let full = "| **GB-441** | fix receipt_repo=`Owner/App` receipt_cmd=`cargo test --lib hub::receipt` | [d](d.md) | 🔴 | open | e | — |";
+        let b = parse_binding(full).expect("full binding");
+        assert_eq!(b.repo.as_deref(), Some("owner/app"));
+        assert_eq!(
+            b.command,
+            Some(vec![
+                "cargo".to_string(),
+                "test".to_string(),
+                "--lib".to_string(),
+                "hub::receipt".to_string()
+            ])
+        );
+
+        let quoted =
+            r#"| **GB-442** | receipt_cmd: "sh -c \"exit 0\"" | [d](d.md) | 🟡 | open | e | — |"#;
+        let b = parse_binding(quoted).expect("quoted binding");
+        assert_eq!(
+            b.command,
+            Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exit 0".to_string()
+            ])
+        );
+
+        // Malformed bindings fail closed instead of silently becoming unbound.
+        assert_eq!(
+            parse_binding("| **GB-1** | receipt_repo=not-a-slug |")
+                .expect_err("invalid repo")
+                .code(),
+            "invalid_receipt_binding"
+        );
+        assert_eq!(
+            parse_binding("| **GB-1** | receipt_cmd=`` |")
+                .expect_err("empty cmd")
+                .code(),
+            "invalid_receipt_binding"
+        );
+        assert_eq!(
+            parse_binding("| **GB-1** | receipt_cmd=`unclosed |")
+                .expect_err("unclosed cmd")
+                .code(),
+            "invalid_receipt_binding"
+        );
+    }
+
+    #[test]
+    fn an_anchored_receipt_catches_stat_cache_hidden_edits_as_stale_receipt() {
+        let dir = scratch("hidden-anchored");
+        checkout(&dir);
+        let file = dir.join("a.txt");
+        touch(&file);
+        git_ok(&dir, &["update-index", "--refresh"]);
+        let head = head_of(&dir);
+        let receipt = anchored(&dir, &[], &head);
+        assert!(judge(&receipt).is_ok(), "fresh anchored receipt must pass");
+
+        // Mutation proof 1: same-size edit with restored mtime (git diff misses this via stat cache).
+        std::fs::write(&file, "two\n").expect("same-size edit");
+        touch(&file);
+        let refused = judge(&receipt).expect_err("stat-cache hidden edit must fail");
+        assert_eq!(refused.code(), "stale_receipt", "{refused}");
+        assert_eq!(refused.to_json()["changed"], json!(["a.txt"]), "{refused}");
+
+        // Restoring original content restores validity.
+        std::fs::write(&file, "one\n").expect("restore");
+        touch(&file);
+        assert!(judge(&receipt).is_ok(), "restored bytes must pass again");
+
+        // Mutation proof 2: core.ignoreStat=true with same-size edit.
+        git_ok(&dir, &["config", "core.ignoreStat", "true"]);
+        std::fs::write(&file, "two\n").expect("ignoreStat edit");
+        let refused = judge(&receipt).expect_err("ignoreStat edit must fail");
+        assert_eq!(refused.code(), "stale_receipt", "{refused}");
+        assert_eq!(refused.to_json()["changed"], json!(["a.txt"]), "{refused}");
+        git_ok(&dir, &["config", "core.ignoreStat", "false"]);
+        git_ok(&dir, &["checkout", "-q", "a.txt"]);
+
+        // Mutation proof 3: assume-unchanged on a sibling file is caught even from a subdirectory.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("sub");
+        std::fs::write(sub.join("b.txt"), "b\n").expect("b");
+        commit_all(&dir);
+        git_ok(&dir, &["update-index", "--assume-unchanged", "a.txt"]);
+        let refused = snapshot(&sub).expect_err("assume-unchanged in sibling must fail");
+        assert_eq!(refused.code(), "hidden_changes", "{refused}");
+        git_ok(&dir, &["update-index", "--no-assume-unchanged", "a.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn vault_with_rows(dir: &Path, rows: &[&str]) -> PathBuf {
+        let vault = dir.join("vault");
+        let gov = vault.join("governance");
+        std::fs::create_dir_all(&gov).expect("gov");
+        let body = rows.join("\n");
+        std::fs::write(
+            gov.join("backlog.md"),
+            format!(
+                "| ID | Item | Ref | Sev | State | Origin | Recurrence |\n\
+                 |---|---|---|---|---|---|---|\n{body}\n"
+            ),
+        )
+        .expect("backlog");
+        vault
+    }
+
+    fn set_origin(dir: &Path, url: &str) {
+        let has_origin = git(dir, &["config", "--get", "remote.origin.url"]).is_ok();
+        let sub = if has_origin { "set-url" } else { "add" };
+        git_ok(dir, &["remote", sub, "origin", url]);
+    }
+
+    fn run_bound(
+        store: &mut Store,
+        worker: &str,
+        row: &str,
+        work: &Path,
+        cmd: &[String],
+        vault: &Path,
+    ) -> HubResult<Value> {
+        let anchor = Anchor {
+            queue_root: Some(vault.to_path_buf()),
+            ..Anchor::default()
+        };
+        run(
+            &mut Ledger::Local(store),
+            worker,
+            row,
+            &Proof {
+                dir: work,
+                command: cmd,
+                stage: None,
+                verdict: None,
+                spec: None,
+                anchor: &anchor,
+            },
+        )
+    }
+
+    #[test]
+    fn a_row_binding_refuses_wrong_repo_and_wrong_command_at_record_and_judge_time() {
+        let (mut store, worker, dir) = ledger_with("binding", &["GB-441"]);
+        let vault = vault_with_rows(
+            &dir,
+            &[
+                "| **GB-441** | fix. Repo ceduardorodrig/STENIO-SENTINEL, receipt_cmd=`sh -c \"exit 0\"` | [a](a.md) | 🔴 | open | e | — |",
+            ],
+        );
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).expect("work");
+        checkout(&work);
+        let cmd = vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()];
+        let right_url = "https://github.com/ceduardorodrig/STENIO-SENTINEL.git";
+        let wrong_url = "https://github.com/other/repo.git";
+
+        // 1. Checkout without origin remote is refused.
+        let refused =
+            run_bound(&mut store, &worker, "GB-441", &work, &cmd, &vault).expect_err("no origin");
+        assert_eq!(refused.code(), "wrong_repo", "{refused}");
+
+        // 2. Wrong origin remote is refused.
+        set_origin(&work, wrong_url);
+        let refused = run_bound(&mut store, &worker, "GB-441", &work, &cmd, &vault)
+            .expect_err("wrong origin");
+        assert_eq!(refused.code(), "wrong_repo", "{refused}");
+
+        // 3. Right origin with `-- true` or prefix-extended command is refused.
+        set_origin(&work, right_url);
+        for bad_cmd in [
+            vec!["true".to_string()],
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exit 0".to_string(),
+                "extra".to_string(),
+            ],
+        ] {
+            let refused = run_bound(&mut store, &worker, "GB-441", &work, &bad_cmd, &vault)
+                .expect_err("undeclared command");
+            assert_eq!(refused.code(), "wrong_command", "{refused}");
+        }
+
+        // 4. Right origin and exact declared command succeeds and records `repo`.
+        let recorded = run_bound(&mut store, &worker, "GB-441", &work, &cmd, &vault)
+            .expect("matching repo and command");
+        assert_eq!(recorded["repo"], json!("ceduardorodrig/stenio-sentinel"));
+        let ok = closable(&mut Ledger::Local(&mut store), "GB-441", Some(&vault))
+            .expect("closable passes");
+        assert_eq!(ok["repo"], json!("ceduardorodrig/stenio-sentinel"));
+
+        // 5. Mutation proof: switching origin after recording turns closable red (`wrong_repo`).
+        set_origin(&work, wrong_url);
+        let refused = closable(&mut Ledger::Local(&mut store), "GB-441", Some(&vault))
+            .expect_err("origin swap must fail");
+        assert_eq!(refused.code(), "wrong_repo", "{refused}");
+        set_origin(&work, right_url);
+        assert!(closable(&mut Ledger::Local(&mut store), "GB-441", Some(&vault)).is_ok());
+
+        // 6. Mutation proof: a forged `-- true` receipt directly in the ledger is refused by closable.
+        let mut forged = measure(&work, &["true".to_string()]).expect("forged measure");
+        forged["repo"] = json!("ceduardorodrig/stenio-sentinel");
+        record(&mut store, &worker, "GB-441", &forged).expect("store forged");
+        let refused = closable(&mut Ledger::Local(&mut store), "GB-441", Some(&vault))
+            .expect_err("forged true receipt must fail");
+        assert_eq!(refused.code(), "wrong_command", "{refused}");
+
+        // 7. Mutation proof: a receipt lacking `repo` is refused for a repo-bound row.
+        let mut no_repo = measure(&work, &cmd).expect("measure");
+        if let Some(map) = no_repo.as_object_mut() {
+            map.remove("repo");
+        }
+        record(&mut store, &worker, "GB-441", &no_repo).expect("store no_repo");
+        let refused = closable(&mut Ledger::Local(&mut store), "GB-441", Some(&vault))
+            .expect_err("missing repo field must fail");
+        assert_eq!(refused.code(), "wrong_repo", "{refused}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reuse_and_run_rows_enforce_row_repo_and_command_bindings() {
+        let (mut store, worker, dir) = ledger_with("binding-reuse", &["GB-1", "GB-2"]);
+        let vault = vault_with_rows(
+            &dir,
+            &[
+                "| **GB-1** | unbound row | [a](a.md) | 🟡 | open | e | — |",
+                "| **GB-2** | bound row receipt_repo=o/b receipt_cmd=`sh -c \"exit 0\"` | [a](a.md) | 🔴 | open | e | — |",
+            ],
+        );
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).expect("work");
+        checkout(&work);
+        set_origin(&work, "https://github.com/o/a.git");
+        let measured = measure(&work, &["true".to_string()]).expect("measure");
+        record(&mut store, &worker, "GB-1", &measured).expect("record GB-1");
+
+        // Reusing GB-1's receipt onto GB-2 is refused for wrong repo, then wrong command.
+        for (url, expected_code) in [
+            ("https://github.com/o/a.git", "wrong_repo"),
+            ("https://github.com/o/b.git", "wrong_command"),
+        ] {
+            set_origin(&work, url);
+            let refused = reuse(
+                &mut Ledger::Local(&mut store),
+                &worker,
+                "GB-2",
+                &work,
+                "GB-1",
+                Some(&vault),
+            )
+            .expect_err("bound reuse must fail");
+            assert_eq!(refused.code(), expected_code, "{refused}");
+        }
+
+        // `run_rows` refuses before recording anything for GB-1 or GB-2.
+        let refused = run_rows(
+            &mut Ledger::Local(&mut store),
+            &worker,
+            &["GB-1".to_string(), "GB-2".to_string()],
+            &Proof {
+                dir: &work,
+                command: &["true".to_string()],
+                stage: None,
+                verdict: None,
+                spec: None,
+                anchor: &Anchor {
+                    queue_root: Some(vault),
+                    ..Anchor::default()
+                },
+            },
+        )
+        .expect_err("run_rows wrong command");
+        assert_eq!(refused.code(), "wrong_command", "{refused}");
+        assert!(
+            store
+                .read(|c| latest(c, "row:GB-002"))
+                .expect("read")
+                .is_none(),
+            "refused reuse/run_rows wrote a receipt for GB-002"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandboxed_receipt_checks_row_binding_and_uses_supervisor_repo() {
+        let dir = scratch("sandbox-binding");
+        let vault = vault_with_rows(
+            &dir,
+            &[
+                "| **GB-441** | fix receipt_repo=ceduardorodrig/stenio-sentinel receipt_cmd=`cargo test` | [a](a.md) | 🔴 | open | e | — |",
+            ],
+        );
+        let binding = discover_binding("GB-441", Some(&vault), None).expect("binding");
+        let good_cmd = vec!["cargo".to_string(), "test".to_string()];
+        let bad_cmd = vec!["true".to_string()];
+
+        // Wrong supervisor repo is refused even when command matches.
+        let refused = check_binding("GB-441", &binding, Some("other/repo"), &good_cmd)
+            .expect_err("wrong repo");
+        assert_eq!(refused.code(), "wrong_repo");
+        // Missing supervisor repo is refused.
+        let refused = check_binding("GB-441", &binding, None, &good_cmd).expect_err("no repo");
+        assert_eq!(refused.code(), "wrong_repo");
+        // Wrong command is refused even when supervisor repo matches.
+        let refused = check_binding(
+            "GB-441",
+            &binding,
+            Some("ceduardorodrig/stenio-sentinel"),
+            &bad_cmd,
+        )
+        .expect_err("wrong command");
+        assert_eq!(refused.code(), "wrong_command");
+        // Exact repo and exact command pass.
+        assert!(
+            check_binding(
+                "GB-441",
+                &binding,
+                Some("ceduardorodrig/STENIO-SENTINEL"),
+                &good_cmd,
+            )
+            .is_ok()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

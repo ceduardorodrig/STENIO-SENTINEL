@@ -685,7 +685,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
     prefixes.dedup();
     // GB-354: a recorded proof that the tree has left behind does not close a row.
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-    let gate = match crate::hub::receipt::refuse_invalid(&ids) {
+    let gate = match crate::hub::receipt::refuse_invalid(Some(&root), &ids) {
         Ok(found) => found.unwrap_or_default(),
         Err(e) => {
             eprintln!("{e}");

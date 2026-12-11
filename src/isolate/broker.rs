@@ -181,8 +181,10 @@ fn receipt(args: &[String], ctx: &Context) -> Result<Value, String> {
         .as_deref()
         .ok_or("this run did not join the ledger")?;
     let execute = ctx.receipts.as_ref().ok_or("no receipts in this run")?;
-    crate::hub::receipt::run_with(worker, &row, &tree, &command, || execute(&tree, &command))
-        .map_err(|e| e.to_string())
+    crate::hub::receipt::run_with(worker, &row, &tree, &command, ctx.repo.as_deref(), || {
+        execute(&tree, &command)
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn vet_claim(args: &[String], ctx: &Context) -> Result<(), String> {
