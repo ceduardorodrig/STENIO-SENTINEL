@@ -4,6 +4,7 @@
 //! The supervisor keeps the credentials and audits the run.
 
 mod broker;
+mod homes;
 mod net;
 mod plan;
 mod probe;
@@ -132,8 +133,9 @@ struct Prepared {
     /// The internal endpoints the owner declared (reached only under the infrastructure profile).
     internal: Vec<net::Internal>,
     settings: Option<PathBuf>,
-    /// Held for the whole run: one run at a time uses a persistent home.
-    _home_lock: Option<std::fs::File>,
+    /// The persistent home of the harness, or the private one of a concurrent run. Kept until
+    /// the last sandbox of the run has ended.
+    harness_home: Option<homes::HarnessHome>,
 }
 
 fn env_dir(name: &str, home: &Path, fallback: &str) -> PathBuf {
@@ -489,32 +491,12 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         }
     }
     // The persistent home of the harness: its own mounts, never anything of the host's home.
-    let mut home_lock = None;
-    let mut kept = Vec::new();
-    if !profile.persist.is_empty() {
-        let root = home.join(plan::HOME_ROOT).join(profile.name);
-        std::fs::create_dir_all(&root)
-            .map_err(|e| format!("cannot create {}: {e}", root.display()))?;
-        let lock = std::fs::File::create(root.join("lock"))
-            .map_err(|e| format!("cannot open the lock of {}: {e}", root.display()))?;
-        lock.try_lock().map_err(|_| {
-            format!(
-                "another run is using the persistent home of {}",
-                profile.name
-            )
-        })?;
-        home_lock = Some(lock);
-        for inside in profile.persist {
-            let dir = root.join(inside.replace('/', "_"));
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-                return Err(format!("{} is not a plain directory", dir.display()));
-            }
-            kept.push((dir, home.join(inside)));
-        }
-    }
-    caches.append(&mut kept.clone());
+    let harness_home = homes::open(profile, &home, id)?;
+    let kept = harness_home
+        .as_ref()
+        .map(|h| h.mounts.clone())
+        .unwrap_or_default();
+    caches.extend(kept.iter().cloned());
     let mut ids = (0, 0);
     if net == Net::Public {
         let id = |flag| {
@@ -605,7 +587,7 @@ fn prepare(args: &RunArgs, id: &str) -> Result<Prepared, String> {
         queues,
         internal: declared.internal,
         settings,
-        _home_lock: home_lock,
+        harness_home,
     })
 }
 
@@ -767,7 +749,10 @@ fn execute(args: &RunArgs) -> Result<i32, String> {
         chrono::Utc::now().format("%Y%m%dT%H%M%S"),
         std::process::id()
     );
-    let prepared = prepare(args, &id)?;
+    let mut prepared = prepare(args, &id)?;
+    // Taken out of the shared value below: the broker thread keeps that one until the process
+    // exits, and the home has to be closed (login kept, private copy removed) when this returns.
+    let _harness_home = prepared.harness_home.take();
     let state = prepared.state.clone();
     let claim = if args.ledger.no_ledger {
         None

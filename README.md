@@ -373,7 +373,11 @@ stenio run publish --branch agent/<name> --title "<title>"   # typed inside the 
   Toolchains of `~/.rustup` and `~/.cargo/bin` are visible; writes to them are discarded.
 - Harness setup: the owner may declare permission settings for sandboxed runs in
   `~/.config/stenio/run/<harness>.json` (`hermes.yaml`), mounted read-only. Antigravity keeps its
-  login in a private persistent directory (first login: `--stdin`). Every harness is told to read
+  login and sessions in a private persistent directory (first login: `--stdin`). Several runs may
+  go at once: the first one gets that directory; each further one gets a home of its own with a
+  copy of the login and of the installation identity, and none of the sessions. If it refreshed the
+  login, the new one is copied back when it ends (unless the stored one changed meanwhile), and its
+  home is removed, so its conversations are not kept. Every harness is told to read
   `stenio hub guide`. With `--with-credential`, variables the owner names in `run.toml`
   (`[credential_env.hermes]`, `file` and `names`) are handed over in the process environment; no
   environment value is ever written on a command line. Hermes refreshes `~/.hermes/auth.json` at
