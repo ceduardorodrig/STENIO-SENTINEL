@@ -463,9 +463,9 @@ fn cases() -> Vec<Case> {
         ),
         case(
             "PUBLISHED-REF-OUTSIDE-TREE",
-            "queue/backlog.md",
-            "| **GB-1** | move the note | [agent](../agents/a.md) |",
-            "| **GB-1** | move the note | [note](note.md) |",
+            "mnemocine/backlog.md",
+            "| **HB-1** | move the note | [agent](../agents/a.md) |",
+            "| **HB-1** | move the note | [note](note.md) |",
         ),
         case(
             "RUST-NO-HOST-PATH",

@@ -62,6 +62,22 @@ pub fn published_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// True when `path` lies inside a queue directory declared `published = true` in
+/// `backlog-queues.toml` (resolved from `root`, or from `root`'s parent when scanning a single
+/// file directly).
+pub fn is_in_published_queue(root: &Path, path: &Path) -> bool {
+    let base = if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    let canon_base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    published_dirs(&canon_base)
+        .into_iter()
+        .any(|dir| canon_path.starts_with(dir))
+}
+
 /// True when the queue of `prefix` (without the dash) traces rows and documents both ways.
 pub fn is_linked(prefix: &str) -> bool {
     super::registry()

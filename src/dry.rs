@@ -175,6 +175,39 @@ pub fn parse_file_substantive(path: &Path, content: &str) -> FileRecord {
     }
 }
 
+/// Owning git checkout root of `path` relative to `scan_root`, without reading above `scan_root`.
+/// A directory strictly below `scan_root` holding `.git` (directory or file) starts a nested
+/// checkout; files outside any nested checkout belong to `scan_root` itself (`PathBuf::new()`).
+fn checkout_rel(scan_root: &Path, path: &Path) -> PathBuf {
+    let Ok(rel) = path.strip_prefix(scan_root) else {
+        return PathBuf::new();
+    };
+    let mut cur = rel.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if fs::symlink_metadata(scan_root.join(dir).join(".git")).is_ok() {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    PathBuf::new()
+}
+
+/// True when `a` and `b` represent the same source mirrored across a nested git checkout
+/// boundary (GB-849: e.g. a versioned install mirror inside a nested checkout and its
+/// installed copy in the enclosing tree). Two files in the same checkout, or files with
+/// different names, are never treated as one source.
+pub(crate) fn is_nested_checkout_mirror(scan_root: &Path, a: &Path, b: &Path) -> bool {
+    if a.file_name().is_none() || a.file_name() != b.file_name() {
+        return false;
+    }
+    let ca = checkout_rel(scan_root, a);
+    let cb = checkout_rel(scan_root, b);
+    ca != cb && (ca.starts_with(&cb) || cb.starts_with(&ca))
+}
+
 /// Universal Code Duplication Detection Engine (DRY).
 /// Employs a rolling combinatorial hash window (Rolling Block Hash) and maximal extension
 /// to identify identical duplicated blocks in <15ms.
@@ -182,6 +215,15 @@ pub fn detect_dry_duplication(
     files: &[FileRecord],
     min_lines: usize,
     whitelist: &Whitelist,
+) -> Vec<Violation> {
+    detect_dry_duplication_in(files, min_lines, whitelist, None)
+}
+
+fn detect_dry_duplication_in(
+    files: &[FileRecord],
+    min_lines: usize,
+    whitelist: &Whitelist,
+    scan_root: Option<&Path>,
 ) -> Vec<Violation> {
     let mut violations = Vec::new();
     if files.is_empty() || min_lines == 0 {
@@ -224,6 +266,16 @@ pub fn detect_dry_duplication(
 
                 // If within the same file, block cannot self-overlap
                 if f1 == f2 && idx2 < idx1 + min_lines {
+                    continue;
+                }
+
+                // GB-849: an install mirror in a nested git checkout and its installed copy in
+                // the enclosing tree are one source, not duplicated code.
+                if f1 != f2
+                    && scan_root.is_some_and(|root| {
+                        is_nested_checkout_mirror(root, &files[f1].path, &files[f2].path)
+                    })
+                {
                     continue;
                 }
 
@@ -366,10 +418,11 @@ pub fn scan_dry_directory(
     }
 
     let files_count = file_records.len();
-    let mut violations = detect_dry_duplication(&file_records, min_lines, whitelist);
-    violations.extend(crate::dry_ast::detect_ast_duplication(
+    let mut violations = detect_dry_duplication_in(&file_records, min_lines, whitelist, Some(root));
+    violations.extend(crate::dry_ast::detect_ast_duplication_in(
         &ast_files,
         AST_MIN_TOKENS,
+        Some(root),
     ));
     violations.sort_by(|a, b| {
         (&a.file_path, a.line_number, &a.message).cmp(&(&b.file_path, b.line_number, &b.message))

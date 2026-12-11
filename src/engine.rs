@@ -561,6 +561,14 @@ impl Engine {
                 continue;
             }
 
+            // GB-849: only queues declared `published = true` in backlog-queues.toml are mirrored
+            // out of the vault, so unpublished queues may link to sibling directories.
+            if rule.id == "PUBLISHED-REF-OUTSIDE-TREE"
+                && !crate::backlog::queue_index::is_in_published_queue(root, path)
+            {
+                continue;
+            }
+
             // Fixtures, archives and the engine rule sources: only credentials are judged.
             if restricted && !rule.id.starts_with("SEC-SECRET") {
                 continue;
@@ -715,6 +723,14 @@ impl Engine {
                             }
                         }
 
+                        // GB-849: DOC-CANARY-BLOCKED requires a designation context; prohibitions
+                        // and incident narrations that mention the blocked domain stay silent.
+                        if rule.id == "DOC-CANARY-BLOCKED"
+                            && !crate::rule::is_blocked_canary_designation(line)
+                        {
+                            continue;
+                        }
+
                         if !self.whitelist.is_ignored(&path_str, &rule.id, line) {
                             file_violations.push(Violation {
                                 rule_id: rule.id.clone(),
@@ -731,6 +747,9 @@ impl Engine {
                                 message: rule.description.clone(),
                                 suggestion: rule.suggestion.clone(),
                             });
+                            if rule.once_per_file {
+                                break;
+                            }
                         }
                     }
                 }
