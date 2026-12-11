@@ -555,30 +555,34 @@ fn check_after_build(o: &Opts, app: &str) -> Check {
     }
 }
 
+fn first_error(violations: &[crate::engine::Violation]) -> Option<(usize, String)> {
+    let mut errors = violations.iter().filter(|x| x.severity == Severity::Error);
+    let first = errors.next()?;
+    let count = 1 + errors.count();
+    Some((
+        count,
+        format!(
+            "{} {}:{}",
+            first.rule_id, first.file_path, first.line_number
+        ),
+    ))
+}
+
 fn scope_checks(o: &Opts) -> Vec<Check> {
     let (frappe_c, fork_c, custom_c) = std::thread::scope(|s| {
         let a = s.spawn(|| match frappe::audit(&o.repo, &o.fc) {
-            Ok(v) => {
-                let e = v.iter().filter(|x| x.severity == Severity::Error).count();
-                let first = v
-                    .iter()
-                    .find(|x| x.severity == Severity::Error)
-                    .map(|x| format!("{} {}:{}", x.rule_id, x.file_path, x.line_number))
-                    .unwrap_or_default();
-                if e == 0 {
-                    mk(
-                        Status::Pass,
-                        "scope-frappe",
-                        format!("0 errors, {} warning(s)", v.len()),
-                    )
-                } else {
-                    mk(
-                        Status::Fail,
-                        "scope-frappe",
-                        format!("{e} error(s), first {first}"),
-                    )
-                }
-            }
+            Ok(v) => match first_error(&v) {
+                None => mk(
+                    Status::Pass,
+                    "scope-frappe",
+                    format!("0 errors, {} warning(s)", v.len()),
+                ),
+                Some((e, first)) => mk(
+                    Status::Fail,
+                    "scope-frappe",
+                    format!("{e} error(s), first {first}"),
+                ),
+            },
             Err(e) => mk(Status::Fail, "scope-frappe", e),
         });
         let sub = |name: &'static str, args: Vec<String>| {
@@ -688,6 +692,9 @@ fn remedy(name: &str) -> &'static str {
         "custom-rules" => {
             "run `stenio --tag <custom_rules_tag> --strict --compact --path <repo>` to list them"
         }
+        "engine-gate" => {
+            "run `stenio --gate --path <repo>` and fix every listed blocking violation"
+        }
         _ => "run `stenio --self-test` and fix the engine fixture that broke before shipping",
     }
 }
@@ -744,7 +751,38 @@ fn ci_steps(repo: &Path) -> Vec<Check> {
     out
 }
 
-fn engine_checks(o: &Opts) -> Vec<Check> {
+fn engine_gate_verdict(repo: &Path, violations: &[crate::engine::Violation]) -> Check {
+    match first_error(violations) {
+        None => mk(
+            Status::Pass,
+            "engine-gate",
+            format!("--gate --path {}: 0 blocking violations", repo.display()),
+        ),
+        Some((e, first)) => mk(
+            Status::Fail,
+            "engine-gate",
+            format!("{e} blocking violation(s), first {first}"),
+        ),
+    }
+}
+
+/// GB-840: runs the same `--gate --path <repo>` audit that `release-engine` enforces, before any
+/// tag exists. Both gates share the single zero-blocking-violation threshold of
+/// [`crate::pipeline::run`] with `gate: true`.
+fn check_engine_gate(repo: &Path) -> Check {
+    let req = crate::pipeline::Request {
+        path: repo.to_path_buf(),
+        path_explicit: true,
+        gate: true,
+        ..Default::default()
+    };
+    match crate::pipeline::run(&req) {
+        Ok(outcome) => engine_gate_verdict(repo, &outcome.report.violations),
+        Err(e) => mk(Status::Fail, "engine-gate", e),
+    }
+}
+
+fn engine_checks_with(o: &Opts, engine_gate: impl FnOnce(&Path) -> Check) -> Vec<Check> {
     let declared = fs::read_to_string(o.repo.join("Cargo.toml"))
         .ok()
         .and_then(|t| toml::from_str::<toml::Value>(&t).ok())
@@ -765,11 +803,20 @@ fn engine_checks(o: &Opts) -> Vec<Check> {
         ));
         out.extend(check_git(o));
     }
-    // A wrong version or tag fails fast, before minutes of compiling.
+    // A wrong version, tag or blocking gate finding fails fast, before minutes of compiling.
     if out.iter().all(|c| c.status != Status::Fail) {
-        out.extend(ci_steps(&o.repo));
+        let gate = engine_gate(&o.repo);
+        let gate_ok = gate.status != Status::Fail;
+        out.push(gate);
+        if gate_ok {
+            out.extend(ci_steps(&o.repo));
+        }
     }
     out
+}
+
+fn engine_checks(o: &Opts) -> Vec<Check> {
+    engine_checks_with(o, check_engine_gate)
 }
 
 pub fn run_checks(o: &Opts) -> Vec<Check> {
@@ -1024,11 +1071,18 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
         ),
         (
             "engine repo: a red ci.yml step fails the gate".to_string(),
-            engine_repo_case("engine-red", "\"false\"") == Some(vec![Status::Pass, Status::Fail]),
+            engine_repo_case("engine-red", "\"false\"")
+                == Some(vec![Status::Pass, Status::Pass, Status::Fail]),
         ),
         (
             "engine repo: green ci.yml steps pass".to_string(),
-            engine_repo_case("engine-green", "\"true\"") == Some(vec![Status::Pass, Status::Pass]),
+            engine_repo_case("engine-green", "\"true\"")
+                == Some(vec![Status::Pass, Status::Pass, Status::Pass]),
+        ),
+        (
+            "engine repo: engine-gate blocks on one finding and passes when fixed (GB-840)"
+                .to_string(),
+            engine_gate_case(),
         ),
     ]
 }
@@ -1111,31 +1165,90 @@ fn preflight_prev_case() -> bool {
 
 /// Every blocking check must leave one runnable remedy behind.
 fn preflight_remedy_case() -> bool {
-    ["scope-frappe", "scope-fork", "custom-rules", "self-test"]
-        .iter()
-        .all(|n| remedy(n).contains("stenio"))
+    [
+        "scope-frappe",
+        "scope-fork",
+        "custom-rules",
+        "engine-gate",
+        "self-test",
+    ]
+    .iter()
+    .all(|n| remedy(n).contains("stenio"))
         && remedy("unknown-check").contains("--self-test")
+}
+
+/// Minimal valid satellite `AGENTS.md` for engine fixture trees so `engine-gate` starts green.
+const ENGINE_FIXTURE_AGENTS: &str = "# StenioSentinel\n\n\
+1. **One:** first.\n\
+2. **Two:** second.\n\
+3. **Three:** third.\n\
+4. **Four:** fourth.\n\
+5. **Five:** fifth.\n";
+
+/// Minimal engine repository files for `pre-release` fixtures.
+fn engine_fixture_files(step: &str) -> Vec<(String, String)> {
+    let ci = format!(
+        "on: [push]\njobs:\n  v:\n    steps:\n      - name: a\n        run: \"true\"\n      - name: b\n        run: {step}\n"
+    );
+    vec![
+        (
+            "Cargo.toml".to_string(),
+            "[package]\nname = \"stenio-sentinel\"\nversion = \"1.0.0\"\n".to_string(),
+        ),
+        ("AGENTS.md".to_string(), ENGINE_FIXTURE_AGENTS.to_string()),
+        (".github/workflows/ci.yml".to_string(), ci),
+    ]
 }
 
 /// TEXT-ONLY needs a diff of translations only: compare the first commit with a po-only change.
 /// GB-247: an engine tree is judged by its own `ci.yml`; one red step fails the gate.
 fn engine_repo_case(name: &str, step: &str) -> Option<Vec<Status>> {
-    let ci = format!(
-        "on: [push]\njobs:\n  v:\n    steps:\n      - name: a\n        run: \"true\"\n      - name: b\n        run: {step}\n"
-    );
-    let files = vec![
-        (
-            "Cargo.toml".to_string(),
-            "[package]\nname = \"stenio-sentinel\"\nversion = \"1.0.0\"\n".to_string(),
-        ),
-        (".github/workflows/ci.yml".to_string(), ci),
-    ];
+    let files = engine_fixture_files(step);
     let root = frappe::write_fixture(name, &files)?;
     let mut o = opts_for(&root);
     o.static_only = true;
-    let got = run_checks(&o).iter().map(|c| c.status).collect();
+    let got = engine_checks_with(&o, |_| mk(Status::Pass, "engine-gate", "stub"))
+        .iter()
+        .map(|c| c.status)
+        .collect();
     let _ = fs::remove_dir_all(&root);
     Some(got)
+}
+
+/// GB-840: a tree with one blocking finding fails `pre-release` at `engine-gate` naming the rule
+/// before `ci.yml` runs, and passes once the finding is removed.
+fn engine_gate_case() -> bool {
+    let mut files = engine_fixture_files("\"true\"");
+    let block = "fn planted() {\n    let alpha = 1;\n    let beta = 2;\n    let gamma = alpha + beta;\n    let delta = gamma * 2;\n    let eps = delta - 1;\n    let zeta = eps + 3;\n    let eta = zeta * zeta;\n    println!(\"{alpha} {beta} {gamma} {delta} {eps} {zeta} {eta}\");\n}\n";
+    files.push(("src/dup.rs".to_string(), format!("{block}\n{block}")));
+    let Some(root) = frappe::write_fixture("engine-gate", &files) else {
+        return false;
+    };
+    let mut o = opts_for(&root);
+    o.static_only = true;
+    let scan_gate = |repo: &Path| {
+        let (found, _, _) =
+            crate::dry::scan_dry_directory(repo, 6, &crate::baseline::Whitelist::default());
+        engine_gate_verdict(repo, &found)
+    };
+    let red = engine_checks_with(&o, scan_gate);
+    let blocked = red.len() == 1
+        && red.first().is_some_and(|c| {
+            c.name == "engine-gate"
+                && c.status == Status::Fail
+                && c.detail.contains("ARCH-DRY-DUPLICATION")
+                && c.detail.contains("dup.rs")
+        });
+    let fixed = fs::write(root.join("src/dup.rs"), block).is_ok();
+    let green = engine_checks_with(&o, scan_gate);
+    let passed = fixed
+        && green.len() == 3
+        && green
+            .first()
+            .is_some_and(|c| c.name == "engine-gate" && c.status == Status::Pass)
+        && green.iter().all(|c| c.status == Status::Pass);
+    let _ = fs::remove_dir_all(&root);
+    blocked && passed
 }
 
 fn classify_text_only(work: &Path) -> bool {

@@ -96,6 +96,11 @@ struct RelArgs {
     rollout: Option<PathBuf>,
     #[arg(
         long,
+        help = "Audited engine source tree the installed binary checks (default: governance/stenio)"
+    )]
+    source_tree: Option<PathBuf>,
+    #[arg(
+        long,
         help = "Do not wait for the GitHub runs (offline or already green)"
     )]
     skip_ci: bool,
@@ -662,6 +667,12 @@ fn auto_preflight(r: &dyn Runner, a: &RelArgs) -> Result<Prepared, Refusal> {
             ),
         ));
     }
+    // GB-840: run the same `engine-gate` step `release-engine` enforces before any tag exists,
+    // so one blocking finding refuses here and creates no tag.
+    let gate = check_engine_gate(r, a);
+    if gate.status == Status::Fail {
+        return Err(refused("engine-gate", gate.detail));
+    }
     if a.skip_ci {
         return Err(refused(
             "main-ci",
@@ -755,7 +766,7 @@ fn auto_plan(a: &RelArgs) -> Vec<(&'static str, String)> {
     let mut steps: Vec<(&'static str, String)> = vec![(
         "auto-preflight",
         format!(
-            "git -C {repo} status --porcelain; rev-parse --abbrev-ref HEAD == {}; fetch --no-tags {}; rev-parse HEAD == {}/{}; Cargo.toml [package] version == {version}; refs/tags/{} absent here and on {}; one commit or more since the last v* tag; gh run list --commit <HEAD> all green",
+            "git -C {repo} status --porcelain; rev-parse --abbrev-ref HEAD == {}; fetch --no-tags {}; rev-parse HEAD == {}/{}; Cargo.toml [package] version == {version}; refs/tags/{} absent here and on {}; one commit or more since the last v* tag; --gate --path {repo} == 0 blocking violations; gh run list --commit <HEAD> all green",
             a.branch, a.remote, a.remote, a.branch, a.tag, a.remote
         ),
     )];
@@ -1388,13 +1399,21 @@ fn check_engine_gate(r: &dyn Runner, a: &RelArgs) -> Line {
             format!("--gate --path {}: 0 blocking violations", a.repo.display()),
         ),
         Ok(o) => {
-            let detail = o
+            let summary = o
                 .stdout
                 .lines()
                 .find(|l| l.contains("blocking violation"))
                 .map(str::trim)
-                .unwrap_or("gate rejected the engine tree")
-                .to_string();
+                .unwrap_or("gate rejected the engine tree");
+            let first = o
+                .stdout
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("1. "));
+            let detail = match first {
+                Some(f) => format!("{summary} {f}"),
+                None => summary.to_string(),
+            };
             fail(
                 "engine-gate",
                 format!(
@@ -1405,6 +1424,177 @@ fn check_engine_gate(r: &dyn Runner, a: &RelArgs) -> Line {
             )
         }
         Err(e) => fail("engine-gate", e),
+    }
+}
+
+/// The source tree the installed binary audits under `--guardian` / `--gate` (GB-841).
+fn source_tree(a: &RelArgs) -> PathBuf {
+    a.source_tree
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(crate::guardian::CANONICAL_STENIO_SRC))
+}
+
+/// A directory outside the build checkout so the installed binary is exercised from an unrelated
+/// working directory (GB-841).
+fn outside_dir(repo: &Path) -> PathBuf {
+    let tmp = std::env::temp_dir();
+    let repo_canon = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let tmp_canon = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    if !tmp_canon.starts_with(&repo_canon) {
+        tmp
+    } else {
+        PathBuf::from("/")
+    }
+}
+
+/// GB-841: fast-forwards the source tree the installed binary audits to `commit`, or fails naming
+/// the tree path and the exact fix command.
+pub fn sync_source_tree(r: &dyn Runner, tree: &Path, remote: &str, commit: &str) -> Line {
+    let fix = format!(
+        "git -C {} fetch --no-tags {remote} && git -C {} merge --ff-only {commit}",
+        tree.display(),
+        tree.display()
+    );
+    if !tree.is_dir() {
+        return fail(
+            "source-sync",
+            format!(
+                "{} does not exist (audited by the installed binary): clone the engine repository there at {}",
+                tree.display(),
+                short(commit)
+            ),
+        );
+    }
+    let head = match head_commit(r, tree) {
+        Ok(h) => h,
+        Err(e) => {
+            return fail(
+                "source-sync",
+                format!("{} ({e}): restore it and run `{fix}`", tree.display()),
+            );
+        }
+    };
+    if head == commit {
+        return pass(
+            "source-sync",
+            format!("{} already at {}", tree.display(), short(commit)),
+        );
+    }
+    let run_step = |args: &[&str], label: &str| -> Result<Out, Line> {
+        match git_out(r, tree, args) {
+            Ok(o) if out_ok(&o) => Ok(o),
+            Ok(o) => Err(fail(
+                "source-sync",
+                format!(
+                    "{} is at {} (release is {}), {label} exited {}: run `{fix}`",
+                    tree.display(),
+                    short(&head),
+                    short(commit),
+                    o.code
+                ),
+            )),
+            Err(e) => Err(fail(
+                "source-sync",
+                format!("{} {label} failed ({e}): run `{fix}`", tree.display()),
+            )),
+        }
+    };
+    let status = match run_step(&["status", "--porcelain"], "git status") {
+        Ok(o) => o,
+        Err(line) => return line,
+    };
+    if status.stdout.lines().any(|l| !l.trim().is_empty()) {
+        return fail(
+            "source-sync",
+            format!(
+                "{} is at {} (behind {}) with uncommitted changes: clean or stash it, then run `{fix}`",
+                tree.display(),
+                short(&head),
+                short(commit)
+            ),
+        );
+    }
+    if let Err(line) = run_step(&["fetch", "--no-tags", remote], "git fetch") {
+        return line;
+    }
+    if let Err(line) = run_step(&["merge", "--ff-only", commit], "git merge --ff-only") {
+        return line;
+    }
+    match head_commit(r, tree) {
+        Ok(after) if after == commit => pass(
+            "source-sync",
+            format!(
+                "{} fast-forwarded {} -> {}",
+                tree.display(),
+                short(&head),
+                short(commit)
+            ),
+        ),
+        Ok(after) => fail(
+            "source-sync",
+            format!(
+                "{} stayed at {} instead of {}: run `{fix}`",
+                tree.display(),
+                short(&after),
+                short(commit)
+            ),
+        ),
+        Err(e) => fail(
+            "source-sync",
+            format!("{} ({e}): run `{fix}`", tree.display()),
+        ),
+    }
+}
+
+fn check_source_sync(r: &dyn Runner, a: &RelArgs, commit: &str) -> Line {
+    sync_source_tree(r, &source_tree(a), &a.remote, commit)
+}
+
+/// GB-841: final step runs the *installed* binary's `--guardian` from outside the build checkout
+/// so it exercises the canonical source tree every agent relies on, failing with the tree path
+/// and the fix command.
+fn check_installed_guardian(r: &dyn Runner, a: &RelArgs, commit: &str) -> Line {
+    let dir = match install_dir(a) {
+        Ok(d) => d,
+        Err(e) => return fail("installed-guardian", e),
+    };
+    let outside = outside_dir(&a.repo);
+    let tree = source_tree(a);
+    let argv = vec![
+        dir.join("stenio").display().to_string(),
+        "--guardian".to_string(),
+    ];
+    match r.run(Some(&outside), &argv, Duration::from_secs(120)) {
+        Ok(o) if out_ok(&o) => pass(
+            "installed-guardian",
+            format!(
+                "installed binary --guardian passed from {} (audited tree {})",
+                outside.display(),
+                tree.display()
+            ),
+        ),
+        Ok(o) => fail(
+            "installed-guardian",
+            format!(
+                "installed binary --guardian exited {} from {} (audited tree {}): {}; fix: `git -C {} fetch --no-tags {} && git -C {} merge --ff-only {}`",
+                o.code,
+                outside.display(),
+                tree.display(),
+                flat(&o.stdout),
+                tree.display(),
+                a.remote,
+                tree.display(),
+                commit
+            ),
+        ),
+        Err(e) => fail(
+            "installed-guardian",
+            format!(
+                "installed binary --guardian failed from {} (audited tree {}): {e}",
+                outside.display(),
+                tree.display()
+            ),
+        ),
     }
 }
 
@@ -1520,6 +1710,7 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
         return out;
     }
     out.push(check_binary_parity(r, a));
+    out.push(check_source_sync(r, a, &commit));
     let retag = check_retag(r, a, &version, &old);
     let retag_ran = retag.status == Status::Pass;
     out.push(retag);
@@ -1535,6 +1726,7 @@ fn run_steps(r: &dyn Runner, a: &RelArgs) -> Vec<Line> {
     out.push(check_hook_fixtures(r, &vault));
     out.push(check_scope(r, a, "vault", &vault));
     out.push(check_scope(r, a, "homelab", &vault));
+    out.push(check_installed_guardian(r, a, &commit));
     out
 }
 
@@ -1607,6 +1799,7 @@ fn plan(a: &RelArgs) -> Vec<(&'static str, String)> {
         ("integrity", format!("{}/target/release/stenio --guardian", a.repo.display())),
         ("install", "cp target/release/stenio <install-dir>/stenio (previous binary kept as stenio.prev-<version>; FAIL when an existing binary reports no version)".to_string()),
         ("binary-parity", "target/release/stenio binary-parity --installed <install-dir>/stenio (same bytes and every subcommand)".to_string()),
+        ("source-sync", format!("git -C {} fetch --no-tags {} && git -C {} merge --ff-only <tag sha> (keeps the audited source tree at the release commit)", source_tree(a).display(), a.remote, source_tree(a).display())),
         ("kuaray-retag", format!("ssh {} docker tag <running image> stenio-sentinel:prev-<previous>", a.host)),
         ("kuaray-pull", format!("ssh {} docker pull {}:{version} && docker tag {}:{version} {}:{}", a.host, a.image_repo, a.image_repo, a.image_repo, tag_major(&version))),
         ("kuaray-up", format!("ssh {} cd {} && docker compose up -d {}", a.host, a.compose_dir, a.service)),
@@ -1619,6 +1812,7 @@ fn plan(a: &RelArgs) -> Vec<(&'static str, String)> {
         ("hook-fixtures", format!("bash <vault>/{} (last-but-one line N/N cases, last line MUTATION OK)", crate::hook_fixtures::SCRIPT_REL)),
         ("scope-vault", "~/.cargo/bin/stenio --scope vault".to_string()),
         ("scope-homelab", "~/.cargo/bin/stenio --scope homelab".to_string()),
+        ("installed-guardian", format!("(cd {} && <install-dir>/stenio --guardian) (verifies the installed binary against {} from outside the build checkout)", outside_dir(&a.repo).display(), source_tree(a).display())),
     ]
 }
 
@@ -1846,8 +2040,10 @@ fn fixture_tree(old: &str, new: &str) -> (RelArgs, PathBuf) {
     let root = std::env::temp_dir().join(format!("stenio-releng-{}-{n}", std::process::id()));
     let repo = root.join("repo");
     let install = root.join("install");
+    let source = root.join("source-tree");
     let _ = std::fs::create_dir_all(repo.join("target/release"));
     let _ = std::fs::create_dir_all(&install);
+    let _ = std::fs::create_dir_all(&source);
     let a = RelArgs {
         tag: "v4.18.0".to_string(),
         auto: false,
@@ -1864,6 +2060,7 @@ fn fixture_tree(old: &str, new: &str) -> (RelArgs, PathBuf) {
         build_timeout_secs: 1,
         install_dir: Some(install.clone()),
         rollout: None,
+        source_tree: Some(source),
         skip_ci: true,
         dry_run: false,
         worker: None,
@@ -1967,6 +2164,15 @@ fn scripted(
         key(&[&format!("{repo}/target/release/stenio"), "--guardian"].map(String::from)),
         ok("Guardian: 15 Stenio core modules audited with Zero Tampering."),
     );
+    let tree = source_tree(a).display().to_string();
+    m.insert(
+        key(&["git", "-C", &tree, "rev-parse", "HEAD"].map(String::from)),
+        ok(SHA_A),
+    );
+    m.insert(
+        key(&[&bin, "--guardian"].map(String::from)),
+        ok("Guardian: 15 Stenio core modules audited with Zero Tampering."),
+    );
     m.insert(
         ssh("docker tag $(docker inspect -f '{{.Image}}' miracena-stenio) stenio-sentinel:prev-4.17.0"),
         ok(""),
@@ -2063,6 +2269,15 @@ fn auto_answers(a: &RelArgs) -> std::collections::BTreeMap<String, (i32, String)
             .join(",");
         (0, format!("[{body}]"))
     };
+    let bin = a
+        .install_dir
+        .as_ref()
+        .map(|d| d.join("stenio").display().to_string())
+        .unwrap_or_default();
+    m.insert(
+        key(&[&bin, "--gate", "--path", &repo].map(String::from)),
+        ok("PASS: 0 blocking violations"),
+    );
     m.insert(key(&gh_runs_argv(SHA_A)), runs(["success", "success"]));
     m
 }
@@ -2157,6 +2372,22 @@ fn auto_cases() -> Vec<(String, bool)> {
     let mut skipping = a.clone();
     skipping.skip_ci = true;
     let skip_ci = auto_verdict(&skipping, |_| {});
+    let bin = a
+        .install_dir
+        .as_ref()
+        .map(|d| d.join("stenio").display().to_string())
+        .unwrap_or_default();
+    let mut gate_answers = auto_answers(&a);
+    gate_answers.insert(
+        key(&[&bin, "--gate", "--path", &repo].map(String::from)),
+        (
+            1,
+            "AI agent is NOT allowed to complete the task. Found 1 blocking violation(s):\n   1. [ARCH-DRY-DUPLICATION] src/dup.rs:1\n"
+                .to_string(),
+        ),
+    );
+    let red_gate = auto_preflight(&Fake(gate_answers), &a)
+        .is_err_and(|r| r.name == "engine-gate" && r.why.contains("ARCH-DRY-DUPLICATION"));
     // The tag is only published with the two commands of the plan, and a refused push says the tag
     // stays local instead of claiming a release.
     let mut act = std::collections::BTreeMap::new();
@@ -2223,6 +2454,11 @@ fn auto_cases() -> Vec<(String, bool)> {
         (
             "--auto refuses --skip-ci: a release never starts unchecked".to_string(),
             skip_ci == "main-ci",
+        ),
+        (
+            "--auto refuses a tree with a blocking engine-gate finding before creating a tag (GB-840)"
+                .to_string(),
+            red_gate,
         ),
         (
             "--auto refuses a tag whose version Cargo.toml does not declare".to_string(),
@@ -2445,15 +2681,21 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     );
     let gate_run = run_steps(&Fake(red_gate), &a14);
     let gate_stopped = gate_run.iter().any(|l| {
-        l.name == "engine-gate" && l.status == Status::Fail && l.detail.contains("blocking")
+        l.name == "engine-gate"
+            && l.status == Status::Fail
+            && l.detail.contains("blocking")
+            && l.detail.contains("ARCH-DRY-DUPLICATION")
     }) && !gate_run.iter().any(|l| l.name == "build");
     let _ = std::fs::remove_dir_all(&tree14);
-    // GB-079: the two vault scopes close the release, in this order. CI
-    // (`.github/workflows/ci.yml`) runs fmt/clippy/build/--self-test/--guardian and no `--scope`, so
-    // a PR can break the vault's governance and nothing notices until a release; this plan test is
-    // the engine's half — dropping or swapping either scope turns it red.
+    // GB-079 + GB-841: the two vault scopes and the final installed-guardian check close the
+    // release, in this order.
     let planned: Vec<&str> = plan(&a).iter().map(|(n, _)| *n).collect();
-    let scopes_last = planned.ends_with(&["hook-fixtures", "scope-vault", "scope-homelab"]);
+    let scopes_last = planned.ends_with(&[
+        "hook-fixtures",
+        "scope-vault",
+        "scope-homelab",
+        "installed-guardian",
+    ]);
     // GB-078: `plan()` (what `--dry-run` announces) and `run_steps()` are two hand-kept lists, and
     // during 4.23.0 one listed plan-parity where the other ran binary-version. The parity fixture
     // could not see it: it compares `plan()` with the plan text `plan()` produced. The good fixture
@@ -2622,6 +2864,16 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
                 .to_string(),
             hook_fixture_step_cases(),
         ),
+        (
+            "release-engine source-sync fast-forwards a behind tree and fails dirty/diverged/missing (GB-841)"
+                .to_string(),
+            source_sync_cases(),
+        ),
+        (
+            "release-engine installed-guardian runs from outside the build checkout as last step (GB-841)"
+                .to_string(),
+            installed_guardian_cases(),
+        ),
     ]
     .into_iter()
     .chain(auto_cases())
@@ -2716,7 +2968,188 @@ fn plan_is_complete(planned: &[&str]) -> bool {
         (Some(l), Some(g), Some(b)) => l < g && g < b,
         _ => false,
     };
-    unique && rollback_ok && gate_before_build
+    // GB-841: the audited source tree is synced after install, and the installed guardian closes the run.
+    let sync_and_guardian = match (pos("install"), pos("source-sync"), pos("self-test")) {
+        (Some(i), Some(s), Some(t)) => {
+            i < s && s < t && planned.last() == Some(&"installed-guardian")
+        }
+        _ => false,
+    };
+    unique && rollback_ok && gate_before_build && sync_and_guardian
+}
+
+/// GB-841: `source-sync` fast-forwards a behind, clean audited tree and refuses dirty, diverged,
+/// or missing trees by naming the tree path and the fix.
+fn source_sync_cases() -> bool {
+    const SHA_OLD: &str = "1111111111111111111111111111111111111111";
+    struct SyncFake {
+        head: std::sync::Mutex<String>,
+        dirty: bool,
+        merge_ok: bool,
+    }
+    impl Runner for SyncFake {
+        fn run(&self, _dir: Option<&Path>, argv: &[String], _t: Duration) -> Result<Out, String> {
+            let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+            match args.as_slice() {
+                ["git", "-C", _, "rev-parse", "HEAD"] => Ok(Out {
+                    code: 0,
+                    stdout: format!(
+                        "{}\n",
+                        self.head.lock().map(|g| g.clone()).unwrap_or_default()
+                    ),
+                }),
+                ["git", "-C", _, "status", "--porcelain"] => Ok(Out {
+                    code: 0,
+                    stdout: if self.dirty {
+                        " M src/lib.rs\n".to_string()
+                    } else {
+                        String::new()
+                    },
+                }),
+                ["git", "-C", _, "fetch", "--no-tags", "origin"] => Ok(Out {
+                    code: 0,
+                    stdout: String::new(),
+                }),
+                ["git", "-C", _, "merge", "--ff-only", target] => {
+                    if self.merge_ok {
+                        if let Ok(mut h) = self.head.lock() {
+                            *h = (*target).to_string();
+                        }
+                        Ok(Out {
+                            code: 0,
+                            stdout: String::new(),
+                        })
+                    } else {
+                        Ok(Out {
+                            code: 128,
+                            stdout: String::new(),
+                        })
+                    }
+                }
+                _ => Err(format!("unexpected: {}", key(argv))),
+            }
+        }
+    }
+    let (a, root) = fixture_tree("4.17.0", "4.18.0");
+    let tree = source_tree(&a);
+    let tree_str = tree.display().to_string();
+    let ff = sync_source_tree(
+        &SyncFake {
+            head: std::sync::Mutex::new(SHA_OLD.to_string()),
+            dirty: false,
+            merge_ok: true,
+        },
+        &tree,
+        "origin",
+        SHA_A,
+    );
+    let dirty = sync_source_tree(
+        &SyncFake {
+            head: std::sync::Mutex::new(SHA_OLD.to_string()),
+            dirty: true,
+            merge_ok: true,
+        },
+        &tree,
+        "origin",
+        SHA_A,
+    );
+    let diverged = sync_source_tree(
+        &SyncFake {
+            head: std::sync::Mutex::new(SHA_OLD.to_string()),
+            dirty: false,
+            merge_ok: false,
+        },
+        &tree,
+        "origin",
+        SHA_A,
+    );
+    let missing_path = root.join("no-such-tree");
+    let missing = sync_source_tree(
+        &SyncFake {
+            head: std::sync::Mutex::new(SHA_OLD.to_string()),
+            dirty: false,
+            merge_ok: true,
+        },
+        &missing_path,
+        "origin",
+        SHA_A,
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    ff.status == Status::Pass
+        && ff.detail.contains("fast-forwarded")
+        && dirty.status == Status::Fail
+        && dirty.detail.contains(&tree_str)
+        && dirty.detail.contains("merge --ff-only")
+        && diverged.status == Status::Fail
+        && diverged.detail.contains(&tree_str)
+        && diverged.detail.contains("merge --ff-only")
+        && missing.status == Status::Fail
+        && missing.detail.contains(&missing_path.display().to_string())
+}
+
+/// GB-841: `installed-guardian` runs the installed binary from a working directory outside the
+/// build checkout and fails with the audited tree path and the fix command when guardian alerts.
+fn installed_guardian_cases() -> bool {
+    struct Probe {
+        code: i32,
+        stdout: String,
+        cwd: std::sync::Mutex<Option<PathBuf>>,
+        argv: std::sync::Mutex<Vec<String>>,
+    }
+    impl Runner for Probe {
+        fn run(&self, dir: Option<&Path>, argv: &[String], _t: Duration) -> Result<Out, String> {
+            if let Ok(mut c) = self.cwd.lock() {
+                *c = dir.map(Path::to_path_buf);
+            }
+            if let Ok(mut a) = self.argv.lock() {
+                *a = argv.to_vec();
+            }
+            Ok(Out {
+                code: self.code,
+                stdout: self.stdout.clone(),
+            })
+        }
+    }
+    let (a, root) = fixture_tree("4.17.0", "4.18.0");
+    let tree_str = source_tree(&a).display().to_string();
+    let expected_bin = a
+        .install_dir
+        .as_ref()
+        .map(|d| d.join("stenio").display().to_string())
+        .unwrap_or_default();
+    let ok_probe = Probe {
+        code: 0,
+        stdout: "Guardian: intact\n".to_string(),
+        cwd: std::sync::Mutex::new(None),
+        argv: std::sync::Mutex::new(Vec::new()),
+    };
+    let ok_line = check_installed_guardian(&ok_probe, &a, SHA_A);
+    let ran_outside = ok_probe
+        .cwd
+        .lock()
+        .ok()
+        .and_then(|c| c.clone())
+        .is_some_and(|d| !d.starts_with(&a.repo));
+    let ran_installed = ok_probe
+        .argv
+        .lock()
+        .ok()
+        .is_some_and(|v| *v == [expected_bin, "--guardian".to_string()]);
+    let bad_probe = Probe {
+        code: 1,
+        stdout: "CRITICAL ALERT: core module 'lib.rs' was deleted\n".to_string(),
+        cwd: std::sync::Mutex::new(None),
+        argv: std::sync::Mutex::new(Vec::new()),
+    };
+    let bad_line = check_installed_guardian(&bad_probe, &a, SHA_A);
+    let _ = std::fs::remove_dir_all(&root);
+    ok_line.status == Status::Pass
+        && ran_outside
+        && ran_installed
+        && bad_line.status == Status::Fail
+        && bad_line.detail.contains(&tree_str)
+        && bad_line.detail.contains("merge --ff-only")
+        && bad_line.detail.contains("lib.rs")
 }
 
 /// GB-275 at the release step: a scripted runner answers for a temp vault that holds the script.
