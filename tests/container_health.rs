@@ -139,7 +139,7 @@ fn input_fixture_reports_404_with_host_name_output_and_mutation_clears_it() -> T
         "hostops",
         "container-health",
         "--host",
-        "psicopompo",
+        "fixture-a",
         "--input",
         &input_arg,
     ])?;
@@ -149,7 +149,7 @@ fn input_fixture_reports_404_with_host_name_output_and_mutation_clears_it() -> T
         stdout.contains("HOST-CONTAINER-HEALTHCHECK-LOOP"),
         "{stdout}"
     );
-    assert!(stdout.contains("psicopompo/glances"), "{stdout}");
+    assert!(stdout.contains("fixture-a/glances"), "{stdout}");
     assert!(stdout.contains("404 Not Found"), "{stdout}");
     assert!(
         !stdout.contains("healthy-api"),
@@ -160,7 +160,7 @@ fn input_fixture_reports_404_with_host_name_output_and_mutation_clears_it() -> T
         "hostops",
         "container-health",
         "--host",
-        "psicopompo",
+        "fixture-a",
         "--input",
         &input_arg,
         "--json",
@@ -169,7 +169,7 @@ fn input_fixture_reports_404_with_host_name_output_and_mutation_clears_it() -> T
     let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout)?;
     assert_eq!(parsed["checked"], 2);
     assert_eq!(parsed["findings"].as_array().map(Vec::len), Some(1));
-    assert_eq!(parsed["findings"][0]["host"], "psicopompo");
+    assert_eq!(parsed["findings"][0]["host"], "fixture-a");
     assert_eq!(parsed["findings"][0]["name"], "glances");
     assert!(
         parsed["findings"][0]["healthcheck_output"]
@@ -186,7 +186,7 @@ fn input_fixture_reports_404_with_host_name_output_and_mutation_clears_it() -> T
         "hostops",
         "container-health",
         "--host",
-        "psicopompo",
+        "fixture-a",
         "--input",
         &input_arg,
     ])?;
@@ -208,7 +208,7 @@ fn fleet_probe_catches_autoheal_loop_and_unhealthy_across_hosts() -> TestResult 
     let s = Scratch::create("fleet-ssh")?;
     s.install_stub_ssh()?;
     s.host_reply(
-        "psicopompo",
+        "fixture-a",
         &format!("{GLANCES_404_NDJSON}\n{HEALTHY_NGINX_NDJSON}\n"),
     )?;
     s.host_reply(
@@ -225,13 +225,13 @@ fn fleet_probe_catches_autoheal_loop_and_unhealthy_across_hosts() -> TestResult 
         "hostops",
         "container-health",
         "--host",
-        "psicopompo",
+        "fixture-a",
         "--host",
         "kavure",
     ])?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{stdout}");
-    assert!(stdout.contains("psicopompo/glances"), "{stdout}");
+    assert!(stdout.contains("fixture-a/glances"), "{stdout}");
     assert!(stdout.contains("kavure/glances"), "{stdout}");
     assert!(stdout.contains("autoheal_restarts=2"), "{stdout}");
     assert!(stdout.contains("404 Not Found"), "{stdout}");
@@ -239,7 +239,7 @@ fn fleet_probe_catches_autoheal_loop_and_unhealthy_across_hosts() -> TestResult 
 
     // Mutation proof: both hosts healthy -> exit 0 and zero warnings.
     s.host_reply(
-        "psicopompo",
+        "fixture-a",
         &format!("{GLANCES_HEALTHY_NDJSON}\n{HEALTHY_NGINX_NDJSON}\n"),
     )?;
     s.host_reply("kavure", &format!("{GLANCES_HEALTHY_NDJSON}\n"))?;
@@ -247,7 +247,7 @@ fn fleet_probe_catches_autoheal_loop_and_unhealthy_across_hosts() -> TestResult 
         "hostops",
         "container-health",
         "--host",
-        "psicopompo",
+        "fixture-a",
         "--host",
         "kavure",
     ])?;
