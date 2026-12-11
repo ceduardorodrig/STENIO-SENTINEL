@@ -27,6 +27,7 @@ mod domains; // GB-259
 mod false_alive; // GB-231
 mod fundamental_probe; // GB-232
 mod grant_consulted; // GB-626
+pub mod harness_approvals; // GB-356
 mod hermes_release_tag; // GB-707
 mod kuma; // GB-014 GB-015
 pub mod log_drift; // GB-550
@@ -85,6 +86,7 @@ pub static EXPLANATIONS: &[RuleExplanation] = &[
     false_alive::EXPLAIN,         // GB-231
     fundamental_probe::EXPLAIN,   // GB-232
     grant_consulted::EXPLAIN,     // GB-626
+    harness_approvals::EXPLAIN,   // GB-356
     hermes_release_tag::EXPLAIN,  // GB-707
     kuma::EXPLAIN_LOOPBACK,       // GB-014
     kuma::EXPLAIN_NOTIFY,         // GB-015
@@ -128,6 +130,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         "collector-budget" => collector_budget::run_cli(rest), // GB-202
         "domains" => domains::run_cli(rest),               // GB-259
         "false-alive" => false_alive::run_cli(rest),       // GB-231
+        "harness-approvals" => harness_approvals::run_cli(rest), // GB-356
         "hermes-release-tag" => hermes_release_tag::run_cli(rest), // GB-707
         "kuma" => kuma::run_cli(rest),                     // GB-014 GB-015
         "log-drift" => log_drift::run_cli(rest),           // GB-550
@@ -157,6 +160,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
     all.extend(false_alive::self_test_cases()); // GB-231
     all.extend(fundamental_probe::self_test_cases()); // GB-232
     all.extend(grant_consulted::self_test_cases()); // GB-626
+    all.extend(harness_approvals::self_test_cases()); // GB-356
     all.extend(hermes_release_tag::self_test_cases()); // GB-707
     all.extend(kuma::self_test_cases()); // GB-014 GB-015
     all.extend(log_drift::self_test_cases()); // GB-550
@@ -182,6 +186,7 @@ pub fn self_test_cases() -> Vec<(String, bool)> {
 /// True when `rule` is one of the static lints of this module.
 pub fn is_lint_rule(rule: &str) -> bool {
     LINTS.iter().any(|(id, _)| id.eq_ignore_ascii_case(rule))
+        || rule.eq_ignore_ascii_case(harness_approvals::RULE_ID)
 }
 
 fn violation(
@@ -257,9 +262,9 @@ const LINT_EXTENSIONS: &[&str] = &[
     "rules", "policy", "",
 ];
 
-/// Reads the lintable files under `root` (backups and rollback copies are skipped).
-pub fn collect(root: &Path) -> Vec<SourceFile> {
-    let walker = ignore::WalkBuilder::new(root)
+/// Walks `root` skipping VCS/build/backup directories while keeping hidden config files visible.
+pub(super) fn walk_tree(root: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
         .hidden(false)
         .standard_filters(false)
         .filter_entry(|e| {
@@ -268,9 +273,13 @@ pub fn collect(root: &Path) -> Vec<SourceFile> {
                     .to_str()
                     .is_some_and(|n| SKIP_DIRS.contains(&n)))
         })
-        .build();
+        .build()
+}
+
+/// Reads the lintable files under `root` (backups and rollback copies are skipped).
+pub fn collect(root: &Path) -> Vec<SourceFile> {
     let mut out = Vec::new();
-    for entry in walker.flatten() {
+    for entry in walk_tree(root).flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -390,6 +399,9 @@ pub fn audit(root: &Path, only: Option<&str>) -> (Vec<String>, Vec<Violation>) {
         }
     }
     let mut found = lint_files(&files, only);
+    if only.is_none_or(|o| o.eq_ignore_ascii_case(harness_approvals::RULE_ID)) {
+        found.extend(harness_approvals::audit_tree(root));
+    }
     if only.is_none() {
         grade_aggregate(&mut found);
     }
@@ -412,11 +424,17 @@ fn lint_cli(args: &[String]) -> i32 {
         return 2;
     }
     let files = collect(&root);
-    if files.is_empty() {
+    let check_harness = only
+        .as_deref()
+        .is_none_or(|o| o.eq_ignore_ascii_case(harness_approvals::RULE_ID));
+    let mut found = lint_files(&files, only.as_deref());
+    if check_harness {
+        found.extend(harness_approvals::audit_tree(&root));
+    }
+    if files.is_empty() && found.is_empty() && !check_harness {
         eprintln!("nothing to lint under {}", root.display());
         return 2;
     }
-    let found = lint_files(&files, only.as_deref());
     for v in &found {
         println!(
             "{} {} {}:{} {}",

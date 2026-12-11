@@ -5,7 +5,7 @@
 
 mod broker;
 mod net;
-mod plan;
+pub(crate) mod plan;
 mod probe;
 mod proxy;
 mod publish;
