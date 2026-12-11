@@ -94,37 +94,31 @@ pub fn discover(row: &str, root: Option<&Path>) -> HubResult<Option<RowSpec>> {
             None => return Ok(None),
         },
     };
-    for queue in crate::backlog::queue_index::present_queues(&root) {
-        let Ok(text) = fs::read_to_string(queue.active()) else {
-            continue;
-        };
-        let Some(line) = crate::backlog::queue_index::row_line(&text, &id) else {
-            continue;
-        };
-        let Some(token) = marker(line) else {
-            continue;
-        };
-        let recorded = if token.is_empty() {
-            format!("specs/{id}.md")
+    let Some((queue, line)) = crate::backlog::queue_index::find_row(&root, &id) else {
+        return Ok(None);
+    };
+    let Some(token) = marker(&line) else {
+        return Ok(None);
+    };
+    let recorded = if token.is_empty() {
+        format!("specs/{id}.md")
+    } else {
+        token
+    };
+    let spec_path = {
+        let path = Path::new(&recorded);
+        if path.is_absolute() {
+            path.to_path_buf()
         } else {
-            token
-        };
-        let spec_path = {
-            let path = Path::new(&recorded);
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                queue.dir.join(path)
-            }
-        };
-        return Ok(Some(RowSpec {
-            row: id,
-            queue_root: root,
-            spec_path,
-            recorded,
-        }));
-    }
-    Ok(None)
+            queue.dir.join(path)
+        }
+    };
+    Ok(Some(RowSpec {
+        row: id,
+        queue_root: root,
+        spec_path,
+        recorded,
+    }))
 }
 
 /// Builds the event payload of a draft or an approval from the file on this machine. The ledger

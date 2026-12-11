@@ -70,13 +70,39 @@ pub fn is_linked(prefix: &str) -> bool {
 }
 
 /// The table line of `id` in a queue file (the row whose first cell is the id).
+/// Matches both exact and canonical zero-padded spellings (e.g. `GB-2` and `GB-002`).
 pub fn row_line<'a>(text: &'a str, id: &str) -> Option<&'a str> {
+    let want = super::ids::canonical(id).ok();
     let (prefix, _) = id.split_once('-')?;
     let prefix = format!("{prefix}-");
     text.lines().find(|line| {
         super::split_row(line)
             .first()
             .and_then(|cell| super::extract_id(cell, &prefix))
-            .is_some_and(|found| found == id)
+            .is_some_and(|found| {
+                found == id
+                    || want
+                        .as_deref()
+                        .is_some_and(|w| super::ids::canonical(&found).ok().as_deref() == Some(w))
+            })
     })
+}
+
+/// The Item cell (second column) of a markdown backlog row, if present.
+pub fn item_cell(line: &str) -> Option<String> {
+    super::split_row(line).into_iter().nth(1)
+}
+
+/// Finds the active backlog row for `id` across every declared queue present under `root`.
+/// Returns the queue that holds it and the raw table line.
+pub fn find_row(root: &Path, id: &str) -> Option<(QueueFiles, String)> {
+    for queue in present_queues(root) {
+        let Ok(text) = std::fs::read_to_string(queue.active()) else {
+            continue;
+        };
+        if let Some(line) = row_line(&text, id) {
+            return Some((queue, line.to_string()));
+        }
+    }
+    None
 }
