@@ -13,6 +13,7 @@
 //! after a fleet audit shows a false-positive rate of zero.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -133,6 +134,14 @@ pub fn detect_ast_duplication(
     files: &[(String, Vec<AstUnit>)],
     min_tokens: usize,
 ) -> Vec<Violation> {
+    detect_ast_duplication_in(files, min_tokens, None)
+}
+
+pub(crate) fn detect_ast_duplication_in(
+    files: &[(String, Vec<AstUnit>)],
+    min_tokens: usize,
+    scan_root: Option<&Path>,
+) -> Vec<Violation> {
     let mut by_hash: HashMap<u64, Vec<(&str, &AstUnit)>> = HashMap::new();
     for (path, units) in files {
         for u in units {
@@ -148,8 +157,13 @@ pub fn detect_ast_duplication(
             continue;
         }
         let (p1, u1) = occ[0];
-        // Report a single finding per hash, against the first *different* file.
-        let Some((p2, u2)) = occ.iter().find(|(p, _)| *p != p1) else {
+        // Report a single finding per hash, against the first *different* non-mirror file.
+        let Some((p2, u2)) = occ.iter().find(|(p, _)| {
+            *p != p1
+                && !scan_root.is_some_and(|root| {
+                    crate::dry::is_nested_checkout_mirror(root, Path::new(p1), Path::new(*p))
+                })
+        }) else {
             continue;
         };
         violations.push(Violation {
