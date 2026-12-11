@@ -392,6 +392,14 @@ struct Args {
 
     #[arg(
         long,
+        requires = "backlog",
+        conflicts_with_all = ["search", "fix"],
+        help = "With --backlog: count open and archived rows by priority and state, per queue and in total, and list the critical and unclassified rows (read only)"
+    )]
+    summary: bool,
+
+    #[arg(
+        long,
         help = "Search the backlog queue and the archive for a term (find recurrences); implies --backlog"
     )]
     search: Option<String>,
@@ -2728,6 +2736,16 @@ pub fn run() -> Result<()> {
         );
         for m in &manual {
             println!("  manual: {m}");
+        }
+        return Ok(());
+    }
+    if args.summary {
+        match backlog::summary::report(&args.path) {
+            Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
