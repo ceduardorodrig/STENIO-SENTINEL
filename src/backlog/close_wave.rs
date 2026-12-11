@@ -236,7 +236,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
     let mut open: Vec<CloseItem> = Vec::new();
     let mut proofs: BTreeMap<String, Value> = BTreeMap::new();
     let mut states: BTreeMap<String, String> = BTreeMap::new();
-    let judged = match receipt::judge_rows(&ids) {
+    let judged = match receipt::judge_rows(Some(&root), &ids) {
         Ok(judged) => judged,
         Err(e) => {
             eprintln!("{e}");

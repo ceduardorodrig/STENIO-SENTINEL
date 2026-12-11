@@ -804,3 +804,127 @@ fn an_unclosed_hand_back_shows_up_in_the_status_report() -> Fallible {
     assert!(!still, "{after}");
     Ok(())
 }
+
+/// GB-441: a row bound to a repository and a declared command refuses receipts from another repo
+/// or an undeclared command (`-- true`), and catches both stat-cache hidden edits (`stale_receipt`)
+/// and assume-unchanged checkouts (`hidden_changes`) on anchored receipts.
+#[test]
+fn a_row_bound_to_repo_and_command_refuses_wrong_repo_true_and_hidden_edits() -> Fallible {
+    let f = Fixture::new("gb441-binding")?;
+    let backlog = f.vault().join("governance/backlog.md");
+    let text = fs::read_to_string(&backlog)?.replace(
+        "fixture item 1",
+        "fixture item 1. Repo ceduardorodrig/STENIO-SENTINEL, receipt_cmd=`sh -c \"exit 0\"`",
+    );
+    fs::write(&backlog, text)?;
+    let w = f.join("claude")?;
+    f.claim(&w, "row:GB-001")?;
+    let dir = checkout(&f)?;
+    let tree = dir.to_str().ok_or("path")?;
+
+    // 1. No origin remote -> refused with wrong_repo.
+    let (code, refused) = receipt_of(&f, &w, "GB-001", tree, &[], &["sh", "-c", "exit 0"])?;
+    assert_eq!(
+        (code, refused["code"].as_str()),
+        (Some(1), Some("wrong_repo"))
+    );
+
+    // 2. Wrong origin -> refused with wrong_repo.
+    git(
+        &dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/other/repo.git",
+        ],
+    )?;
+    let (code, refused) = receipt_of(&f, &w, "GB-001", tree, &[], &["sh", "-c", "exit 0"])?;
+    assert_eq!(
+        (code, refused["code"].as_str()),
+        (Some(1), Some("wrong_repo"))
+    );
+
+    // 3. Correct origin, but `-- true` -> refused with wrong_command.
+    git(
+        &dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/ceduardorodrig/STENIO-SENTINEL.git",
+        ],
+    )?;
+    let (code, refused) = receipt_of(&f, &w, "GB-001", tree, &[], &["true"])?;
+    assert_eq!(
+        (code, refused["code"].as_str()),
+        (Some(1), Some("wrong_command"))
+    );
+
+    // 4. Correct origin + exact declared command -> anchored receipt passes closable and close.
+    let file = dir.join("a.txt");
+    let touch = || -> Fallible {
+        let out = Command::new("touch")
+            .args(["-d", "2001-02-03 04:05:06"])
+            .arg(&file)
+            .output()?;
+        assert!(out.status.success(), "touch failed");
+        Ok(())
+    };
+    touch()?;
+    git(&dir, &["update-index", "--refresh"])?;
+    let (code, green) = receipt_of(&f, &w, "GB-001", tree, &[], &["sh", "-c", "exit 0"])?;
+    assert_eq!(code, Some(0), "{green}");
+    assert_eq!(green["anchored"], json!(true), "{green}");
+    assert_eq!(
+        green["repo"],
+        json!("ceduardorodrig/stenio-sentinel"),
+        "{green}"
+    );
+    f.ok(&["closable", "--row", "GB-001"])?;
+    assert!(close(&f)?.0, "bound receipt must allow dry-run close");
+
+    // 5. Stat-cache hidden edit (same size + restored mtime) -> stale_receipt naming a.txt.
+    fs::write(&file, "two\n")?;
+    touch()?;
+    let refused = f.refused(&["closable", "--row", "GB-001"], "stale_receipt")?;
+    assert_eq!(refused["changed"], json!(["a.txt"]), "{refused}");
+    let (closed, why) = close(&f)?;
+    assert!(!closed && why.contains("stale_receipt"), "{why}");
+
+    // Restore original bytes -> passes again.
+    fs::write(&file, "one\n")?;
+    touch()?;
+    f.ok(&["closable", "--row", "GB-001"])?;
+
+    // 6. Changing origin after recording -> wrong_repo on closable and backlog close.
+    git(
+        &dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/other/repo.git",
+        ],
+    )?;
+    f.refused(&["closable", "--row", "GB-001"], "wrong_repo")?;
+    let (closed, why) = close(&f)?;
+    assert!(!closed && why.contains("wrong_repo"), "{why}");
+    git(
+        &dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/ceduardorodrig/STENIO-SENTINEL.git",
+        ],
+    )?;
+
+    // 7. assume-unchanged hidden edit -> hidden_changes.
+    git(&dir, &["update-index", "--assume-unchanged", "a.txt"])?;
+    fs::write(&file, "two\n")?;
+    f.refused(&["closable", "--row", "GB-001"], "hidden_changes")?;
+    let (closed, why) = close(&f)?;
+    assert!(!closed && why.contains("hidden_changes"), "{why}");
+    Ok(())
+}

@@ -216,6 +216,8 @@ pub struct ReceiptArgs {
         help = "Directory the command runs in (default: --tree), e.g. the repo root"
     )]
     cwd: Option<PathBuf>,
+    #[arg(long, help = "Vault or repository root (default: discovered)")]
+    path: Option<PathBuf>,
     #[arg(last = true)]
     command: Vec<String>,
 }
@@ -438,6 +440,8 @@ enum Cmd {
     Closable {
         #[arg(long)]
         row: String,
+        #[arg(long, help = "Vault or repository root (default: discovered)")]
+        path: Option<PathBuf>,
     },
     /// Merge a pull request after the engine verified it; the only merge path for agents
     Merge {
@@ -751,6 +755,7 @@ fn record_receipt(
                             ci_run: a.ci_run.clone(),
                             paths: a.paths.clone(),
                             cwd: a.cwd.clone(),
+                            queue_root: a.path.clone(),
                         },
                     },
                 );
@@ -776,6 +781,7 @@ fn record_receipt(
                         ci_run: a.ci_run.clone(),
                         paths: a.paths.clone(),
                         cwd: a.cwd.clone(),
+                        queue_root: a.path.clone(),
                     },
                 },
             )
@@ -825,7 +831,7 @@ fn record_reuse(
         .tree
         .as_deref()
         .ok_or_else(|| HubError::Usage("--tree is required with --reuse".into()))?;
-    receipt::reuse(book, worker, row, tree, cited)
+    receipt::reuse(book, worker, row, tree, cited, a.path.as_deref())
 }
 
 /// Commands the dispatcher decides before it opens a ledger; neither executor may answer them.
@@ -1143,7 +1149,9 @@ fn execute_remote(server: &remote::Remote, command: Cmd) -> HubResult<Value> {
         }
         Cmd::Receipt(a) => record_receipt(&mut receipt::Ledger::Served(server), &a.who.id()?, &a),
         Cmd::Spec { command } => spec_remote(send, command),
-        Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Served(server), &row),
+        Cmd::Closable { row, path } => {
+            receipt::closable(&mut receipt::Ledger::Served(server), &row, path.as_deref())
+        }
         Cmd::WaveReport { .. } => Err(HubError::Usage(
             "wave-report reads the local ledger: run it where $STENIO_HUB_DB lives".to_string(),
         )),
@@ -1469,7 +1477,11 @@ fn execute_local(command: Cmd) -> HubResult<Value> {
                 spec::state(&mut open()?, &target.row, target.path.as_deref())
             }
         },
-        Cmd::Closable { row } => receipt::closable(&mut receipt::Ledger::Local(&mut open()?), &row),
+        Cmd::Closable { row, path } => receipt::closable(
+            &mut receipt::Ledger::Local(&mut open()?),
+            &row,
+            path.as_deref(),
+        ),
         Cmd::WaveReport { .. } => Err(HubError::Usage(
             "wave-report is handled before the ledger choice".to_string(),
         )),

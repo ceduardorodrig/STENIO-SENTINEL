@@ -213,7 +213,7 @@ fn receipt_state(conn: &Connection, row: &str) -> HubResult<String> {
     let Some(found) = receipt::latest(conn, &name)? else {
         return Ok("no_receipt".to_string());
     };
-    match receipt::judge(&found) {
+    match receipt::judge_row(row, &found) {
         Ok(()) => Ok("valid".to_string()),
         Err(e) => Ok(e.code().to_string()),
     }
