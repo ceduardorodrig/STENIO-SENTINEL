@@ -36,6 +36,7 @@ pub const SUBCOMMANDS: &[&str] = &[
 const BACKLOG: &str = "Read the queues of the vault.
 
 Usage: stenio backlog [--path <vault>] [--search <term>]
+       stenio backlog --summary [--path <vault>]
        stenio backlog --next-id <HB|SB|MB|GB>
        stenio backlog close <ids> --note <proof> [--state resolved|discarded] [--dry-run]
        stenio backlog note <id> --note <text> [--date D] [--dry-run]

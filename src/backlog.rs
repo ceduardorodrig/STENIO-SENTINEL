@@ -71,6 +71,7 @@ pub mod queue_index;
 pub mod reopen;
 pub mod repair_text;
 pub mod set_state;
+pub mod summary;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
