@@ -12,6 +12,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  size:
+    name: Change Size Limit
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Owner, 2026-12-11: the engine grew 46% in a week. A change too big to review is split.
+      - name: At most 800 added lines under src/
+        env:
+          BASE: ${{ github.base_ref }}
+        run: ./scripts/pr-size-limit.sh "origin/$BASE" 800
+
   verify:
     name: Build, Audit & Synthetic Self-Tests
     runs-on: ubuntu-latest
