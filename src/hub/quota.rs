@@ -192,6 +192,7 @@ pub fn gate(
     policy: &QuotaPolicy,
     who: &Worker,
     declared: Option<&str>,
+    configured: bool,
 ) -> HubResult<()> {
     let now = now_ms();
     if owner_override(conn, &who.account, now)?.is_some() {
@@ -205,18 +206,29 @@ pub fn gate(
     }
     // A worker is judged by the account it names and by the one its harness is declared to use,
     // so a new account label does not leave an exhausted one behind.
-    let current: Vec<Sample> = samples(conn)?
+    let known: Vec<Sample> = samples(conn)?
         .into_iter()
-        .filter(|s| judged.contains(&s.account) && s.confidence(policy, now) != "unknown")
+        .filter(|s| s.confidence(policy, now) != "unknown")
         .collect();
-    // A stale high reading still blocks: usage does not fall before the window resets.
-    let over: Vec<&Sample> = current
+    let current: Vec<&Sample> = known
         .iter()
-        .filter(|s| {
-            s.used_pct
-                .is_some_and(|u| u >= policy.limits(&s.account, &s.window).0)
-        })
+        .filter(|s| judged.contains(&s.account))
         .collect();
+    // A stale high reading still blocks: usage does not fall before the window resets. An
+    // account the configuration does not declare is only a label the caller typed, so it is
+    // also held by every exhausted account the owner has not lifted.
+    let mut over: Vec<&Sample> = Vec::new();
+    for s in &known {
+        let exhausted = s
+            .used_pct
+            .is_some_and(|u| u >= policy.limits(&s.account, &s.window).0);
+        if exhausted
+            && (judged.contains(&s.account)
+                || (!configured && owner_override(conn, &s.account, now)?.is_none()))
+        {
+            over.push(s);
+        }
+    }
     if let Some(first) = over.first() {
         let worst = first.used_pct.unwrap_or_default();
         let (stop, _) = policy.limits(&first.account, &first.window);
@@ -359,8 +371,43 @@ pub fn show(conn: &Connection, policy: &QuotaPolicy) -> HubResult<Vec<Value>> {
     Ok(out)
 }
 
-/// Stores the windows of one account, replacing what was known about it.
-pub fn put(store: &mut Store, account: &str, source: &str, windows: &[Window]) -> HubResult<Value> {
+/// The stored reading of one window.
+struct Held {
+    used_pct: f64,
+    resets_at: Option<i64>,
+    observed_at: i64,
+    source: String,
+}
+
+fn held(conn: &Connection, account: &str, window: &str) -> HubResult<Option<Held>> {
+    Ok(conn
+        .query_row(
+            "SELECT used_pct, resets_at, observed_at, source FROM quota \
+             WHERE account = ?1 AND window = ?2 AND used_pct IS NOT NULL",
+            params![account, window],
+            |r| {
+                Ok(Held {
+                    used_pct: r.get(0)?,
+                    resets_at: r.get(1)?,
+                    observed_at: r.get(2)?,
+                    source: r.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Stores the windows of one account that a push names. A push never lowers an unexpired
+/// reading: one with a reset time holds until that time, whatever reset time the push claims.
+/// One without holds while it is fresh, and afterwards only the reporter of it (the source,
+/// which a server prefixes with the client's name) may lower it.
+pub fn put(
+    store: &mut Store,
+    policy: &QuotaPolicy,
+    account: &str,
+    source: &str,
+    windows: &[Window],
+) -> HubResult<Value> {
     if windows.is_empty() {
         return Err(HubError::Usage("no quota window to store".to_string()));
     }
@@ -380,22 +427,26 @@ pub fn put(store: &mut Store, account: &str, source: &str, windows: &[Window]) -
             params![account, NO_WINDOW],
         )?;
         for w in windows {
-            // Usage does not fall inside one window: a later push of the same window instance
-            // keeps the higher reading.
-            let held: Option<f64> = tx
-                .query_row(
-                    "SELECT used_pct FROM quota WHERE account = ?1 AND window = ?2 \
-                     AND resets_at = ?3 AND resets_at > ?4",
-                    params![account, w.window, w.resets_at, now],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            let used = held.map_or(w.used_pct, |h| h.max(w.used_pct));
+            let fresh_ms = (policy.fresh_secs as i64).saturating_mul(1000);
+            let kept = held(tx, account, &w.window)?.filter(|h| match h.resets_at {
+                Some(reset) => reset > now,
+                None => now - h.observed_at <= fresh_ms || h.source != source,
+            });
+            let (resets_at, from) = match &kept {
+                // The stored row stays as it is, so its age keeps counting.
+                Some(h) if w.used_pct < h.used_pct => continue,
+                // An equal or higher push may postpone the reset, never bring it closer, and
+                // does not take over a reading that has none.
+                Some(h) => match h.resets_at {
+                    Some(reset) => (Some(reset.max(w.resets_at.unwrap_or(reset))), source),
+                    None => (None, h.source.as_str()),
+                },
+                None => (w.resets_at, source),
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO quota(account, window, used_pct, resets_at, \
                  observed_at, source, reason) VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-                params![account, w.window, used, w.resets_at, now, source],
+                params![account, w.window, w.used_pct, resets_at, now, from],
             )?;
         }
         let listed: Vec<Value> = windows
@@ -520,7 +571,7 @@ fn read_into(store: &mut Store, policy: &QuotaPolicy, source: &QuotaSource) -> H
                 tx.execute("DELETE FROM quota WHERE account = ?1", [&source.account])?;
                 Ok(())
             })?;
-            put(store, &source.account, &label, &windows)?;
+            put(store, policy, &source.account, &label, &windows)?;
             Ok(format!("{} window(s)", windows.len()))
         }
         Err(reason) => {
@@ -587,6 +638,48 @@ pub fn refresh_stale(store: &mut Store, policy: &QuotaPolicy, account: &str) -> 
 }
 
 #[cfg(test)]
+mod reporter_tests {
+    use super::*;
+    use crate::hub::config::Config;
+
+    #[test]
+    fn only_its_reporter_lowers_a_stale_reading_without_a_reset() -> HubResult<()> {
+        let dir = std::env::temp_dir().join(format!("stenio-reporter-{}", std::process::id()));
+        let result = (|| {
+            let policy = Config::embedded()?.quota;
+            let mut store = Store::open(&dir.join("hub.db"))?;
+            let mut push = |source: &str, used: f64, age: bool| -> HubResult<f64> {
+                if age {
+                    store.write(|tx| {
+                        tx.execute("UPDATE quota SET observed_at = 0", [])?;
+                        Ok(())
+                    })?;
+                }
+                let window = Window {
+                    window: "w".to_string(),
+                    used_pct: used,
+                    resets_at: None,
+                };
+                put(&mut store, &policy, "a", source, &[window])?;
+                let now = store.read(|c| held(c, "a", "w"))?;
+                Ok(now.map_or(-1.0, |h| h.used_pct))
+            };
+            assert_eq!(push("one: s", 100.0, false)?, 100.0);
+            // Fresh: nobody lowers it, not even its reporter.
+            assert_eq!(push("one: s", 1.0, false)?, 100.0);
+            // Stale: another client neither lowers it nor takes it over.
+            assert_eq!(push("two: s", 0.0, true)?, 100.0);
+            assert_eq!(push("two: s", 100.0, false)?, 100.0);
+            assert_eq!(push("two: s", 0.0, true)?, 100.0);
+            assert_eq!(push("one: s", 3.0, true)?, 3.0);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+}
+
+#[cfg(test)]
 mod override_tests {
     use super::*;
     use crate::hub::config::Config;
@@ -613,7 +706,7 @@ mod override_tests {
                 used_pct: 91.0,
                 resets_at: None,
             };
-            put(&mut store, "t", "test", &[window])?;
+            put(&mut store, &cfg.quota, "t", "test", &[window])?;
             let request = ClaimRequest {
                 worker,
                 resources: vec!["row:GB-001".to_string()],

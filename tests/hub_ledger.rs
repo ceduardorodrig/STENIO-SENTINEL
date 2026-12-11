@@ -570,9 +570,9 @@ fn a9_quota_gates_new_claims() -> Fallible {
     assert_eq!(resume.timestamp(), resets + 120);
     // A lock claim is finishing work, not new work.
     f.claim(&w1, "backlog:GB:write")?;
-    // A lower reading is believed only for a new window.
+    // A push that claims a later window does not lower the reading while this one is open.
     let next_window = (resets + 600).to_string();
-    f.ok(&[
+    let lower = [
         "quota",
         "put",
         "--account",
@@ -583,7 +583,14 @@ fn a9_quota_gates_new_claims() -> Fallible {
         "50",
         "--resets-at",
         &next_window,
-    ])?;
+    ];
+    f.ok(&lower)?;
+    f.refused(&["claim", "--worker", &w1, "row:GB-001"], "quota")?;
+    // A lower reading is believed once the held window has reset.
+    let db = rusqlite::Connection::open(f.root.join("state/hub.db"))?;
+    assert_eq!(db.execute("UPDATE quota SET resets_at = 1", [])?, 1);
+    drop(db);
+    f.ok(&lower)?;
     f.claim(&w1, "row:GB-001")?;
 
     // No sample: one working worker per account.

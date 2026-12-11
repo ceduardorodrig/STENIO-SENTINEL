@@ -131,7 +131,7 @@ fn run(label: &str, case: &Case) -> Result<Seen, String> {
                 used_pct: used,
                 resets_at: None,
             };
-            crate::hub::quota::put(&mut store, "acme", "self-test", &[window])
+            crate::hub::quota::put(&mut store, &cfg.quota, "acme", "self-test", &[window])
                 .map_err(|e| e.to_string())?;
         }
     }

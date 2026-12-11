@@ -664,7 +664,7 @@ pub fn dispatch_with_trust(
             let window = sample_window(&args)
                 .filter(|w| (0.0..=100.0).contains(&w.used_pct))
                 .ok_or_else(|| HubError::Usage("give a window and used_pct 0..100".into()))?;
-            return quota::put(&mut store, &account, &source, &[window]);
+            return quota::put(&mut store, &cfg.quota, &account, &source, &[window]);
         }
         "run_start" => {
             let slots = args
