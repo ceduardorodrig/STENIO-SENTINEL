@@ -12,6 +12,7 @@ pub const IPC: &str = "/stenio/ipc";
 pub const PROXY_ADDR: &str = "127.0.0.1:3128";
 const WALK_LIMIT: usize = 200_000;
 
+#[derive(Clone, Copy)]
 pub struct Profile {
     pub name: &'static str,
     /// Program trees under the home directory, mounted read-only.
@@ -23,6 +24,9 @@ pub struct Profile {
     /// Directories kept between runs in a private home of this harness (its login and sessions),
     /// never those of the host.
     pub persist: &'static [&'static str],
+    /// What a second run needs of the persistent directories while the first one holds them.
+    /// Without it only one run at a time uses them.
+    pub login: Option<Login>,
     /// Where the harness reads the permission settings the owner declared for sandboxed runs.
     pub settings: Option<&'static str>,
     /// The file the harness reads as standing instructions: a pointer to the guide goes there.
@@ -36,11 +40,21 @@ pub struct Profile {
     pub refreshed_credentials: &'static [&'static str],
 }
 
+/// Files directly inside a persisted directory, named below the home directory.
+#[derive(Clone, Copy)]
+pub struct Login {
+    /// The credential: copied into a concurrent run, and copied back if that run refreshed it.
+    pub token: &'static str,
+    /// What identifies the installation: copied into a concurrent run, never back.
+    pub identity: &'static [&'static str],
+}
+
 pub const PROFILES: &[Profile] = &[
     Profile {
         name: "none",
         instructions: None,
         persist: &[],
+        login: None,
         settings: None,
         scratch: &[],
         skills: None,
@@ -53,6 +67,7 @@ pub const PROFILES: &[Profile] = &[
         name: "opencode",
         instructions: Some(".config/opencode/AGENTS.md"),
         persist: &[],
+        login: None,
         settings: Some(".config/opencode/opencode.json"),
         scratch: &[],
         skills: Some(".config/opencode"),
@@ -65,6 +80,7 @@ pub const PROFILES: &[Profile] = &[
         name: "claude-code",
         instructions: Some(".claude/CLAUDE.md"),
         persist: &[],
+        login: None,
         settings: Some(".claude/settings.json"),
         scratch: &[],
         skills: Some(".claude"),
@@ -77,6 +93,14 @@ pub const PROFILES: &[Profile] = &[
         name: "antigravity",
         instructions: Some(".gemini/GEMINI.md"),
         persist: &[".gemini/antigravity-cli"],
+        login: Some(Login {
+            token: ".gemini/antigravity-cli/antigravity-oauth-token",
+            identity: &[
+                ".gemini/antigravity-cli/installation_id",
+                ".gemini/antigravity-cli/jetski_state.pbtxt",
+                ".gemini/antigravity-cli/settings.json",
+            ],
+        }),
         settings: Some(".gemini/antigravity-cli/settings.json"),
         scratch: &[],
         skills: Some(".gemini/config"),
@@ -89,6 +113,7 @@ pub const PROFILES: &[Profile] = &[
         name: "hermes",
         instructions: Some(".hermes/SOUL.md"),
         persist: &[],
+        login: None,
         settings: Some(".hermes/config.yaml"),
         scratch: &[".hermes/installs"],
         skills: Some(".hermes"),
