@@ -385,6 +385,13 @@ impl Config {
         }
     }
 
+    /// Whether the configuration names `account`. A label only a caller names is not one.
+    pub fn declares_account(&self, account: &str) -> bool {
+        self.accounts.values().any(|a| a == account)
+            || self.quota.source.iter().any(|s| s.account == account)
+            || self.quota.limit.iter().any(|l| l.account == account)
+    }
+
     pub fn account_of(&self, harness: &str) -> String {
         self.accounts
             .get(harness)

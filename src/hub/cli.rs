@@ -667,10 +667,11 @@ fn put_quota(
     resets_at: Option<String>,
     from: Option<String>,
 ) -> HubResult<Value> {
+    let policy = config::Config::load()?.quota;
     if let Some(source) = from {
         let input = read_stdin()?;
         return match quota::parse_statusline(&input) {
-            Ok(windows) => quota::put(&mut open()?, account, &source, &windows),
+            Ok(windows) => quota::put(&mut open()?, &policy, account, &source, &windows),
             Err(reason) => {
                 quota::put_unknown(&mut open()?, account, &source, &reason)?;
                 Ok(json!({"ok": true, "account": account, "unknown": reason}))
@@ -690,7 +691,7 @@ fn put_quota(
         used_pct,
         resets_at: resets_at.as_deref().map(parse_instant).transpose()?,
     };
-    quota::put(&mut open()?, account, "put", &[sample])
+    quota::put(&mut open()?, &policy, account, "put", &[sample])
 }
 
 /// The two receipt stages: a replay proof of a tree, or a blind review of a pull request diff.

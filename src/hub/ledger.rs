@@ -815,7 +815,8 @@ fn claim_once(store: &mut Store, cfg: &Config, request: &ClaimRequest) -> HubRes
         let run = resolve_run(tx, &who, request.run.as_deref(), &wanted)?;
         if wanted.iter().any(Resource::starts_work) {
             let declared = cfg.accounts.get(&who.harness).map(String::as_str);
-            quota::gate(tx, &cfg.quota, &who, declared)?;
+            let configured = cfg.declares_account(&who.account);
+            quota::gate(tx, &cfg.quota, &who, declared, configured)?;
         }
         // The slots of the only open run still bound the fleet, even for a claim outside it.
         let bounding = match &run {

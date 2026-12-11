@@ -37,7 +37,7 @@ fn joined(store: &mut Store, cfg: &Config, harness: &str) -> HubResult<String> {
         used_pct: 1.0,
         resets_at: None,
     };
-    quota::put(store, &account, "self-test", &[window])?;
+    quota::put(store, &cfg.quota, &account, "self-test", &[window])?;
     Ok(out["worker"].as_str().unwrap_or_default().to_string())
 }
 

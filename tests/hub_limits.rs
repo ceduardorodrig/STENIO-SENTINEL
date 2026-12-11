@@ -345,6 +345,77 @@ fn a_new_account_label_does_not_leave_the_declared_account() -> Fallible {
 }
 
 #[test]
+fn an_account_the_configuration_does_not_name_does_not_escape_exhaustion() -> Fallible {
+    let f = Fixture::new("invented", &shipped())?;
+    f.ok(&[
+        "quota",
+        "put",
+        "--account",
+        "a",
+        "--window",
+        "w",
+        "--used",
+        "100",
+    ])?;
+    let invented: [&[&str]; 3] = [
+        &["--harness", "claude-code", "--account", "b"],
+        &["--harness", "newname", "--account", "c"],
+        &["--harness", "newname"],
+    ];
+    for who in invented {
+        let out = f.ok(&[&["join"], who].concat())?;
+        let w = out["worker"].as_str().ok_or("no worker")?;
+        f.refused(&["claim", "--worker", w, "row:GB-001"], "quota")?;
+    }
+    // A declared account with room of its own still works.
+    let out = f.ok(&["join", "--harness", "hermes"])?;
+    let w = out["worker"].as_str().ok_or("no worker")?;
+    f.ok(&["claim", "--worker", w, "row:GB-001"])?;
+    Ok(())
+}
+
+#[test]
+fn another_reset_time_does_not_lower_an_unexpired_reading() -> Fallible {
+    let f = Fixture::new("reset", &shipped())?;
+    let w = f.join()?;
+    let now = chrono::Utc::now().timestamp();
+    let held = now + 3600;
+    let put = |used: &str, reset: Option<i64>| -> Fallible {
+        let reset = reset.map(|r| r.to_string());
+        let mut args = vec![
+            "quota",
+            "put",
+            "--account",
+            "a",
+            "--window",
+            "w",
+            "--used",
+            used,
+        ];
+        if let Some(reset) = &reset {
+            args.extend(["--resets-at", reset.as_str()]);
+        }
+        f.ok(&args)?;
+        Ok(())
+    };
+    put("100", Some(held))?;
+    for reset in [Some(held + 60), Some(now - 60), None] {
+        put("1", reset)?;
+        f.refused(&["claim", "--worker", &w, "row:GB-001"], "quota")?;
+    }
+    // An equal reading cannot bring the reset closer and so let the window expire early.
+    for reset in [Some(now - 60), None] {
+        put("100", reset)?;
+        f.refused(&["claim", "--worker", &w, "row:GB-001"], "quota")?;
+    }
+    f.sql(&format!(
+        "UPDATE quota SET reason = NULL WHERE resets_at = {}",
+        held * 1000
+    ))?;
+    Ok(())
+}
+
+#[test]
 fn an_override_written_beside_the_chain_lifts_nothing() -> Fallible {
     let f = Fixture::new("forged", &shipped())?;
     let w = f.join()?;

@@ -34,10 +34,14 @@ resume_margin_secs = 120
 command_timeout_secs = 30
 
 # Quota account of a harness that joins without --account. Unlisted harnesses use their own name.
+# An account named nowhere in this file is refused new work while any account is exhausted.
 # A claim of new work reads the account's source first when no fresh sample exists.
 [accounts]
 claude-code = "anthropic"
 opencode = "opencode-go"
+hermes = "hermes"
+antigravity = "antigravity"
+agy = "antigravity"
 
 # How many attempts a row gets (a lease left to expire or a `failed` hand-back), and how often it
 # may be given up (released without a result, or `blocked`). Over either limit a claim is refused

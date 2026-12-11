@@ -360,6 +360,35 @@ fn a_bound_client_reports_only_its_own_accounts() -> Fallible {
 }
 
 #[test]
+fn another_client_cannot_zero_the_reading_of_an_account() -> Fallible {
+    let f = Fixture::new("zeroed")?;
+    let joined = f.ok(
+        "beta",
+        &["join", "--harness", "claude-code", "--account", "beta"],
+    )?;
+    let beta = joined["worker"].as_str().ok_or("no worker")?.to_string();
+    let put = |client: &str, used: &str| {
+        f.ok(
+            client,
+            &[
+                "quota",
+                "put",
+                "--account",
+                "beta",
+                "--window",
+                "w",
+                "--used",
+                used,
+            ],
+        )
+    };
+    put("beta", "100")?;
+    put("alpha", "0")?;
+    f.refused("beta", &["claim", "--worker", &beta, "row:GB-001"], "quota")?;
+    Ok(())
+}
+
+#[test]
 fn a_client_speaks_only_for_its_own_workers_and_whole_receipts() -> Fallible {
     let f = Fixture::new("believed")?;
     let a = f.join("alpha")?;
