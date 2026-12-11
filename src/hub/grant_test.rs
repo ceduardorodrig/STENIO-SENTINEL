@@ -21,7 +21,7 @@ use super::grant_fixture::{
 use super::server::{self, Client};
 use super::signers::{Proof, SSH_NAMESPACE, Signers, Trust, When};
 use super::store::Store;
-use super::{HubError, HubResult, audit, ledger, now_ms, quota};
+use super::{HubError, HubResult, audit, ledger, merge, now_ms, owner, quota};
 use crate::gate::testing as gate;
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
@@ -595,6 +595,10 @@ fn g2_g15_no_role_and_no_missing_file_restores_the_old_path() -> Outcome {
         "owner_grant_required"
     );
     assert_eq!(
+        refused("dismiss", args(json!({"id": q, "reason": "owner"}))),
+        "owner_grant_required"
+    );
+    assert_eq!(
         refused(
             "attempts_reset",
             args(json!({"row": "GB-001", "reason": "owner"}))
@@ -1107,6 +1111,21 @@ fn the_approval_index_lists_pending_grants() -> Outcome {
 
 const PTY_DIR: &str = "STENIO_TEST_PTY_DIR";
 
+/// A forge nobody can read: the answer tells whether the approval got as far as reading it.
+struct NoForge;
+
+impl merge::Forge for NoForge {
+    fn get(&self, _path: &str) -> Result<Option<Value>, String> {
+        Err("no forge in this test".to_string())
+    }
+    fn raw(&self, _path: &str) -> Result<String, String> {
+        Err("no forge in this test".to_string())
+    }
+    fn merge(&self, _path: &str, _head: &str) -> Result<Value, String> {
+        Err("no forge in this test".to_string())
+    }
+}
+
 /// What runs inside the pseudo terminal that `g1` opens.
 fn inside_the_terminal(dir: &std::path::Path) -> Outcome {
     use std::io::IsTerminal;
@@ -1115,11 +1134,13 @@ fn inside_the_terminal(dir: &std::path::Path) -> Outcome {
     let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir)?);
     let mut store = Store::open(&dir.join("hub.db"))?;
     store.trust = Trust::at(&dir.join("owner-signers.toml"), me);
-    let q: i64 = rusqlite::Connection::open(dir.join("hub.db"))?.query_row(
-        "SELECT MAX(id) FROM questions WHERE state = 'waiting'",
+    // Two waiting questions: the older one is dismissed, the newer one answered.
+    let (older, q): (i64, i64) = rusqlite::Connection::open(dir.join("hub.db"))?.query_row(
+        "SELECT MIN(id), MAX(id) FROM questions WHERE state = 'waiting'",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let pinned = [format!("o/r#1@{}", "a".repeat(40))];
     let outcomes = [
         code(quota::set_override(&mut store, "a", 60, "tty", terminal)),
         code(ledger::reset_attempts(
@@ -1135,6 +1156,16 @@ fn inside_the_terminal(dir: &std::path::Path) -> Outcome {
         )
         .to_string(),
         grant::required(&mut store)?.to_string(),
+        // GB-412: `hub dismiss`, then `hub approve-merge` against a served and a local ledger.
+        code(owner::end_question(&mut store, older, None, "tty")),
+        code(owner::record_from_workstation(&mut store, &pinned, 60)),
+        code(owner::approve(
+            &mut store,
+            &NoForge,
+            &["o/r#2".to_string()],
+            60,
+            |_| terminal,
+        )),
     ];
     std::fs::write(
         dir.join("pty.out"),
@@ -1211,19 +1242,35 @@ fn g1_a_forced_pseudo_terminal_is_refused_once_enforced() -> Outcome {
     let now = now_ms();
     gate::typed(&f.dir.join("gate"), "GATE-DB", now + 10 * MINUTE, now)?;
     ask(&f, &mut store)?;
+    ask(&f, &mut store)?;
     f.enroll(false, "")?;
+    // `unreadable` is the forge of this test: the terminal approval got past the owner check.
     assert_eq!(
         in_a_pseudo_terminal(&f.dir)?,
-        "true ok ok ok true false",
-        "today a pseudo terminal counts as the owner"
+        "true ok ok ok true false ok ok unreadable",
+        "without enforcement a pseudo terminal counts as the owner"
     );
     ask(&f, &mut store)?;
+    ask(&f, &mut store)?;
     f.enroll(true, "")?;
+    let before = owner_state(&f)?;
     assert_eq!(
         in_a_pseudo_terminal(&f.dir)?,
-        "true owner_grant_required owner_grant_required owner_grant_required false true"
+        "true owner_grant_required owner_grant_required owner_grant_required false true \
+         owner_grant_required owner_grant_required owner_grant_required"
     );
+    assert_eq!(owner_state(&f)?, before, "a refused act changes nothing");
     Ok(())
+}
+
+/// What the owner acts write: waiting questions, and the number of recorded events.
+fn owner_state(f: &Fixture) -> Result<(i64, i64), rusqlite::Error> {
+    rusqlite::Connection::open(f.db())?.query_row(
+        "SELECT (SELECT COUNT(*) FROM questions WHERE state = 'waiting'), \
+         (SELECT COUNT(*) FROM events)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
 }
 
 /// GB-735: a pending approval is re-announced once before expiry, never twice, and never after
