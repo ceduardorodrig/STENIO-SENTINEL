@@ -1,0 +1,36 @@
+# Copy to ~/.config/stenio/agent-clutter.toml (owner file: the gate keeps agents from editing it).
+# Report-only: `stenio hostops agent-clutter` never blocks and never deletes anything.
+
+# Scratch root where agent temporaries belong (entries inside are never reported).
+scratch_root = "/data/agent-scratch"
+
+# Directories to scan for agent temporaries (clones, build output, task folders).
+scan_roots = [
+  "/data",
+  "~/.cache",
+]
+
+# Home directory checked for loose *.sh files (depth 1 only).
+home_dir = "~"
+
+# Declared project repositories (never reported as stray clones, nor their inner target/).
+declared_repos = [
+  "/data/projects/my-repo",
+]
+
+# Folders (or loose scripts) accepted once by the owner so they are never reported again.
+# You can also run: `stenio hostops agent-clutter accept <path>`
+accepted = []
+
+# File storing paths accepted via `stenio hostops agent-clutter accept <path>` (one per line).
+accepted_file = "~/.config/stenio/agent-clutter-accepted.txt"
+
+# Folders expected to be btrfs subvolumes (excluded from parent snapshots).
+# Reported if recreated as a plain directory on a btrfs filesystem.
+btrfs_excluded = [
+  "/data/agent-scratch",
+  "~/.cache/stenio-run",
+]
+
+# Maximum directory depth scanned inside each scan root (default: 3).
+max_depth = 3

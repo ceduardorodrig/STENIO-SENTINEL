@@ -14,6 +14,7 @@ use crate::engine::Violation;
 use crate::explain::RuleExplanation;
 use crate::rule::Severity;
 
+pub mod agent_clutter; // GB-848
 mod alert_independence; // GB-213
 mod autopilot_last; // GB-175
 pub mod backup_src_coverage; // GB-566
@@ -73,6 +74,7 @@ const LINTS: &[(&str, Lint)] = &[
 ];
 
 pub static EXPLANATIONS: &[RuleExplanation] = &[
+    agent_clutter::EXPLAIN,       // GB-848
     alert_independence::EXPLAIN,  // GB-213
     autopilot_last::EXPLAIN,      // GB-175
     backup_src_coverage::EXPLAIN, // GB-566
@@ -119,25 +121,26 @@ pub fn run_cli(argv: &[String]) -> i32 {
             0
         }
         "lint" => lint_cli(rest),
+        "agent-clutter" => agent_clutter::run_cli(rest), // GB-848
         "autopilot-last" => autopilot_last::run_cli(rest), // GB-175
         "backup-src-coverage" => {
             let mut argv = vec!["stenio hostops backup-src-coverage".to_string()];
             argv.extend_from_slice(rest);
             backup_src_coverage::run_cli(&argv)
         } // GB-566
-        "boots" => boots::run_cli(rest),                   // GB-155
-        "build-age" => build_age::run_cli(rest),           // GB-238
+        "boots" => boots::run_cli(rest),                 // GB-155
+        "build-age" => build_age::run_cli(rest),         // GB-238
         "collector-budget" => collector_budget::run_cli(rest), // GB-202
-        "domains" => domains::run_cli(rest),               // GB-259
-        "false-alive" => false_alive::run_cli(rest),       // GB-231
+        "domains" => domains::run_cli(rest),             // GB-259
+        "false-alive" => false_alive::run_cli(rest),     // GB-231
         "harness-approvals" => harness_approvals::run_cli(rest), // GB-356
         "hermes-release-tag" => hermes_release_tag::run_cli(rest), // GB-707
-        "kuma" => kuma::run_cli(rest),                     // GB-014 GB-015
-        "log-drift" => log_drift::run_cli(rest),           // GB-550
-        "mtu" => mtu_budget::run_cli(rest),                // GB-254
-        "onfailure" => onfailure::run_cli(rest),           // GB-016
-        "ports" => ports_vs_ss::run_cli(rest),             // GB-013
-        "vdisplay" => vdisplay::run_cli(rest),             // GB-253
+        "kuma" => kuma::run_cli(rest),                   // GB-014 GB-015
+        "log-drift" => log_drift::run_cli(rest),         // GB-550
+        "mtu" => mtu_budget::run_cli(rest),              // GB-254
+        "onfailure" => onfailure::run_cli(rest),         // GB-016
+        "ports" => ports_vs_ss::run_cli(rest),           // GB-013
+        "vdisplay" => vdisplay::run_cli(rest),           // GB-253
         _ => {
             eprintln!("unknown check '{name}'\n{USAGE}");
             2
@@ -147,6 +150,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
 
 pub fn self_test_cases() -> Vec<(String, bool)> {
     let mut all = Vec::new();
+    all.extend(agent_clutter::self_test_cases()); // GB-848
     all.extend(alert_independence::self_test_cases()); // GB-213
     all.extend(autopilot_last::self_test_cases()); // GB-175
     all.extend(backup_src_coverage::self_test_cases()); // GB-566
